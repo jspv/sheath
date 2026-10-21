@@ -6,6 +6,7 @@ the task itself, so sheath builds the strategy with ``preserve_first_user_group=
 """
 
 import asyncio
+import logging
 
 from agent_framework import ContextWindowCompactionStrategy
 
@@ -107,3 +108,68 @@ def test_the_facade_path_keeps_the_request_too(tmp_path):
 def test_core_instructions_warn_that_old_tool_results_may_be_collapsed():
     assert "collapsed" in CORE_INSTRUCTIONS
     assert "handle" in CORE_INSTRUCTIONS and "file" in CORE_INSTRUCTIONS
+
+
+# --- multi-turn history, and the framework's rejected-summary warning ---------------------------
+
+class _RoleRecordingClient(StubChatClient):
+    """Stub that records the roles and text of the messages sent on every model call."""
+
+    def __init__(self, script):
+        super().__init__(script)
+        self.calls: list[list[tuple[str, str]]] = []
+
+    def _inner_get_response(self, *, messages, stream, options, **kwargs):
+        self.calls.append([(m.role, m.text or "") for m in messages])
+        return super()._inner_get_response(messages=messages, stream=stream, options=options, **kwargs)
+
+
+def _echo(n: int) -> str:
+    """Return n lines."""
+    return "\n".join(f"line {i} " + "y" * 60 for i in range(n))
+
+
+def _long_tool_run(tmp_path, client):
+    """One question, then twelve tool calls, under a small window so compaction kicks in."""
+    h = Sheath(SheathConfig(root_dir=str(tmp_path)), client=client, tools=[_echo],
+               agent_kwargs={"max_context_window_tokens": 6000, "max_output_tokens": 500})
+
+    async def run():
+        conv = await h.aopen("t1")
+        result = await conv.aask("THE-ORIGINAL-QUESTION")
+        await h.aclose_sessions()
+        return result
+
+    return asyncio.run(run())
+
+
+def _tool_script():
+    return [tool_call("_echo", {"n": 30}, call_id=f"c{i}") for i in range(12)] + [text("done")]
+
+
+def test_second_turn_sees_the_first(tmp_path):
+    client = _RoleRecordingClient([text("A1"), text("A2")])
+    h = Sheath(SheathConfig(root_dir=str(tmp_path)), client=client)
+
+    async def run():
+        conv = await h.aopen("t1")
+        await conv.aask("Q1")
+        await conv.aask("Q2")
+        await h.aclose_sessions()
+
+    asyncio.run(run())
+    assert [t for _, t in client.calls[-1]] == ["Q1", "A1", "Q2"]
+
+
+def test_compaction_does_not_log_rejected_summaries(tmp_path, caplog):
+    caplog.set_level(logging.WARNING)
+    result = _long_tool_run(tmp_path, _RoleRecordingClient(_tool_script()))
+    assert result.error is None
+    assert not [r for r in caplog.records if "compaction summary" in r.getMessage()]
+
+
+def test_other_framework_warnings_still_get_through(tmp_path, caplog):
+    caplog.set_level(logging.WARNING)
+    _long_tool_run(tmp_path, _RoleRecordingClient(_tool_script()))
+    logging.getLogger("agent_framework").warning("an unrelated framework warning")
+    assert any(r.getMessage() == "an unrelated framework warning" for r in caplog.records)

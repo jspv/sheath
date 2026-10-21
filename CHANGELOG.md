@@ -12,6 +12,19 @@ changed, and the minimum framework versions rose. Entries marked **Breaking** or
 0.4.1 confines sub-agent writes to their folder and granted paths (a behavior change for
 sub-agents that wrote elsewhere) and adds `wait_for_message` and `subagent_middleware`.
 
+## Unreleased
+
+### MCP reconnects and changing tool lists
+- **Fix:** a reconnect (which MAF does on its own when a connection drops) cleared the progress
+  tokens, so a server's progress stopped reaching `on_status`; and a tool a server added
+  mid-session (`tools/list_changed`) never got the spill parser, so under progressive disclosure
+  its result went straight into the conversation. Sheath now re-wires after every reload.
+
+### Compaction warning silenced
+- MAF logs "Rejected N compaction summary message(s)…" on every compacted model call, with or
+  without an `AgentSession`. It is noise (compaction is deterministic and recomputed on the next
+  call), so `create_agent` filters exactly that record from the `agent_framework` logger.
+
 ## 0.4.1 — 2026-11-05
 
 ### Waiting for a message

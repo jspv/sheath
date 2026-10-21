@@ -94,6 +94,26 @@ def _remove_root_locked(root: Path, lock: Any,
                      "y" if len(failures) == 1 else "ies", "; ".join(failures[:5]))
 
 
+class _RejectedCompactionSummaryFilter(logging.Filter):
+    """Drop agent-framework's "Rejected N compaction summary message(s)" warning.
+
+    The harness agent compacts inside the framework's per-call history middleware, whose
+    summaries the outer chat pipeline can never root, so every compacted call logs this, with
+    or without an AgentSession. Nothing is lost: compaction is deterministic and simply
+    recomputed on the next call, and each call still sends a bounded context.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not (isinstance(record.msg, str)
+                    and record.msg.startswith("Rejected %d compaction summary message(s)"))
+
+
+def _quiet_rejected_compaction_summaries() -> None:
+    framework_logger = logging.getLogger("agent_framework")
+    if not any(isinstance(f, _RejectedCompactionSummaryFilter) for f in framework_logger.filters):
+        framework_logger.addFilter(_RejectedCompactionSummaryFilter())
+
+
 @dataclass
 class Session:
     root: Path
@@ -494,6 +514,7 @@ class Session:
             raise TypeError(
                 f"{', '.join(refused)}: refused, would give the model shell, file or agent access "
                 "outside the sandbox, safe_path and egress checks")
+        _quiet_rejected_compaction_summaries()
         if subagent_middleware is not None and not callable(subagent_middleware):
             raise TypeError("subagent_middleware must be a callable taking a sub-agent's path "
                             "and returning a list of middleware")
@@ -709,11 +730,16 @@ class Session:
         # Register before the parser loop so aclose() still closes this server if the loop raises.
         self._mcp_connected.append(tool)
         functions = list(tool.functions)
-        # Wrap every function the model can reach, including ones it loads later with load_tool.
-        every = _every_mcp_function(tool, functions)
-        inject_progress_tokens(tool, server, token_map, every)   # after connect: tools are now loaded
-        for ft in every:
-            ft.result_parser = make_spill_parser(self, ft.name)
+
+        def wire() -> None:
+            # Every function the model can reach, including ones it loads later with load_tool.
+            every = _every_mcp_function(tool, list(tool.functions))
+            inject_progress_tokens(tool, server, token_map, every)
+            for ft in every:
+                ft.result_parser = make_spill_parser(self, ft.name)
+
+        wire()   # after connect: tools are now loaded
+        _rewire_after_reloads(tool, wire)
         return functions
 
     async def __aenter__(self) -> "Session":
@@ -788,6 +814,29 @@ def _every_mcp_function(tool: Any, visible: list) -> list:
             "no _filtered_functions(); deferred tools could not be given the spill parser")
     seen = {id(ft) for ft in visible}
     return visible + [ft for ft in filtered() if id(ft) not in seen]
+
+
+def _rewire_after_reloads(tool: Any, wire: Callable[[], None]) -> None:
+    """Re-run ``wire`` after every ``tool.load_tools()``.
+
+    A reconnect replaces the framework's per-tool call metadata (dropping progress tokens), and a
+    ``tools/list_changed`` reload creates unwrapped functions for tools new to the server. Both go
+    through ``load_tools``. The rewire follows it with no ``await`` in between, so no call can
+    reach an unwired function. A tool attached again (by a later session) swaps the hook rather
+    than stacking another wrapper. A tool with no ``load_tools`` never reloads: nothing to do.
+    """
+    if not callable(getattr(tool, "load_tools", None)):
+        return
+    if getattr(tool, "_sheath_rewire", None) is None:
+        reload = tool.load_tools
+
+        async def load_tools_then_rewire(*args: Any, **kwargs: Any) -> Any:
+            result = await reload(*args, **kwargs)
+            tool._sheath_rewire()
+            return result
+
+        tool.load_tools = load_tools_then_rewire
+    tool._sheath_rewire = wire
 
 
 def _resolve_root(config: SheathConfig) -> tuple[Path, bool]:
