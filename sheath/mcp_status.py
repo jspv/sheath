@@ -8,7 +8,8 @@ seams its ``MCPTool`` passes to the underlying mcp ``ClientSession``: ``logging_
 Servers only emit progress when a ``progressToken`` is on the request, and MAF sets none, so
 ``inject_progress_tokens`` writes a stable per-tool token into MAF's ``_tool_call_meta_by_name``;
 the matching token->tool-name map lets the progress wrapper attribute each event to the right
-tool. Every seam is feature-detected -- a future MAF that moves a seam degrades to "no MCP
+tool. The same per-tool meta carries a log level: since the 2026-07-28 protocol a server sends
+log messages only for requests that ask for them. Every seam is feature-detected -- a future MAF that moves a seam degrades to "no MCP
 status", never an error. Emitting is best-effort: a translation error never breaks the wrapped
 handler or the tool call.
 """
@@ -20,9 +21,17 @@ from typing import Any, Callable
 from .status import StatusBus, StatusEvent
 
 
-def _is_progress(root: Any) -> bool:
-    """Duck-typed check for an mcp ProgressNotification (avoids importing mcp types here)."""
-    return getattr(root, "method", None) == "notifications/progress" and hasattr(root, "params")
+# mcp_types.LOG_LEVEL_META_KEY; spelled out so this module needs no mcp import.
+_LOG_LEVEL_META_KEY = "io.modelcontextprotocol/logLevel"
+
+
+def _is_progress(message: Any) -> bool:
+    """Duck-typed check for an mcp ProgressNotification (avoids importing mcp types here).
+
+    mcp 2.x hands ``message_handler`` the notification itself; 1.x wrapped it in ``.root``.
+    """
+    return (getattr(message, "method", None) == "notifications/progress"
+            and hasattr(message, "params"))
 
 
 def _wrap_logging(original: Callable, bus: StatusBus, server: str,
@@ -42,10 +51,9 @@ def _wrap_message(original: Callable, bus: StatusBus, server: str,
                   token_map: dict[Any, str], agent: str | None = None) -> Callable:
     async def message_handler(message: Any) -> Any:
         try:
-            root = getattr(message, "root", None)
-            if _is_progress(root):
-                p = root.params
-                tool = token_map.get(p.progressToken, f"mcp:{server}")
+            if _is_progress(message):
+                p = message.params
+                tool = token_map.get(p.progress_token, f"mcp:{server}")
                 bus.emit(StatusEvent(tool=tool, message=p.message or "",
                                      current=p.progress, total=p.total, agent=agent))
         except Exception:  # noqa: BLE001 - best-effort; never break the handler
@@ -74,7 +82,8 @@ def install_status_wrappers(bus: StatusBus, tool: Any, server: str, *,
 
 def inject_progress_tokens(tool: Any, server: str, token_map: dict[Any, str],
                            functions: Any = None) -> None:
-    """After connect: give each tool a stable progressToken so the server emits progress.
+    """After connect: give each tool a stable progressToken and a log level, so the server
+    emits progress and log messages for its calls.
 
     Writes ``progressToken`` into MAF's per-tool ``_tool_call_meta_by_name`` (preserving any
     existing meta) and records token->name in ``token_map``. No-op if the seam is absent.
@@ -90,5 +99,8 @@ def inject_progress_tokens(tool: Any, server: str, token_map: dict[Any, str],
         token = f"sheath:{server}:{name}"
         merged = dict(meta_by_name.get(name) or {})
         merged["progressToken"] = token
+        # Since the 2026-07-28 protocol a server sends log messages only for requests that
+        # carry a log level; MAF's connection-wide logging/setLevel no longer reaches it.
+        merged.setdefault(_LOG_LEVEL_META_KEY, "debug")
         meta_by_name[name] = merged
         token_map[token] = name

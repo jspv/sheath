@@ -12,7 +12,7 @@ pytestmark = pytest.mark.skipif(
     reason="set SHEATH_LIVE=1 (and OPENAI_API_KEY in .env) to run the live spawn test",
 )
 
-MODEL = "gpt-5-mini"
+MODEL = "gpt-5.4-mini"
 
 
 def test_live_spawn_two_subagents_one_messages_the_other(tmp_path):

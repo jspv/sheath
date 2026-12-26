@@ -4,13 +4,38 @@ Status of work beyond the shipped v0.4.1 surface. The README documents what exis
 this file tracks what doesn't yet. Per-item design specs and phased plans live in
 `docs/superpowers/specs/` and `docs/superpowers/plans/`.
 
-Last reviewed: 2026-10-30.
+Last reviewed: 2026-12-26 (against agent-framework-core 1.29.0).
 
 ## In progress
 
 Nothing currently.
 
 ## Delivered
+
+### Agent Framework 1.29 and MCP SDK 2.x (Unreleased)
+Raised `agent-framework-core` from `<1.25` to `>=1.29,<1.30`, which brings MCP SDK 2.x. sheath's
+MCP status capture was ported (bare notifications, `progress_token`, per-request log level),
+and `tenacity` became a direct dependency. Inherited from MAF and documented in the changelog:
+a 30 s default MCP request timeout, bounded MCP tool discovery, and an authorization scope on
+MAF's own AG-UI endpoint helper; and an MCP server still connected when the event loop closes
+now keeps `asyncio.run` from returning, so hosts must close conversations (the documented
+contract, now followed by the AG-UI example and live tests). MAF 1.27 also refreshes retained MCP tool schemas after a
+reload; sheath's own re-wire after a reload still runs, and its tests pass alongside it. On each
+later minor, re-diff `inspect.signature(create_harness_agent)` (1.26 added
+`loop_return_final_only`).
+
+### Sub-agents, runtime spawn and messaging (0.4.0, 0.4.1)
+Designs in `docs/superpowers/specs/2026-11-04-subagents-design.md` and
+`2026-11-05-spawn-subagent-design.md`. Host-declared sub-agents under the same confinement as
+the main agent, runtime `spawn_subagent` nested up to `SpawnPolicy.max_depth`,
+`send_message` / `wait_for_message` between agents, sub-agent writes confined to their folder
+and granted paths, and `subagent_middleware`. All experimental.
+
+### Issue fixes #2 to #8 (0.4.0)
+Design in `docs/superpowers/specs/2026-11-04-issue-fixes-design.md`. Read-only input trees
+staged into a session, `search` seeing exactly what `list_files` lists, `store=False` sent only
+to connectors that have it, compaction that never drops the original request or counts hidden
+raw MCP results, workspaces kept when a conversation closes, and exposed tool-loop limits.
 
 ### File-tool parity for find → read → edit
 `search` and `read_file` now share 1-based line numbers (`read_file` takes `start_line`), and
@@ -50,7 +75,13 @@ the residual TOCTOU window is accepted.
 
 ### Micro-VM sandbox tier
 gVisor / Firecracker behind the existing `SandboxExecutor` interface, as a third `backend`
-value alongside `local` and `container`. Sequenced after the hardening work, which has now made the
+value alongside `local` and `container`. MAF now ships two in-process candidates worth
+evaluating first: `agent-framework-hyperlight` (Hyperlight micro-VM / Wasm guest, with mounts
+under `/input`, a 30 s default execution budget and cancellation since 1.26) and
+`agent-framework-monty` (Pydantic Monty interpreter in worker processes, with bounded output
+files since 1.24 and a 30 s default limit since 1.27). Monty runs a Python subset, not the
+pandas/pyarrow stack `run_python` relies on; whether the Hyperlight Python guest can is
+unverified. Sequenced after the hardening work, which has now made the
 container tier the default.
 
 ### MAF skills (v1.1)
@@ -60,12 +91,18 @@ API (`Skill`, `SkillsProvider`, `FileSkillsSource`, `InlineSkill`, `ClassSkill`)
 experimental; only MCP-served skills (`MCPSkill`, `MCPSkillsSource`) are. Since v0.2.1 a host can
 already pass its own `skills_provider` through `agent_kwargs`; what remains is first-class
 wiring, with skill scripts running in the sandbox and skills only from host-trusted sources.
-Deferred by the owner until the issues filed 2026-11-04 (jspv/sheath#2 to #8) are merged.
+Issues jspv/sheath#2 to #8, which this waited on, shipped in 0.4.0, so it is unblocked. Core
+1.24 added the experimental `UnloadSkillsCompactionStrategy` (drop loaded skill text from
+context) and `AgentTriggeredCompactionStrategy`; 1.26 rejects file skills whose resource or
+script names differ only by case.
 
 ### MAF memory providers
-Wire `MemoryStore`/`MemoryContextProvider` for cross-session memory. Still experimental
-upstream in 1.24.0 (part of the `HARNESS` feature set, with file access, todo and background
-agents), so it waits for the API to stabilize.
+Cross-session memory. Core 1.26 deprecated `MemoryContextProvider`, `MemoryStore`,
+`MemoryFileStore` and related classes for removal after 2026-12-31; the replacement is
+`FileMemoryProvider` over an `AgentFileStore` (e.g. `FileSystemAgentFileStore`). It is
+session-scoped by default, does not extract memories automatically and keeps no transcript
+history. Target that API, not the deprecated one. Memory text the model wrote is untrusted
+under the threat model, and a store must live under `safe_path`.
 
 ### Workflow durability / HITL outer shell
 Wrap the agent loop in a MAF Workflow to get checkpointing, resume, and human-gated steps —

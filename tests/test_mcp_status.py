@@ -1,5 +1,6 @@
 import asyncio
 
+import mcp_types
 from agent_framework import FunctionTool
 
 from sheath import SheathConfig, Session
@@ -41,29 +42,16 @@ class _BareTool:
         self.functions = [_Fn("t")]
 
 
-class _LogParams:
-    def __init__(self, data, level="info"):
-        self.data = data
-        self.level = level
+# Real mcp 2.x objects, as the ClientSession hands them over: notifications arrive bare (no
+# 1.x ``.root`` wrapper) and the progress field is ``progress_token``.
+
+def _LogParams(data, level="info"):
+    return mcp_types.LoggingMessageNotificationParams(level=level, data=data)
 
 
-class _ProgressParams:
-    def __init__(self, token, progress, total, message):
-        self.progressToken = token
-        self.progress = progress
-        self.total = total
-        self.message = message
-
-
-class _Root:
-    def __init__(self, method, params=None):
-        self.method = method
-        self.params = params
-
-
-class _Message:
-    def __init__(self, root):
-        self.root = root
+def _progress(token, progress, total, message):
+    return mcp_types.ProgressNotification(params=mcp_types.ProgressNotificationParams(
+        progress_token=token, progress=progress, total=total, message=message))
 
 
 def _bus():
@@ -98,7 +86,7 @@ def test_progress_wrapper_emits_with_tool_name_and_chains():
     token_map = install_status_wrappers(bus, tool, "srv")
     inject_progress_tokens(tool, "srv", token_map)     # populates token -> "slow"
     token = tool._tool_call_meta_by_name["slow"]["progressToken"]
-    msg = _Message(_Root("notifications/progress", _ProgressParams(token, 2, 4, "step 2")))
+    msg = _progress(token, 2, 4, "step 2")
     asyncio.run(tool.message_handler(msg))
     assert len(events) == 1
     e = events[0]
@@ -110,7 +98,7 @@ def test_progress_unknown_token_falls_back_to_server():
     bus, events = _bus()
     tool = _FakeTool()
     install_status_wrappers(bus, tool, "srv")
-    msg = _Message(_Root("notifications/progress", _ProgressParams("nope", 1, 2, "x")))
+    msg = _progress("nope", 1, 2, "x")
     asyncio.run(tool.message_handler(msg))
     assert events[0].tool == "mcp:srv"
 
@@ -119,7 +107,7 @@ def test_non_progress_message_does_not_emit_but_chains():
     bus, events = _bus()
     tool = _FakeTool()
     install_status_wrappers(bus, tool, "srv")
-    msg = _Message(_Root("notifications/tools/list_changed"))
+    msg = mcp_types.ToolListChangedNotification()
     asyncio.run(tool.message_handler(msg))
     assert events == []
     assert len(tool.msg_seen) == 1                      # original still called
@@ -131,6 +119,21 @@ def test_inject_sets_token_in_meta_and_map():
     inject_progress_tokens(tool, "srv", token_map)
     assert tool._tool_call_meta_by_name["slow"]["progressToken"] == "sheath:srv:slow"
     assert token_map == {"sheath:srv:slow": "slow"}
+
+
+def test_inject_asks_the_server_to_send_log_messages():
+    # Since the 2026-07-28 protocol a server sends notifications/message only for a request
+    # whose _meta carries a log level; without it MCP logging never reaches on_status.
+    tool = _FakeTool()
+    inject_progress_tokens(tool, "srv", {})
+    assert tool._tool_call_meta_by_name["slow"][mcp_types.LOG_LEVEL_META_KEY] == "debug"
+
+
+def test_inject_keeps_a_log_level_already_set():
+    tool = _FakeTool()
+    tool._tool_call_meta_by_name["slow"] = {mcp_types.LOG_LEVEL_META_KEY: "warning"}
+    inject_progress_tokens(tool, "srv", {})
+    assert tool._tool_call_meta_by_name["slow"][mcp_types.LOG_LEVEL_META_KEY] == "warning"
 
 
 def test_inject_preserves_existing_meta():
