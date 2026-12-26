@@ -12,7 +12,12 @@ changed, and the minimum framework versions rose. Entries marked **Breaking** or
 0.4.1 confines sub-agent writes to their folder and granted paths (a behavior change for
 sub-agents that wrote elsewhere) and adds `wait_for_message` and `subagent_middleware`.
 
-## Unreleased
+0.5.0 moves to `agent-framework-core` 1.29 and MCP SDK 2.x (both now required, with
+`tenacity`), keeps MCP progress and logging reaching `on_status` under MCP 2.x and across
+reconnects, and requires hosts to close conversations that hold an MCP server before the event
+loop ends.
+
+## 0.5.0 — 2026-12-26
 
 ### Agent Framework 1.29 and MCP SDK 2.x
 - **Packaging:** requires `agent-framework-core>=1.29.0,<1.30`, `agent-framework-openai>=1.19.1`,
