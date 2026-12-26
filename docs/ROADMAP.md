@@ -1,6 +1,6 @@
 # Roadmap
 
-Status of work beyond the shipped v0.4.1 surface. The README documents what exists;
+Status of work beyond the shipped v0.5.0 surface. The README documents what exists;
 this file tracks what doesn't yet. Per-item design specs and phased plans live in
 `docs/superpowers/specs/` and `docs/superpowers/plans/`.
 
@@ -12,7 +12,7 @@ Nothing currently.
 
 ## Delivered
 
-### Agent Framework 1.29 and MCP SDK 2.x (Unreleased)
+### Agent Framework 1.29 and MCP SDK 2.x (0.5.0)
 Raised `agent-framework-core` from `<1.25` to `>=1.29,<1.30`, which brings MCP SDK 2.x. sheath's
 MCP status capture was ported (bare notifications, `progress_token`, per-request log level),
 and `tenacity` became a direct dependency. Inherited from MAF and documented in the changelog:
