@@ -26,7 +26,12 @@ def _collect(input_data, **sheath_kwargs):
 
     async def run():
         h = Sheath(SheathConfig(), **sheath_kwargs)
-        return [ev async for ev in h.agui_stream(input_data)]
+        try:
+            return [ev async for ev in h.agui_stream(input_data)]
+        finally:
+            # agui_stream keeps the conversation (and any MCP server it connected) open for the
+            # next turn; an MCP connection still open when the loop closes hangs asyncio.run.
+            await h.aclose_sessions()
 
     return asyncio.run(run())
 

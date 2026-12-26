@@ -1,8 +1,8 @@
 """A tiny FastMCP server for the MCP-status gate test: a tool that logs + reports progress."""
 import anyio
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.mcpserver import Context, MCPServer
 
-mcp = FastMCP("statusfixture")
+mcp = MCPServer("statusfixture")
 
 
 @mcp.tool()

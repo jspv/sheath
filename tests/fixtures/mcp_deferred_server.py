@@ -4,9 +4,9 @@
 changes mid-session would.
 """
 import anyio
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.mcpserver import Context, MCPServer
 
-mcp = FastMCP("deferredfixture")
+mcp = MCPServer("deferredfixture")
 
 
 @mcp.tool()
@@ -39,7 +39,7 @@ def extra(n: int) -> str:
 async def enable_extra(ctx: Context) -> str:
     """Register the extra tool and tell the client its tool list changed."""
     mcp.add_tool(extra)
-    await ctx.session.send_tool_list_changed()
+    await ctx.notify_tools_changed()
     return "enabled"
 
 

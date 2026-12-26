@@ -14,6 +14,32 @@ sub-agents that wrote elsewhere) and adds `wait_for_message` and `subagent_middl
 
 ## Unreleased
 
+### Agent Framework 1.29 and MCP SDK 2.x
+- **Packaging:** requires `agent-framework-core>=1.29.0,<1.30`, `agent-framework-openai>=1.19.1`,
+  `mcp>=2.2.0,<3` and `tenacity>=9.1.4,<10` (and `agent-framework-ag-ui>=1.9.0` for the AG-UI
+  extra). Core 1.29 lists `mcp` and `tenacity` only under its `[all]` extra, but its MCP clients
+  need both to connect, so sheath depends on them directly. The suite and live tests pass on 1.29.
+- **Fix:** under MCP SDK 2.x, MCP progress and logging no longer reached `on_status`. 2.x hands
+  over notifications without the 1.x `.root` wrapper and names the field `progress_token`; and
+  since the 2026-07-28 protocol a server sends log messages only for a request that carries a log
+  level, which MAF does not set. sheath now asks for `debug` and above on each MCP tool call (a
+  level already in the tool's call meta is kept). The MCP spec has deprecated logging, so expect
+  servers to stop sending it; progress is unaffected.
+- **Behavior change (from MAF):** a framework-owned MCP request now times out after 30 s by
+  default, and tool discovery stops at 100 pages / 1,000 tools. Pass `request_timeout=` (or
+  `None`) and `max_discovery_items=` to the MCP tool to change them.
+- **Behavior change (from MAF), for hosts that use MAF's own endpoint helper:**
+  `add_agent_framework_fastapi_endpoint` now needs `authorization_scope_resolver=`, or
+  `single_user=True` when every caller is the same principal. `Sheath.agui_stream` does not go
+  through it and is unaffected.
+- **Behavior change (from MAF):** an MCP server still connected when the event loop closes now
+  keeps `asyncio.run` from returning: MAF's MCP lifecycle and catalog-subscription tasks do not
+  finish on the loop's final cancel. Close what you opened before the loop ends: `conv.aclose()`,
+  or `aclose_sessions()` at host shutdown (already the documented contract). `solve` closes its
+  own. `examples/agui_server.py` now closes its sessions in a FastAPI lifespan hook.
+- **Test servers** written for MCP 1.x must move from `mcp.server.fastmcp.FastMCP` to
+  `mcp.server.mcpserver.MCPServer`.
+
 ### MCP reconnects and changing tool lists
 - **Fix:** a reconnect (which MAF does on its own when a connection drops) cleared the progress
   tokens, so a server's progress stopped reaching `on_status`; and a tool a server added
