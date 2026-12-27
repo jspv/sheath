@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 from .profile_roles import ROLE_DOCUMENT
 from .profile_tables import NO_DEFAULT, Choice, Key, MapOf, Table, _strip_optional
+from .profile_tests import CASE_DOCUMENT, CHECK_KEY, CHECK_TABLE
 from .profiles import PROFILE_DOCUMENT
 
 DIALECT = "https://json-schema.org/draft/2020-12/schema"
@@ -193,3 +194,18 @@ def role_schema() -> dict[str, Any]:
     subset of what the loader enforces, as ``profile_schema`` is."""
     return _document(ROLE_DOCUMENT, "sheath sub-agent role",
                      f"{ROLE_DOCUMENT.doc} The role's name is the file name.")
+
+
+def case_schema() -> dict[str, Any]:
+    """The JSON Schema of ``tests/<name>.toml``, generated from ``CASE_DOCUMENT`` and
+    ``CHECK_TABLE``. Each ``[[check]]`` table must hold exactly one key. It is a subset of what
+    the loader enforces, as ``profile_schema`` is: no positive-``timeout_s`` rule, no regular
+    expression, path confinement or file existence checks."""
+    schema = _document(CASE_DOCUMENT, "sheath test case", CASE_DOCUMENT.doc)
+    check = _table(CHECK_TABLE)
+    check.update(minProperties=1, maxProperties=1)
+    schema["properties"][CHECK_KEY] = {
+        "type": "array", "minItems": 1, "items": check,
+        "description": "The checks on the run; each table sets exactly one check key."}
+    schema.setdefault("required", []).append(CHECK_KEY)
+    return schema

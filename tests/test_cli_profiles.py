@@ -116,6 +116,9 @@ def test_schema_prints_json(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out) == profile_schema()
     assert run_cli(["schema", "--role"]) == 0
     assert json.loads(capsys.readouterr().out) == role_schema()
+    from sheath.profile_schema import case_schema
+    assert run_cli(["schema", "--test"]) == 0
+    assert json.loads(capsys.readouterr().out) == case_schema()
 
 
 def test_bare_form_with_subcommand_word(tmp_path, capsys):

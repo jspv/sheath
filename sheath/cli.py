@@ -16,7 +16,7 @@ from .lock import LOCK_FILE, LockError, SheathDriftWarning, compare, read_lock
 from .lock_capture import capture_static
 from .lock_runtime import is_lock_notice
 from .sandbox import SandboxRuntimeUnavailable
-from .profile_schema import profile_schema, role_schema
+from .profile_schema import case_schema, profile_schema, role_schema
 from .profiles import Profile, ProfileError, load_profile
 from .prompts import FRAGMENTS
 from .status import StatusEvent
@@ -300,9 +300,12 @@ def _cmd_run(argv: list[str], client) -> int:
 
 def _cmd_schema(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="sheath schema", description="Print a JSON Schema.")
-    p.add_argument("--role", action="store_true", help="The role-file schema.")
+    which = p.add_mutually_exclusive_group()
+    which.add_argument("--role", action="store_true", help="The role-file schema.")
+    which.add_argument("--test", action="store_true", help="The test-case schema.")
     args = p.parse_args(argv)
-    print(json.dumps(role_schema() if args.role else profile_schema(), indent=2))
+    schema = case_schema() if args.test else role_schema() if args.role else profile_schema()
+    print(json.dumps(schema, indent=2))
     return 0
 
 
