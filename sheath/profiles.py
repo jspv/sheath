@@ -212,10 +212,11 @@ def parse_overrides(table: Mapping[str, Any] | None, tool_table: Mapping[str, An
                 "keep the safety statement in your text, or remove the override."))
 
     descriptions: dict[str, str] = {}
-    tools = ", ".join(_known_tool_names())
+    known_tools = _known_tool_names()
+    tools = ", ".join(known_tools)
     for tool, text in (tool_table or {}).items():
         key = _join(tools_key, tool)
-        if tool not in _known_tool_names():
+        if tool not in known_tools:
             problems.append(Problem(file, key, "is not a built-in tool.", f"use one of: {tools}."))
             continue
         try:
@@ -344,11 +345,15 @@ class _Loader(_Checker):
         """The overrides in ``instructions/``: ``<fragment>.md`` replaces and
         ``<fragment>.append.md`` appends. Anything else in the folder is a problem."""
         folder = self.root / "instructions"
+        if folder.exists() and not folder.is_dir():
+            self.problem("", "is not a folder.", "make instructions a folder of Markdown "
+                         "files, or remove it.", file="instructions")
+            return []
         if not folder.is_dir():
             return []
         found: list[tuple[str, str, Override]] = []
         for entry in sorted(folder.iterdir(), key=lambda e: e.name):
-            rel = self.rel(entry) if entry.parent == folder else f"instructions/{entry.name}"
+            rel = self.rel(entry)
             if entry.is_dir():
                 self.problem("", "is a folder; instructions/ holds only Markdown files.",
                              "remove it, or move its files up into instructions/.", file=rel)
@@ -364,8 +369,9 @@ class _Loader(_Checker):
             text = self.markdown(rel, key="", explicit=True, file=rel)
             if text is None:
                 continue
-            if not text.strip():
-                self.problem("", "is empty.", "write the text, or delete the file.", file=rel)
+            if append and not text.strip():
+                self.problem("", "is empty; appending nothing does nothing.",
+                             "write the text, or delete the file.", file=rel)
                 continue
             found.append((name, rel, Override(append=text) if append else Override(replace=text)))
         return found
@@ -463,15 +469,11 @@ class _Loader(_Checker):
                                          explicit="instructions" in raw_agent)
 
         folder_files = self.scan_instructions()
-        overrides = None
-        if (PROFILE_FILE, "instructions") not in self.bad and \
-                (PROFILE_FILE, "tool_descriptions") not in self.bad:
-            overrides, found, notices = parse_overrides(
-                self.values.get("instructions", {}).get("override"),
-                self.values.get("tool_descriptions"), file=PROFILE_FILE,
-                folder_files=folder_files)
-            self.problems.extend(found)
-            self.notices.extend(notices)
+        overrides, found, notices = parse_overrides(
+            self.values.get("instructions", {}).get("override"),
+            self.values.get("tool_descriptions"), file=PROFILE_FILE, folder_files=folder_files)
+        self.problems.extend(found)
+        self.notices.extend(notices)
 
         model = self.construct("model", ModelSpec, self.values.get("model", {}))
         behaviors = self.construct("behaviors", Behaviors, self.values.get("behaviors", {}))

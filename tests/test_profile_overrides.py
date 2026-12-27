@@ -97,9 +97,36 @@ def test_subfolder_is_an_error(tmp_path):
     assert [p.file for p in info.value.problems] == ["instructions/extra"]
 
 
-def test_empty_file_is_an_error(tmp_path):
-    problems = _errors(tmp_path, files={"instructions/bundle.web.md": "\n"})
-    assert [p.file for p in problems] == ["instructions/bundle.web.md"]
+def test_empty_replace_file_blanks_the_fragment(tmp_path):
+    p = _load(tmp_path, files={"instructions/bundle.web.md": "\n"})
+    assert p.prompt_overrides.fragments["bundle.web"] == Override(replace="")
+    assert render("bundle.web", p.prompt_overrides) == ""
+
+
+def test_empty_append_file_is_an_error(tmp_path):
+    problems = _errors(tmp_path, files={"instructions/bundle.web.append.md": "  \n"})
+    assert [p.file for p in problems] == ["instructions/bundle.web.append.md"]
+    assert "delete the file" in problems[0].fix
+
+
+def test_instructions_that_is_a_file_is_an_error(tmp_path):
+    problems = _errors(tmp_path, files={"instructions": "oops"})
+    assert [(p.file, p.key) for p in problems] == [("instructions", "")]
+
+
+def test_table_and_file_problems_are_reported_together(tmp_path):
+    problems = _errors(tmp_path, '[instructions.override]\nnope = { append = "x" }\n'
+                       '[tool_descriptions]\nshell = "x"\n',
+                       {"instructions/bundle.shell.md": "x\n", "instructions/subagent.md": "y\n"})
+    assert {(p.file, p.key) for p in problems} == {
+        ("sheath.toml", "instructions.override.nope"), ("sheath.toml", "tool_descriptions.shell"),
+        ("instructions/bundle.shell.md", ""), ("instructions/subagent.md", "")}
+
+
+def test_bad_table_entry_does_not_hide_file_problems(tmp_path):
+    problems = _errors(tmp_path, '[instructions.override]\ncore = { replace = 3 }\n',
+                       {"instructions/bundle.shell.md": "x\n"})
+    assert {p.file for p in problems} == {"sheath.toml", "instructions/bundle.shell.md"}
 
 
 def test_placeholder_dropped(tmp_path):
