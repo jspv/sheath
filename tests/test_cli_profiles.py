@@ -204,10 +204,10 @@ def test_template_has_every_example_block():
     lines = _template_lines()
     blocks = _template_blocks()
     heads = {lines[a][2:].split()[0] for a, _ in blocks if lines[a].startswith("# [")}
-    assert {"[limits]", "[sandbox]", "[fetch]", "[tools]", "[mcp.example]", "[spawn]",
-            "[instructions.override]", "[tool_descriptions]"} <= heads
-    # The eight tables plus the [model] endpoint example: a new block must update this.
-    assert len(blocks) == 9
+    assert {"[limits]", "[sandbox]", "[fetch]", "[search]", "[documents]", "[tools]",
+            "[mcp.example]", "[spawn]", "[instructions.override]", "[tool_descriptions]"} <= heads
+    # The ten tables plus the [model] endpoint example: a new block must update this.
+    assert len(blocks) == 11
 
 
 def _load_with(tmp_path, blocks):
@@ -237,3 +237,36 @@ def test_endpoint_example_loads_with_its_notice(tmp_path):
 
 def test_all_template_examples_together_load(tmp_path):
     load_profile(_load_with(tmp_path, _template_blocks()))
+
+
+def test_run_unset_mcp_variable_is_an_error_line(tmp_path, capsys, monkeypatch):
+    """A ProfileError raised while the run builds its tools prints as error lines, exit 1."""
+    monkeypatch.delenv("SHEATH_TEST_UNSET_VAR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    d = _init(tmp_path)
+    with (d / "sheath.toml").open("a") as f:
+        f.write('\n[mcp.db]\ncommand = "x"\nenv = { TOKEN = { env = "SHEATH_TEST_UNSET_VAR" } }\n')
+    capsys.readouterr()
+    client = RecordingChatClient([text("never")])
+    code = run_cli(["run", str(d), "go", "--root", str(tmp_path / "r")], client=client)
+    cap = capsys.readouterr()
+    assert code == 1
+    assert "error: sheath.toml: mcp.db.env.TOKEN: SHEATH_TEST_UNSET_VAR is not set" in cap.out
+    assert "Traceback" not in cap.out + cap.err
+    assert client.requests == []
+
+
+def test_run_build_value_error_is_an_error_line(tmp_path, capsys):
+    """A ValueError sheath raises while building the agent prints as an error line, exit 1."""
+    d = _init(tmp_path)
+    with (d / "sheath.toml").open("a") as f:
+        f.write("\n[limits]\nsubagent_max_concurrent = 0\n")
+    (d / "agents").mkdir()
+    (d / "agents" / "helper.toml").write_text('description = "helps"\n')
+    capsys.readouterr()
+    client = RecordingChatClient([text("never")])
+    code = run_cli(["run", str(d), "go", "--root", str(tmp_path / "r")], client=client,)
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "error: " in out and "subagent_max_concurrent" in out
+    assert client.requests == []

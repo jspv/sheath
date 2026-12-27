@@ -83,6 +83,8 @@ def test_no_spawn_by_default(tmp_path, monkeypatch):
 
 
 def test_default_factory_builds_spawned_client_for_model(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)   # env_file_path is passed only when ./.env exists
+    (tmp_path / ".env").write_text("")
     import agent_framework.openai as oa
 
     calls = []

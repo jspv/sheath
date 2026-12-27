@@ -136,15 +136,23 @@ def _cmd_run(argv: list[str], client) -> int:
     p.add_argument("-v", "--verbose", action="store_true",
                    help="Print live tool status to stderr as the task runs.")
     args = p.parse_args(argv)
+    on_status = make_status_printer() if args.verbose else None
     try:
         profile = load_profile(args.dir)
         for notice in profile.notices:
             print(f"notice: {notice}", file=sys.stderr)
         agent = Sheath.from_profile(profile, root_dir=args.root, client=client)
+        # The run itself captures its errors in the result; what escapes solve() is raised
+        # while the agent is set up: an unset { env } variable of an MCP server (a
+        # ProfileError), or a setting sheath refuses when building the agent.
+        result = agent.solve(args.problem, on_status=on_status, keep=True)
     except ProfileError as e:
         return _print_problems(e)
-    on_status = make_status_printer() if args.verbose else None
-    return _print_result(agent.solve(args.problem, on_status=on_status, keep=True))
+    except (ValueError, TypeError) as e:
+        print(f"error: {e}")
+        print("1 error(s)")
+        return 1
+    return _print_result(result)
 
 
 def _cmd_schema(argv: list[str]) -> int:

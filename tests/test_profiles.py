@@ -620,7 +620,7 @@ def test_endpoint_rules(tmp_path, model, key):
 
 def _endpoint_notices(tmp_path, model: str) -> list[Problem]:
     p = load_profile(write_profile(tmp_path, _toml(model=model)))
-    return [n for n in p.notices if n.key.startswith("model.")]
+    return [n for n in p.notices if n.key in ("model.base_url", "model.azure_endpoint")]
 
 
 def test_endpoint_notice_names_the_host_only(tmp_path):
@@ -654,8 +654,42 @@ def test_remote_http_endpoint_is_unencrypted(tmp_path):
     assert "sent unencrypted" in notices[1].message and "gpu-box.lan" in notices[1].message
 
 
-def test_default_endpoint_has_no_notice(tmp_path):
-    assert _endpoint_notices(tmp_path, 'api_key = { env = "K" }') == []
+def test_default_endpoint_has_no_notice(tmp_path, monkeypatch):
+    monkeypatch.setenv("K", "set")
+    p = load_profile(write_profile(tmp_path, _toml(model='api_key = { env = "K" }')))
+    assert [n for n in p.notices if n.key.startswith("model.")] == []
+
+
+def _api_key_notices(tmp_path, model: str) -> list[Problem]:
+    p = load_profile(write_profile(tmp_path, _toml(model=model)))
+    return [n for n in p.notices if n.key == "model.api_key"]
+
+
+@pytest.mark.parametrize("model", [
+    'api_key = { env = "SHEATH_TEST_UNSET_KEY" }',
+    'base_url = "https://api.example.com/v1"\napi_key = { env = "SHEATH_TEST_UNSET_KEY" }',
+], ids=["default-endpoint", "base-url"])
+def test_unset_api_key_variable_is_noticed(tmp_path, monkeypatch, model):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("SHEATH_TEST_UNSET_KEY", raising=False)
+    (notice,) = _api_key_notices(tmp_path, model)
+    assert notice.file == "sheath.toml"
+    assert notice.message == ("SHEATH_TEST_UNSET_KEY is not set in this environment; the model "
+                              "client cannot be built.")
+    assert notice.fix == "export SHEATH_TEST_UNSET_KEY, or add it to ./.env."
+
+
+def test_api_key_variable_set_in_the_environment_is_not_noticed(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SHEATH_TEST_SET_KEY", "value")
+    assert _api_key_notices(tmp_path, 'api_key = { env = "SHEATH_TEST_SET_KEY" }') == []
+
+
+def test_api_key_variable_set_in_dotenv_is_not_noticed(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("SHEATH_TEST_DOTENV_KEY", raising=False)
+    (tmp_path / ".env").write_text("SHEATH_TEST_DOTENV_KEY=value\n")
+    assert _api_key_notices(tmp_path, 'api_key = { env = "SHEATH_TEST_DOTENV_KEY" }') == []
 
 
 def test_api_key_is_in_the_model_table():

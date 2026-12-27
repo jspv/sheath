@@ -24,7 +24,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from .behaviors import Behaviors
-from .bundles import BUNDLE_TOOL_NAMES
+from .bundles import BUNDLE_TOOL_NAMES, selected_bundles
 from .config import DocumentConfig, FetchConfig, SandboxConfig, SearchConfig, SheathConfig
 from .paths import PathEscapesRootError, safe_path
 from .profile_overrides import (BEHAVIORS_KEY, INSTRUCTIONS_KEY, TOOL_DESCRIPTIONS_KEY,
@@ -34,7 +34,7 @@ from .profile_tables import (NO_DEFAULT, Choice, Key, MapOf, Problem, Table, _Ch
                              _coerce, _dataclass_keys, _describe, _join, _kind, _sentence,
                              _where, check_document)
 from .profile_tools import (_REF_HINT, _REF_PATTERN, MCP_KEY, MCP_SERVER, TOOLS_KEY,  # noqa: F401
-                            TOOLS_TABLE, ENV_REF_TABLE, EnvRef, McpSpec,
+                            TOOLS_TABLE, ENV_REF_TABLE, EnvRef, McpSpec, _dotenv_names,
                             parse_tools_and_mcp)
 from .prompts import Override, PromptOverrides
 from .subagents import SpawnPolicy, validate_spawn_policy
@@ -365,6 +365,23 @@ class _Loader(_RoleLoader):
                          'add api_key = { env = "NAME" }, naming the variable that holds the key '
                          "for this endpoint.")
 
+    def check_role_bundles(self, roles: Mapping[str, RoleSpec], raw_agent: Mapping[str, Any],
+                           agent: Mapping[str, Any]) -> None:
+        """A role's bundles must lie within the top agent's selection."""
+        if "bundles" in raw_agent and "bundles" not in agent:
+            return   # the top agent's bundles are wrong; that problem is already reported
+        top = selected_bundles(agent.get("bundles", DEFAULT_BUNDLES))
+        for name, role in roles.items():
+            if role.bundles is None:
+                continue
+            outside = [b for b in selected_bundles(role.bundles) if b not in top]
+            if outside:
+                self.problem("bundles", f"{', '.join(outside)} "
+                             f"{'is' if len(outside) == 1 else 'are'} not among the top "
+                             "agent's bundles; a role gets only bundles the top agent has.",
+                             f"use only {', '.join(top)}, or add the bundle to [agent] bundles "
+                             "in sheath.toml.", file=f"agents/{name}.toml")
+
     # -- building --
 
     def construct(self, name: str, cls: type, values: Mapping[str, Any]) -> Any:
@@ -413,6 +430,10 @@ class _Loader(_RoleLoader):
             if scheme == "http" and host not in _LOCAL_HOSTS:
                 self.notice(f"model.{key}", f"the key and every request to {shown} are sent "
                             "unencrypted.", "use an https URL.")
+        var = (model.get("api_key") or {}).get("env")
+        if var is not None and var not in os.environ and var not in _dotenv_names():
+            self.notice("model.api_key", f"{var} is not set in this environment; the model "
+                        "client cannot be built.", f"export {var}, or add it to ./.env.")
         sandbox = self.values.get("sandbox", {})
         if sandbox.get("backend") == "local":
             self.notice("sandbox.backend", "code runs on the host without isolation.",
@@ -469,6 +490,7 @@ class _Loader(_RoleLoader):
         model = self.construct("model", ModelSpec, model_values)
         behaviors = self.construct("behaviors", Behaviors, self.values.get("behaviors", {}))
         roles = self.load_roles()
+        self.check_role_bundles(roles, raw_agent, agent)
         config = self.build_config(model.name if model is not None else None)
         spawn = self.build_spawn()
         if self.problems:

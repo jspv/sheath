@@ -71,6 +71,17 @@ def _dotenv_value(name: str) -> str | None:
     return dotenv_values(".env").get(name)
 
 
+def _default_openai_client(model: str) -> Any:
+    """The built-in OpenAI client for ``model``. It reads ``./.env`` when that file exists
+    (``OpenAIChatClient`` raises for a missing file it is given); otherwise only the
+    environment."""
+    from agent_framework.openai import OpenAIChatClient
+
+    if Path(".env").is_file():
+        return OpenAIChatClient(model=model, env_file_path=".env")
+    return OpenAIChatClient(model=model)
+
+
 def _merge_agent_kwargs(base: Mapping[str, Any], override: Mapping[str, Any] | None
                         ) -> dict[str, Any]:
     """``override`` wins key by key; ``default_options`` merge one level down."""
@@ -126,8 +137,7 @@ class Sheath:
     def _make_client(self):
         if self._client is not None:
             return self._client
-        from agent_framework.openai import OpenAIChatClient
-        return OpenAIChatClient(model=self.config.model, env_file_path=".env")
+        return _default_openai_client(self.config.model)
 
     def _subagent_client_factory(self) -> Callable[[str], Any] | None:
         """The caller's factory; else, with no injected client, one building OpenAI clients."""
@@ -136,10 +146,7 @@ class Sheath:
         if self._client is not None:
             return None
 
-        def factory(model: str):
-            from agent_framework.openai import OpenAIChatClient
-            return OpenAIChatClient(model=model, env_file_path=".env")
-        return factory
+        return _default_openai_client
 
     def _merged_agent_kwargs(self, override: dict[str, Any] | None) -> dict[str, Any]:
         """Per-call ``agent_kwargs`` win key by key; ``default_options`` merge one level down."""

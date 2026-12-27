@@ -142,6 +142,10 @@ class _RoleLoader(_Checker):
         if values.get("can_spawn") and "spawn" not in self.raw:
             problem("can_spawn", "is true, but sheath.toml has no [spawn] table.",
                     "add a [spawn] table to sheath.toml, or set can_spawn = false.")
+        if values.get("message_to") and "spawn" not in self.raw:
+            problem("message_to", "is set, but sheath.toml has no [spawn] table; messaging "
+                    "between agents needs one.",
+                    "add a [spawn] table to sheath.toml, or remove message_to.")
         if values.get("max_round_trips", 1) < 1:
             problem("max_round_trips", "must be at least 1.", "set a positive number.")
 

@@ -112,7 +112,8 @@ def test_can_spawn_with_spawn_table(tmp_path):
 
 def test_message_to_other_roles(tmp_path):
     p = _load(tmp_path, {"agents/a.toml": CHECKER + 'message_to = ["b"]\nwrite_to = ["out"]\n',
-                         "agents/b.toml": CHECKER})
+                         "agents/b.toml": CHECKER},
+              '[spawn]\nmodels = ["gpt-5-mini"]\n')
     assert p.subagents["a"].message_to == ("b",)
     assert p.subagents["a"].write_to == ("out",)
 
@@ -176,3 +177,39 @@ def test_role_file_linking_out_is_not_read(tmp_path):
         load_profile(folder)
     assert [(p.file, "outside" in p.message) for p in info.value.problems] == [
         ("agents/evil.toml", True)]
+
+
+def test_role_bundles_outside_the_top_agents_are_an_error(tmp_path):
+    folder = write_profile(tmp_path, 'format = 1\n[agent]\nname = "a"\nbundles = ["files"]\n'
+                           '[model]\nname = "gpt-6.1-sol"\n',
+                           {"agents/c.toml": CHECKER + 'bundles = ["files", "code"]\n'})
+    with pytest.raises(ProfileError) as info:
+        load_profile(folder)
+    (problem,) = info.value.problems
+    assert (problem.file, problem.key) == ("agents/c.toml", "bundles")
+    assert "code" in problem.message and "files" in problem.fix
+
+
+def test_role_bundles_within_the_top_agents_load(tmp_path):
+    folder = write_profile(tmp_path, 'format = 1\n[agent]\nname = "a"\nbundles = ["files", '
+                           '"code"]\n[model]\nname = "gpt-6.1-sol"\n',
+                           {"agents/c.toml": CHECKER + 'bundles = ["code"]\n'})
+    assert load_profile(folder).subagents["c"].bundles == ("code",)
+
+
+def test_role_bundles_outside_the_default_selection(tmp_path):
+    # The top agent's default is code, files and web; deliver is outside it.
+    problems = _errors(tmp_path, {"agents/c.toml": CHECKER + 'bundles = ["deliver"]\n'})
+    assert [(p.file, p.key) for p in problems] == [("agents/c.toml", "bundles")]
+
+
+def test_message_to_without_spawn_is_an_error(tmp_path):
+    problems = _errors(tmp_path, {"agents/a.toml": CHECKER + 'message_to = ["b"]\n',
+                                  "agents/b.toml": CHECKER})
+    (problem,) = problems
+    assert (problem.file, problem.key) == ("agents/a.toml", "message_to")
+    assert "[spawn]" in problem.message and "[spawn]" in problem.fix
+
+
+def test_empty_message_to_needs_no_spawn(tmp_path):
+    assert _load(tmp_path, {"agents/a.toml": CHECKER + "message_to = []\n"}).subagents["a"]

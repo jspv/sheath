@@ -31,6 +31,12 @@ verify = false
 # [fetch]
 # timeout_s = 20
 
+# [search]   # web_search / web_extract; the key comes from TAVILY_API_KEY, never this file
+# max_results = 5
+
+# [documents]
+# ocr = true   # for scanned documents read with read_document
+
 # [tools]
 # python = ["tools.my_tools:lookup"]   # needs tools/__init__.py and tools/my_tools.py here
 
