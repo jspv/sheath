@@ -28,7 +28,7 @@
 - **Over `max_spill_bytes` (breaking):** the model sees `Error: <tool> returned more than the <limit>-byte limit (max_spill_bytes). Ask for a smaller page or add a filter, then call it again.` The host gets a `Result.warnings` entry, a log warning and a status event. `Result.error` stays unset because the model may recover. `SpillLimitExceeded` is removed; `solve()` never surfaced it.
 - **Generators** stop at the cap, checked between items. A single huge item, or a generator that blocks, can't be stopped.
 - **Text and JSON previews:** up to 2,000 characters whole; otherwise the first 1,000, a marker, and the last 1,000. DataFrame and upload previews stay at 800.
-- **Summaries:** at most 4,000 characters as serialized JSON. Trim schema columns first (adding `schema_omitted: <count>`), then the preview. `inspect_handle` allows 20,000.
+- **Summaries:** at most 4,000 characters as serialized JSON. When over, first shorten `source` and `note` to 500 characters each. Then drop schema columns (adding `schema_omitted: <count>`), but keep those that fit in half the limit. Then shorten the preview, and only then drop more columns. `inspect_handle` allows 20,000.
 - **Script output:** `max_output_bytes` rises from 8,192 to 10,000 per stream.
 - **`spill_threshold_bytes` stays at 8,192.**
 
