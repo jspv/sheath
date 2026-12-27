@@ -476,7 +476,7 @@ def test_table_name_in_wrong_table(tmp_path, key):
 
 def test_top_level_is_table_driven():
     """The top level is checked like any table: every key of PROFILE_DOCUMENT is accepted."""
-    assert set(PROFILE_DOCUMENT.keys) == {"format", "tool_descriptions", *PROFILE_TABLES}
+    assert set(PROFILE_DOCUMENT.keys) == {"format", "tool_descriptions", "mcp", *PROFILE_TABLES}
     doc = {"format": 1, "agent": {"name": "a"}, "model": {"name": "m"}}
     values, problems = check_document(doc, PROFILE_DOCUMENT, file="sheath.toml")
     assert problems == []

@@ -1,0 +1,226 @@
+"""Tool references and MCP server declarations in a profile (declaration and offline checks)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from profile_helpers import write_profile
+
+from sheath.profiles import (EnvRef, McpSpec, Problem, ProfileError, load_profile,
+                             parse_tools_and_mcp)
+
+BASE = 'format = 1\n[agent]\nname = "a"\n[model]\nname = "gpt-6.1-sol"\n'
+SECRET = "sk-live-abcdef0123456789"
+
+
+def _load(tmp_path: Path, extra: str = "", files: dict[str, str] | None = None):
+    return load_profile(write_profile(tmp_path, BASE + extra, files))
+
+
+def _errors(tmp_path: Path, extra: str = "", files: dict[str, str] | None = None
+            ) -> list[Problem]:
+    with pytest.raises(ProfileError) as info:
+        _load(tmp_path, extra, files)
+    return list(info.value.problems)
+
+
+def _text(problems) -> str:
+    return "\n".join(str(p) for p in problems)
+
+
+TOOLS_PKG = {"tools/__init__.py": "", "tools/stats.py": "def mean(x): ...\n"}
+
+
+def test_tool_refs_recorded(tmp_path):
+    p = _load(tmp_path, '[tools]\npython = ["json:dumps", "tools.stats:mean"]\n', TOOLS_PKG)
+    assert p.tools == ("json:dumps", "tools.stats:mean")
+
+
+def test_no_tools_is_empty(tmp_path):
+    p = _load(tmp_path)
+    assert p.tools == () and dict(p.mcp) == {}
+
+
+def test_package_init_reference(tmp_path):
+    p = _load(tmp_path, '[tools]\npython = ["tools:f", "tools.sub:g"]\n',
+              {"tools/__init__.py": "", "tools/sub/__init__.py": ""})
+    assert p.tools == ("tools:f", "tools.sub:g")
+
+
+@pytest.mark.parametrize("ref, files", [
+    ("json.dumps", TOOLS_PKG),
+    ("no_such_pkg_xyz:f", TOOLS_PKG),
+    ("tools.missing:f", TOOLS_PKG),
+    ("tools:f", {}),
+])
+def test_bad_refs(tmp_path, ref, files):
+    problems = _errors(tmp_path, f'[tools]\npython = ["json:dumps", "{ref}"]\n', files)
+    [problem] = problems
+    assert problem.key.startswith("tools.python")
+    assert "Fix:" in str(problem)
+    if ref.startswith("no_such"):
+        assert "not importable in this environment" in problem.message
+        assert "install it" in problem.fix
+
+
+def test_local_reference_that_escapes_is_an_error(tmp_path):
+    folder = write_profile(tmp_path, BASE + '[tools]\npython = ["tools.evil:f"]\n',
+                           {"tools/__init__.py": ""})
+    outside = tmp_path / "outside.py"
+    outside.write_text("x = 1\n")
+    (folder / "tools" / "evil.py").symlink_to(outside)
+    with pytest.raises(ProfileError) as info:
+        load_profile(folder)
+    [problem] = info.value.problems
+    assert problem.key == "tools.python[0]"
+
+
+def test_offline_check_runs_no_code(tmp_path):
+    p = _load(tmp_path, '[tools]\npython = ["tools.stats:mean"]\n',
+              {"tools/__init__.py": 'raise RuntimeError("imported")\n',
+               "tools/stats.py": 'raise RuntimeError("imported")\n'})
+    assert p.tools == ("tools.stats:mean",)
+
+
+def test_unknown_tools_key_is_an_error(tmp_path):
+    [problem] = _errors(tmp_path, '[tools]\npyton = ["json:dumps"]\n')
+    assert problem.key == "tools.pyton" and '"python"' in problem.fix
+
+
+def test_stdio_server(tmp_path):
+    p = _load(tmp_path, '[mcp.sales]\ncommand = "uv"\nargs = ["run", "sales-mcp"]\n'
+                        'env = { SALES_TOKEN = { env = "SALES_TOKEN" }, REGION = "eu" }\n'
+                        'allowed_tools = ["query"]\ntool_name_prefix = "sales_"\n'
+                        'request_timeout = 30\ndescription = "Sales data"\n')
+    spec = p.mcp["sales"]
+    assert spec == McpSpec(
+        name="sales", transport="stdio", command="uv", args=("run", "sales-mcp"),
+        env={"SALES_TOKEN": EnvRef("SALES_TOKEN"), "REGION": "eu"},
+        allowed_tools=("query",), tool_name_prefix="sales_", request_timeout=30,
+        description="Sales data")
+    with pytest.raises(TypeError):
+        spec.env["X"] = "y"
+
+
+def test_http_server(tmp_path):
+    p = _load(tmp_path, '[mcp.web]\nurl = "https://mcp.example/x"\n'
+                        'headers = { Authorization = { env = "TOK" } }\n')
+    spec = p.mcp["web"]
+    assert spec.transport == "http" and spec.url == "https://mcp.example/x"
+    assert spec.headers == {"Authorization": EnvRef("TOK")}
+    assert spec.command is None and spec.args == ()
+
+
+@pytest.mark.parametrize("body, key, fragment", [
+    ('command = "uv"\nurl = "https://x.example"', "mcp.s", "exactly one"),
+    ('description = "x"', "mcp.s", "exactly one"),
+    ('url = "wss://x.example"', "mcp.s.url", "not supported yet"),
+    ('url = "file:///x"', "mcp.s.url", "http"),
+    ('url = "https://x.example"\nargs = ["a"]', "mcp.s.args", "stdio"),
+    ('command = "uv"\nheaders = { A = "b" }', "mcp.s.headers", "url"),
+    ('command = "uv"\nenv = { A = 3 }', "mcp.s.env.A", "got an integer"),
+    ('command = "uv"\nenv = { A = { name = "X" } }', "mcp.s.env.A.name", "unknown key"),
+    ('command = "uv"\nenv = { A = { env = 3 } }', "mcp.s.env.A.env", "got an integer"),
+    ('command = "uv"\nrequest_timeout = 0', "mcp.s.request_timeout", "positive"),
+    ('comand = "uv"', "mcp.s.comand", "unknown key"),
+])
+def test_mcp_shape_errors(tmp_path, body, key, fragment):
+    problems = _errors(tmp_path, f"[mcp.s]\n{body}\n")
+    assert key in {p.key for p in problems}, _text(problems)
+    [match] = [p for p in problems if p.key == key]
+    assert fragment in match.message or fragment in match.fix
+    assert all("Fix:" in str(p) for p in problems)
+
+
+def test_typo_suggests_command(tmp_path):
+    [problem] = [p for p in _errors(tmp_path, '[mcp.s]\ncomand = "uv"\n')
+                 if p.key == "mcp.s.comand"]
+    assert 'did you mean "command"?' in problem.fix
+
+
+def test_bad_server_name(tmp_path):
+    problems = _errors(tmp_path, '[mcp."bad name"]\ncommand = "uv"\n')
+    assert [p.key for p in problems] == ['mcp."bad name"']
+
+
+def test_credential_notice_redacts(tmp_path):
+    p = _load(tmp_path, f'[mcp.sales]\ncommand = "uv"\nenv = {{ API_KEY = "{SECRET}" }}\n')
+    [notice] = [n for n in p.notices if n.key == "mcp.sales.env.API_KEY"]
+    assert "{ env =" in notice.fix
+    assert SECRET not in _text(p.notices)
+
+
+@pytest.mark.parametrize("name, value", [
+    ("PLAIN", "ghp_abcdef"), ("PLAIN", "AKIAABCDEFG"), ("PLAIN", "xoxb-1"),
+    ("PLAIN", "a" * 32), ("MY_TOKEN", "zq9zq9"), ("PASSWD", "zq9zq9"), ("Authorization", "Bearer zq9zq9"),
+])
+def test_credential_shapes_are_noticed(tmp_path, name, value):
+    p = _load(tmp_path, f'[mcp.s]\nurl = "https://x.example"\nheaders = {{ {name} = "{value}" }}\n')
+    assert any(n.key == f"mcp.s.headers.{name}" for n in p.notices)
+    assert value not in _text(p.notices)
+
+
+def test_plain_literals_are_not_credentials(tmp_path):
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uv"\nenv = { REGION = "eu" }\n')
+    assert not [n for n in p.notices if n.key.startswith("mcp.s.env")]
+
+
+def test_no_problem_contains_a_value(tmp_path):
+    cases = [
+        f'command = "uv"\nenv = {{ API_KEY = 3, B = {{ name = "{SECRET}" }} }}',
+        f'command = "uv"\nenv = {{ B = {{ env = 3, extra = "{SECRET}" }} }}',
+        f'command = "uv"\nenv = {{ B = [ "{SECRET}" ] }}',
+        f'command = "uv"\nheaders = {{ B = "{SECRET}" }}',
+        f'url = "https://x.example"\nheaders = {{ B = {{ k = "{SECRET}" }} }}',
+        f'url = "https://x.example"\nheaders = "{SECRET}"',
+        f'command = "uv"\nenv = "{SECRET}"',
+        f'command = "uv"\nargs = ["{SECRET}"]\nurl = "https://x.example/{SECRET}"',
+        f'url = "ws://x.example/{SECRET}"',
+        f'url = "ftp://u:{SECRET}@x.example"',
+    ]
+    for body in cases:
+        problems = _errors(tmp_path, f"[mcp.s]\n{body}\n")
+        assert SECRET not in _text(problems), body
+
+
+def test_unset_env_notice(tmp_path, monkeypatch):
+    monkeypatch.delenv("SALES_TOKEN_XYZ", raising=False)
+    monkeypatch.chdir(tmp_path)
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uv"\nenv = { T = { env = "SALES_TOKEN_XYZ" } }\n')
+    [notice] = [n for n in p.notices if n.key == "mcp.s.env.T"]
+    assert "SALES_TOKEN_XYZ" in notice.message and "will fail to start" in notice.message
+
+
+def test_set_env_is_quiet(tmp_path, monkeypatch):
+    monkeypatch.setenv("SALES_TOKEN_XYZ", "v")
+    monkeypatch.chdir(tmp_path)
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uv"\nenv = { T = { env = "SALES_TOKEN_XYZ" } }\n')
+    assert not [n for n in p.notices if n.key == "mcp.s.env.T"]
+
+
+def test_dotenv_counts_as_set(tmp_path, monkeypatch):
+    monkeypatch.delenv("SALES_TOKEN_XYZ", raising=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("# c\nexport SALES_TOKEN_XYZ=abc\n")
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uv"\nenv = { T = { env = "SALES_TOKEN_XYZ" } }\n')
+    assert not [n for n in p.notices if n.key == "mcp.s.env.T"]
+    assert "abc" not in _text(p.notices)
+
+
+def test_mcp_egress_notice(tmp_path):
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uv"\n')
+    [notice] = [n for n in p.notices if n.key == "mcp.s"]
+    assert "egress guard does not filter" in notice.message
+
+
+def test_parse_names_the_given_file(tmp_path):
+    (tmp_path / "tools").mkdir()
+    tools, mcp, problems, notices = parse_tools_and_mcp(
+        {"python": ("no_such_pkg_xyz:f",)},
+        {"s": {"command": "uv", "args": ("a",), "url": "https://x.example"}},
+        root=tmp_path, file="agents/r.toml")
+    assert {p.file for p in problems} == {"agents/r.toml"}
+    assert {p.key for p in problems} == {"tools.python[0]", "mcp.s", "mcp.s.args"}
+    assert tools == ()
+    assert "s" not in mcp
