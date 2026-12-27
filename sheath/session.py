@@ -26,9 +26,9 @@ from .config import SheathConfig, SandboxConfig
 from .handles import Handle, HandleStore
 from .paths import safe_filename, safe_path, validate_segment
 from .behaviors import (
-    TODO_SOURCE_ID,
     Behaviors,
     WorkspaceTodoStore,
+    todo_provider,
     todos_open,
     todos_open_message,
 )
@@ -569,10 +569,7 @@ class Session:
             raise TypeError(
                 f"{', '.join(refused)}: refused, would give the model shell, file or agent access "
                 "outside the sandbox, safe_path and egress checks")
-        if prompt_overrides is not None and not isinstance(prompt_overrides, PromptOverrides):
-            raise TypeError("prompt_overrides must be a sheath.prompts.PromptOverrides")
-        if behaviors is not None and not isinstance(behaviors, Behaviors):
-            raise TypeError("behaviors must be a sheath.behaviors.Behaviors")
+        check_behavior_types(behaviors, prompt_overrides)
         fixed = sorted(_SHEATH_FIXED_KWARGS & maf_kwargs.keys())
         if fixed:
             raise TypeError(f"{', '.join(fixed)}: set by sheath; turn todos on with "
@@ -686,21 +683,19 @@ class Session:
         if "store" not in options and not _lacks_store_option(client):
             options["store"] = False
         maf_kwargs["default_options"] = options
-        harness_instructions = self.sheath_instructions(*bundles, overrides=prompt_overrides)
+        # A fragment a host blanked out (Override(replace="")) leaves no empty paragraph.
+        harness_parts = [self.sheath_instructions(*bundles, overrides=prompt_overrides)]
         for flag, fragment in ((behaviors.plan, "behavior.plan"),
                                (behaviors.verify, "behavior.verify")):
             if flag:
-                harness_instructions = (
-                    f"{harness_instructions}\n\n{render(fragment, prompt_overrides)}")
-        if _harness_extra:
-            harness_instructions = f"{harness_instructions}\n\n{_harness_extra}"
+                harness_parts.append(render(fragment, prompt_overrides))
+        harness_parts.append(_harness_extra or "")
+        harness_instructions = "\n\n".join(p for p in harness_parts if p)
         todo_kwargs: dict[str, Any] = {"disable_todo": True}
         if behaviors.todos:
-            from agent_framework import TodoProvider
-
-            todo_kwargs = {"disable_todo": False, "todo_provider": TodoProvider(
-                TODO_SOURCE_ID, instructions=render("behavior.todos", prompt_overrides),
-                store=WorkspaceTodoStore(self.todo_lists, _agent_path))}
+            todo_kwargs = {"disable_todo": False, "todo_provider": todo_provider(
+                render("behavior.todos", prompt_overrides),
+                WorkspaceTodoStore(self.todo_lists, _agent_path))}
         return create_harness_agent(
             client,
             name=name,
@@ -1100,6 +1095,14 @@ _GATE_REPLACED_WARNING = (
     "stops the agent finishing with open todos")
 
 
+def check_behavior_types(behaviors: Any, prompt_overrides: Any) -> None:
+    """Raise ``TypeError`` unless each is None or of its type (``create_agent``, ``Sheath``)."""
+    if prompt_overrides is not None and not isinstance(prompt_overrides, PromptOverrides):
+        raise TypeError("prompt_overrides must be a sheath.prompts.PromptOverrides")
+    if behaviors is not None and not isinstance(behaviors, Behaviors):
+        raise TypeError("behaviors must be a sheath.behaviors.Behaviors")
+
+
 def _add_loop(maf_kwargs: dict[str, Any],
               conditions: list[tuple[Callable[..., bool], Callable[..., str | None]]], *,
               replaced_warning: str | None = None) -> None:
@@ -1107,7 +1110,9 @@ def _add_loop(maf_kwargs: dict[str, Any],
 
     Each condition is a ``(should_continue, next_message)`` pair: a delegating agent's running
     tasks (the parent-wait loop), the verify gate's open todos. One loop serves them all: it
-    continues while any is true, and its nudge joins the messages of those that are.
+    continues while any is true, and its nudge joins the messages of those that are. On a run
+    without an ``AgentSession`` nothing keeps the history between passes, so each re-run is sent
+    the request and every earlier pass ahead of the nudge.
 
     Built here rather than through ``loop_should_continue``, which returns every pass joined
     together: ``return_final_only`` keeps only the final answer. A caller who passed
@@ -1122,16 +1127,28 @@ def _add_loop(maf_kwargs: dict[str, Any],
         if replaced_warning is not None:
             warnings.warn(replaced_warning, UserWarning, stacklevel=3)
         return
-    from agent_framework import AgentLoopMiddleware
+    from agent_framework import AgentLoopMiddleware, Message
 
-    from .subagents import _DropLoopNudges
+    from .subagents import _DropLoopNudges, _mark_carried
 
-    def should_continue(**kwargs: Any) -> bool:
-        return any(cond(**kwargs) for cond, _ in conditions)
+    def should_continue(**kwargs: Any) -> tuple[bool, str | None]:
+        # The nudge is built here, from the conditions true now, and handed to next_message as
+        # the loop's feedback: a condition that changes between the two calls cannot leave the
+        # re-run without its reminder.
+        active = [msg for cond, msg in conditions if cond(**kwargs)]
+        parts = [part for part in (msg(**kwargs) for msg in active) if part]
+        return bool(active), "\n\n".join(parts) or None
 
-    def next_message(**kwargs: Any) -> str | None:
-        parts = [msg(**kwargs) for cond, msg in conditions if cond(**kwargs)]
-        return "\n\n".join(p for p in parts if p) or None
+    def next_message(**kwargs: Any) -> Any:
+        nudge = kwargs.get("feedback")
+        if kwargs.get("session") is not None:
+            return nudge          # the session keeps the history; None re-sends the last input
+        # No session keeps the history, so the loop sends only what this returns: carry the
+        # request and every pass so far forward, then the nudge. _DropLoopNudges keeps the
+        # carried messages out of a streamed reply.
+        carried = [*kwargs["messages"], *kwargs["last_result"].messages]
+        nudges = [Message(role="user", contents=[nudge])] if nudge else []
+        return [*_mark_carried(carried), *nudges]
 
     loop_kw: dict[str, Any] = {}
     max_iterations = maf_kwargs.pop("loop_max_iterations", None)

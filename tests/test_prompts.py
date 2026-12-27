@@ -137,3 +137,23 @@ def test_recording_client_records_instructions_and_tools(tmp_path):
     assert "read_file" in req.tools and req.tools["read_file"]
     assert FRAGMENTS["core"].default in req.instructions
     assert req.messages
+
+
+@pytest.mark.parametrize("kw, field, got", [
+    ({"replace": 123}, "replace", "int"),
+    ({"append": b"x"}, "append", "bytes"),
+])
+def test_override_value_must_be_str(kw, field, got):
+    with pytest.raises(TypeError, match=f"Override.{field} must be a str, got {got}"):
+        Override(**kw)
+
+
+def test_fragment_override_must_be_an_override():
+    # A bare str has a .replace attribute, so it once slipped through and rendered as a bound method.
+    with pytest.raises(TypeError, match="override of 'behavior.plan' must be an Override, got str"):
+        PromptOverrides(fragments={"behavior.plan": "Plan carefully."})  # type: ignore[dict-item]
+
+
+def test_tool_description_must_be_a_str():
+    with pytest.raises(TypeError, match="tool description for 'read_file' must be a str, got int"):
+        PromptOverrides(tool_descriptions={"read_file": 5})  # type: ignore[dict-item]

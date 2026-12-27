@@ -16,6 +16,7 @@ from .publish import OnPublish
 from .status import StatusEvent
 from .behaviors import Behaviors
 from .prompts import PromptOverrides
+from .session import check_behavior_types
 from .subagents import SpawnPolicy, SubagentSpec
 
 if TYPE_CHECKING:
@@ -84,6 +85,7 @@ class Sheath:
                  prompt_overrides: PromptOverrides | None = None,
                  client_factory: Callable[[str], Any] | None = None,
                  subagent_middleware: Callable[[str], Any] | None = None) -> None:
+        check_behavior_types(behaviors, prompt_overrides)
         cfg = config or SheathConfig()
         if cfg.search.api_key is None:
             key = os.environ.get("TAVILY_API_KEY") or _dotenv_value("TAVILY_API_KEY")
@@ -163,6 +165,7 @@ class Sheath:
         ``SheathConfig.keep_conversation_workspaces``: when true, closing the conversation (or its
         idle expiry) releases it but leaves its workspace directory on disk.
         """
+        check_behavior_types(behaviors, prompt_overrides)
         return await self._sessions().aopen(session_id, tools=tools,
                                             agent_instructions=agent_instructions,
                                             on_publish=on_publish, agent_kwargs=agent_kwargs,
@@ -198,6 +201,7 @@ class Sheath:
         """
         from .conversation import Conversation
 
+        check_behavior_types(behaviors, prompt_overrides)
         sink = on_status if on_status is not None else self._on_status
         conv = await Conversation.acreate(
             id="oneshot", config=self.config, client=self._make_client(),

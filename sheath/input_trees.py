@@ -220,7 +220,7 @@ def instruction(trees: dict[str, InputTree],
         return None
     named = "; ".join(f"{t.path}/ ({t.description})" if t.description else f"{t.path}/"
                       for t in trees.values())
-    return render("input_trees", overrides, trees=named)
+    return render("input_trees", overrides, trees=named) or None
 
 
 def context_provider(session: Any, overrides: PromptOverrides | None = None) -> Any:

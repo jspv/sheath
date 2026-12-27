@@ -133,3 +133,30 @@ def test_exports():
     for name in ("Behaviors", "PromptOverrides", "Override", "Fragment", "FRAGMENTS"):
         assert name in sheath.__all__
     assert isinstance(FRAGMENTS["core"], Fragment)
+
+
+_BAD = [({"behaviors": {"todos": True}}, "behaviors must be a sheath.behaviors.Behaviors"),
+        ({"prompt_overrides": {"core": "x"}},
+         "prompt_overrides must be a sheath.prompts.PromptOverrides")]
+
+
+@pytest.mark.parametrize("kw, match", _BAD)
+def test_sheath_type_checks_at_construction(tmp_path, kw, match):
+    with pytest.raises(TypeError, match=match):
+        _sheath(tmp_path, RecordingChatClient([text("ok")]), **kw)
+
+
+@pytest.mark.parametrize("kw, match", _BAD)
+def test_per_call_args_type_checked_before_any_work(tmp_path, monkeypatch, kw, match):
+    async def no_conversation(*a, **k):
+        raise AssertionError("a conversation was built before the arguments were checked")
+
+    monkeypatch.setattr(Conversation, "acreate", no_conversation)
+    t = _sheath(tmp_path, RecordingChatClient([text("ok")]))
+    with pytest.raises(TypeError, match=match):
+        asyncio.run(t.asolve("q", **kw))
+    with pytest.raises(TypeError, match=match):
+        t.solve("q", **kw)
+    with pytest.raises(TypeError, match=match):
+        asyncio.run(t.aopen("s1", **kw))
+    assert t._manager is None or not t._manager._d

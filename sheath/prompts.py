@@ -94,7 +94,7 @@ _DEFAULTS: tuple[Fragment, ...] = (
         "complete each with a short reason as you finish it, and remove any that no longer apply, "
         "including ones left from an earlier request. Skip the list for a single-step task. Do "
         "not stop to ask the user about the list; keep working. Your current list is shown to "
-        "you before each step."
+        "you at the start of each run."
     )),
     Fragment("behavior.verify", (
         "Before you give your final answer, check it: re-derive the key figures from the data "
@@ -117,6 +117,10 @@ class Override:
     def __post_init__(self) -> None:
         if (self.replace is None) == (self.append is None):
             raise ValueError("an Override sets exactly one of replace or append")
+        field_name = "replace" if self.replace is not None else "append"
+        value = getattr(self, field_name)
+        if not isinstance(value, str):
+            raise TypeError(f"Override.{field_name} must be a str, got {type(value).__name__}")
 
 
 def _known_tool_names() -> list[str]:
@@ -142,6 +146,9 @@ class PromptOverrides:
             if frag is None:
                 raise ValueError(f"unknown prompt fragment {name!r}; known fragments: "
                                  + ", ".join(FRAGMENTS))
+            if not isinstance(ov, Override):
+                raise TypeError(f"override of {name!r} must be an Override, "
+                                f"got {type(ov).__name__}")
             if ov.replace is not None:
                 for ph in frag.placeholders:
                     if ph not in ov.replace:
@@ -151,7 +158,10 @@ class PromptOverrides:
         for tool, desc in descriptions.items():
             if tool not in known:
                 raise ValueError(f"unknown built-in tool {tool!r}; known tools: " + ", ".join(known))
-            if not isinstance(desc, str) or not desc.strip():
+            if not isinstance(desc, str):
+                raise TypeError(f"tool description for {tool!r} must be a str, "
+                                f"got {type(desc).__name__}")
+            if not desc.strip():
                 raise ValueError(f"tool description for {tool!r} must be a non-empty string")
         object.__setattr__(self, "fragments", MappingProxyType(fragments))
         object.__setattr__(self, "tool_descriptions", MappingProxyType(descriptions))

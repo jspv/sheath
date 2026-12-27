@@ -211,3 +211,19 @@ def test_spec_types_checked(tmp_path, field, value, match):
                                  **{field: value})}
     with pytest.raises(TypeError, match=match):
         _run(tmp_path, [text("x")], subagents=subs)
+
+
+def test_cleared_task_drops_its_list(tmp_path):
+    # A task's todo list goes when the task record does: one list per task, never kept after.
+    got: dict = {}
+    role, subs = _todo_role([_add("a"), text("t1"), _add("b", "t2"), text("t2")])
+    clear = lambda tid, i: tool_call(  # noqa: E731
+        "background_agents_clear_completed_task", {"task_id": tid}, f"x{i}")
+    script = [start("role", 1), wait([1], 1), results(1, 1),
+              start("role", 2), wait([2], 2), results(2, 2),
+              clear(1, 1), record(got, lambda m: text("done"))]
+    sess, _ = _run(tmp_path, script, subagents=subs)
+    assert "Task 1 cleared." in got["x1"]
+    keys = [k for k in sess.todo_lists if k.startswith("role#")]
+    # Task 2's list remains; task 1's is gone with its record.
+    assert len(keys) == 1 and [i.title for i in sess.todo_lists[keys[0]][0]] == ["b"]

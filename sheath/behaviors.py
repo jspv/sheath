@@ -11,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from agent_framework import AgentSession, TodoItem, TodoStore
+from agent_framework import AgentSession, TodoItem, TodoProvider, TodoStore
 
 TODO_SOURCE_ID = "sheath_todos"
 
@@ -70,6 +70,27 @@ def todos_open_message(lists: dict, path: str) -> Callable[..., str | None]:
                 "if it no longer applies. Only then give your final answer.")
 
     return _next_message
+
+
+def todo_provider(instructions: str, store: TodoStore) -> TodoProvider:
+    """The framework's todo tools over ``store``, with ``instructions`` as their wording.
+
+    The framework puts its own wording in place of an empty ``instructions``, so a host that
+    blanked ``behavior.todos`` out (``Override(replace="")``) gets a provider that adds none.
+    """
+    if instructions:
+        return TodoProvider(TODO_SOURCE_ID, instructions=instructions, store=store)
+    return _SilentTodoProvider(TODO_SOURCE_ID, store=store)
+
+
+class _SilentTodoProvider(TodoProvider):
+    """A ``TodoProvider`` that adds the todo tools and list but no instructions."""
+
+    async def before_run(self, *, agent: Any, session: Any, context: Any, state: Any) -> None:
+        before = len(context.instructions)
+        await super().before_run(agent=agent, session=session, context=context, state=state)
+        # What the framework added past ``before`` is its own default wording: drop it.
+        del context.instructions[before:]
 
 
 class WorkspaceTodoStore(TodoStore):

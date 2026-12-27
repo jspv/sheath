@@ -138,3 +138,79 @@ def test_gate_and_delegation_share_one_loop(tmp_path):
     # The task reminder first, then the todo reminder, in one nudge.
     assert "You still have 1 background task(s) running" in nudge
     assert nudge.index("background task(s) running") < nudge.index(_NUDGE)
+
+
+def _results(messages):
+    return [str(c.result) for m in messages for c in m.contents if c.type == "function_result"]
+
+
+def _bare(tmp_path, script, *, stream=False, **kw):
+    """Run the agent without an AgentSession: ``agent.run("TASK-ORIGINAL")``."""
+    client = RecordingChatClient(script)
+    kw.setdefault("bundles", ("files",))
+
+    async def main():
+        async with Session.create(SheathConfig(root_dir=tmp_path / "r")) as s:
+            agent = await s.create_agent(client, **kw)
+            if not stream:
+                return await agent.run("TASK-ORIGINAL"), []
+            response = agent.run("TASK-ORIGINAL", stream=True)
+            updates = [u async for u in response]
+            return await response.get_final_response(), updates
+
+    response, updates = asyncio.run(asyncio.wait_for(main(), 20))
+    return client, response, updates
+
+
+def test_sessionless_rerun_keeps_the_request_and_tool_work(tmp_path):
+    client, response, _ = _bare(tmp_path, [add("a"), text("early"), complete(1), text("final")],
+                                behaviors=_GATED)
+    assert response.text == "final"
+    rerun = next(r for r in client.requests if any(_NUDGE in t for t in _texts(r.messages)))
+    texts = _texts(rerun.messages)
+    assert "TASK-ORIGINAL" in texts          # the original request
+    assert "early" in texts                  # the answer the gate sent back
+    assert any("a" in r for r in _results(rerun.messages))   # the earlier todos_add result
+    # Every later request still carries the request.
+    assert all("TASK-ORIGINAL" in _texts(r.messages) for r in client.requests)
+
+
+def test_sessionless_streamed_rerun_does_not_repeat_earlier_output(tmp_path):
+    _, response, updates = _bare(tmp_path, [add("a"), text("early"), complete(1), text("final")],
+                                 behaviors=_GATED, stream=True)
+    assert response.text == "final"
+    streamed = [c.text for u in updates for c in u.contents if c.type == "text" and c.text]
+    # Each pass's text once, in order; neither the request nor a nudge, and nothing carried
+    # forward into the re-run is streamed again.
+    assert streamed == ["early", "final"]
+    assert [u.role for u in updates if u.role == "user"] == []
+    calls = [c.call_id for u in updates for c in u.contents if c.type == "function_call"]
+    assert calls == sorted(set(calls), key=calls.index)
+
+
+def test_loop_uses_the_conditions_true_at_should_continue(tmp_path):
+    # A condition true when the loop decides to continue but false a moment later must still
+    # get its nudge into the next pass: the nudge is decided with the decision, once.
+    from agent_framework import Agent
+
+    from sheath.session import _add_loop
+
+    calls = {"n": 0}
+
+    def flips(**kw):
+        calls["n"] += 1
+        return calls["n"] == 1
+
+    maf_kwargs: dict = {}
+    _add_loop(maf_kwargs, [(flips, lambda **kw: "FLIP-NUDGE")])
+    client = RecordingChatClient([text("one"), text("two")])
+    agent = Agent(client=client, middleware=maf_kwargs["middleware"])
+
+    async def main():
+        return await agent.run("go", session=agent.create_session())
+
+    response = asyncio.run(asyncio.wait_for(main(), 10))
+    assert response.text == "two"
+    assert len(client.requests) == 2
+    assert "FLIP-NUDGE" in _texts(client.requests[1].messages)
+    assert calls["n"] == 2       # once per pass: never re-evaluated to build the nudge

@@ -134,3 +134,11 @@ def test_store_roundtrip_and_source_id():
         return await store.load_state(None, source_id=TODO_SOURCE_ID)
 
     assert asyncio.run(go()) == ([], 3)
+
+
+def test_todos_wording_says_when_the_list_is_shown():
+    # The framework shows the list at the start of each run (each loop pass), not before each
+    # model step.
+    wording = FRAGMENTS["behavior.todos"].default
+    assert wording.endswith("Your current list is shown to you at the start of each run.")
+    assert "before each step" not in wording

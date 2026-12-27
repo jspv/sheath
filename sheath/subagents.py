@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import re
 from collections.abc import Callable, Mapping
@@ -212,14 +213,52 @@ class _ToolActivity(FunctionMiddleware):
         report_progress(f"failed: {refused[-1]}" if refused else "done", tool=name)
 
 
+# Set on the copies of the messages a session-less loop pass carries forward (see
+# ``_mark_carried``). Private, so it is never serialized to the model.
+_CARRIED = "_sheath_loop_carried"
+
+
+def _mark_carried(messages: list[Message]) -> list[Message]:
+    """Copies of ``messages`` whose contents are marked as carried forward by the loop.
+
+    Without a session the loop re-sends the history it is given, and on a streaming run it
+    yields each message it sends as an update. The mark lets ``_DropLoopNudges`` tell those
+    re-sent messages from new output; copies, so the caller's and the response's own messages
+    are not touched. A message already marked is reused.
+    """
+    out = []
+    for message in messages:
+        if message.contents and all(getattr(c, _CARRIED, False) for c in message.contents):
+            out.append(message)
+            continue
+        twin = copy.copy(message)
+        twin.contents = []
+        for content in message.contents:
+            content = copy.copy(content)
+            setattr(content, _CARRIED, True)
+            twin.contents.append(content)
+        out.append(twin)
+    return out
+
+
+def _is_loop_input(update: Any) -> bool:
+    """True for an update the loop yields for the input it sends the model: a nudge (always
+    ``role="user"``) or a message a session-less pass carries forward."""
+    if str(getattr(update, "role", "")) == "user":
+        return True
+    contents = getattr(update, "contents", None) or []
+    return bool(contents) and all(getattr(c, _CARRIED, False) for c in contents)
+
+
 class _DropLoopNudges(AgentMiddleware):
     """Keep the parent loop's nudges out of a streamed reply.
 
     Placed ahead of the loop middleware. On a streaming run the loop yields each nudge it sends
     the model as a ``role="user"`` update; a frontend would fold it into the assistant's text.
-    This skips those updates and returns the inner stream's own final response. The model's
-    text, including a premature "done" before it waits, is real output and stays. Non-streaming
-    runs pass through.
+    Without a session it also yields the history it carries into each re-run, which the client
+    has already streamed. This skips those updates and returns the inner stream's own final
+    response. The model's text, including a premature "done" before it waits, is real output
+    and stays. Non-streaming runs pass through.
     """
 
     async def process(self, context: Any, call_next: Callable[[], Any]) -> None:
@@ -231,7 +270,7 @@ class _DropLoopNudges(AgentMiddleware):
         async def updates() -> Any:
             try:
                 async for update in inner:
-                    if str(getattr(update, "role", "")) == "user":
+                    if _is_loop_input(update):
                         continue
                     yield update
             except BaseException:

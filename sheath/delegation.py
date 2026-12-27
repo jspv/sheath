@@ -28,7 +28,7 @@ from agent_framework._sessions import (
     enqueue_messages,
 )
 
-from .behaviors import Behaviors
+from .behaviors import Behaviors, todo_key
 from .prompts import FRAGMENTS, PromptOverrides, render
 
 _log = logging.getLogger(__name__)
@@ -714,6 +714,11 @@ class Delegation:
                     "Wait for it to complete before clearing.")
         record.unread = False
         self._records.remove(record)
+        # Its todo list (one per task run) goes with it, or the session's lists only grow.
+        key = todo_key(record.agent.path, record.sub_session)
+        todo_lists = getattr(self._session, "todo_lists", None)
+        if key and isinstance(todo_lists, dict):
+            todo_lists.pop(key, None)
         return f"Task {task_id} cleared."
 
     # --- spawning ---------------------------------------------------------------------------
@@ -1416,9 +1421,9 @@ class DelegationProvider(ContextProvider):
                     max_depth=max_depth, origin=session, write_to=write_to)
 
             spawn_tools.append(spawn_subagent)
+        note = render("delegation.provider", node.prompt_overrides)
         context.extend_instructions(
-            self.source_id, [render("delegation.provider", node.prompt_overrides) + "\n\n"
-                         + _listing(d.reachable(node))])
+            self.source_id, ["\n\n".join(p for p in (note, _listing(d.reachable(node))) if p)])
         sync_tools = [background_agents_start_task, background_agents_get_task_results,
                       background_agents_get_all_tasks, background_agents_continue_task,
                       background_agents_clear_completed_task]
@@ -1517,9 +1522,9 @@ class MessagingProvider(ContextProvider):
         # On the event loop, not a worker thread: they read and change shared state.
         for t in tools:
             t._invoke_sync_on_event_loop = True
-        if node.depth == 0:
-            context.extend_instructions(
-                self.source_id, [render("delegation.top_messaging", node.prompt_overrides)])
+        note = render("delegation.top_messaging", node.prompt_overrides)
+        if node.depth == 0 and note:      # a blanked-out note adds no empty instruction
+            context.extend_instructions(self.source_id, [note])
         context.extend_tools(self.source_id, [*tools, wait_for_message])
 
 
