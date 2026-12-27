@@ -57,7 +57,7 @@ sheath = "0.5.0"                      # plus the distribution of every connector
 "" = "gpt-6.1-sol"                    # agent path -> configured model name ("" is the top agent)
 checker = "gpt-5-mini"
 
-[models.snapshots]                    # only when known (from --probe); otherwise the table is absent
+[snapshots]                           # model name -> provider snapshot; only when known (from --probe); otherwise absent
 "gpt-6.1-sol" = "gpt-6.1-sol-2026-12-01"
 
 [[agent]]
@@ -200,7 +200,7 @@ Rules:
 - A changed fragment or `instructions` → kind `prompt`, mark `~`, `detail` naming the fragment (or "instructions as sent") and the number of changed lines, plus `see: sheath lock --diff <dir>`.
 - Added / removed tools → `+` / `-`; a changed description or schema → `~`.
 - A version difference is never drift by itself; it goes to `context` ("sheath 0.4.1 -> 0.5.0"), and becomes the `source` of each prompt or tool drift in that agent ("sheath 0.4.1 -> 0.5.0" for built-in fragments and tools, "agent-framework-core ..." for instructions-as-sent and framework tools, "MCP server \"sales\" 1.2.0 -> 1.3.0" for that server's tools). A config change's source is `sheath.toml` (or `agents/<name>.toml`) when the profile's own value changed, and the version change when only a default moved.
-- A snapshot difference (`models.snapshots`) → kind `model`, `~`, only when both sides know the snapshot.
+- A snapshot difference (`snapshots`) → kind `model`, `~`, only when both sides know the snapshot.
 - `format` reproduces the spec's layout exactly: first line `sheath: this run differs from <folder>/sheath.lock`, security lines first (`  ! security: ...`), then the others, then `To accept these changes: sheath lock <folder>`. With no drift it returns `""`.
 
 - [ ] **Step 1: Write the failing tests** (build `Lock` values directly):
@@ -242,7 +242,7 @@ Rules:
   - `test_check_unreachable_mcp`: lock with a working fixture server, then point it at `/nonexistent` → `--check` exit 3 and "not checked" naming the server; combined with a prompt change → exit 1.
   - `test_lock_unreachable_fails`: `/nonexistent` server → exit 1, `error:` naming the server, no file written.
   - `test_diff`: after an edit, `--diff` prints a unified diff containing the changed line, exit 0, the lock unchanged.
-  - `test_probe_records_snapshots`: `--probe` → the lock's `models.snapshots` maps the model to `m-2026-01-01`; the fake factory was called exactly once per distinct model.
+  - `test_probe_records_snapshots`: `--probe` → the lock's `snapshots` maps the model to `m-2026-01-01`; the fake factory was called exactly once per distinct model.
   - `test_check_without_lock`: `--check` with no lock → exit 1 and `run sheath lock` in the message.
   - `test_validate_reports_static_drift`: lock, change `sandbox.network` → `validate` exit 0 with a `notice:` line carrying the `!` security drift; no lock → the no-lock notice.
   - `test_python_api`: `lock_profile(d)` then `check_profile(d).has_drift is False`.
