@@ -9,6 +9,7 @@ e.g. to echo the tool results the model was given.
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any, Union
 
 from agent_framework import (
@@ -58,3 +59,30 @@ class StubChatClient(FunctionInvocationLayer, ChatMiddlewareLayer, BaseChatClien
             return ChatResponse(messages=Message(role="assistant", contents=[step]))
 
         return _response()
+
+
+@dataclass
+class RecordedRequest:
+    """What one model call was given: instructions (option plus system messages), tool
+    descriptions by name, and the messages."""
+
+    instructions: str
+    tools: dict[str, str]
+    messages: list = field(default_factory=list)
+
+
+class RecordingChatClient(StubChatClient):
+    """A ``StubChatClient`` that records every request it receives in ``requests``."""
+
+    def __init__(self, script: list[Union[Content, Callable[[list[Message]], Content]]]) -> None:
+        super().__init__(script)
+        self.requests: list[RecordedRequest] = []
+
+    def _inner_get_response(self, *, messages, stream, options, **kwargs):
+        seen = [str(options.get("instructions") or "")]
+        seen += [m.text for m in messages if m.role == "system"]
+        tools = {getattr(t, "name", ""): getattr(t, "description", "") or ""
+                 for t in options.get("tools") or []}
+        self.requests.append(RecordedRequest("\n".join(seen), tools, list(messages)))
+        return super()._inner_get_response(messages=messages, stream=stream, options=options,
+                                           **kwargs)
