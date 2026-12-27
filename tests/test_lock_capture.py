@@ -193,8 +193,16 @@ env = { SALES_KEY = { env = "SALES_KEY" }, MODE = "literal-env-value" }
 [mcp.remote]
 url = "https://user:hunter2@mcp.example/api?api_key=qsecret&x=1"
 headers = { Authorization = { env = "REMOTE_TOKEN" }, X-Static = "literal-header-value" }
+allowed_tools = ["query", "lookup"]
+tool_name_prefix = "r_"
 [mcp.token_srv]
 command = "t"
+[mcp.gh]
+command = "docker"
+args = ["run", "-e", "GITHUB_TOKEN=shortsecret1", "--header", "Authorization: Bearer hdrsecret2",
+        "-c", "API_KEY=inlinesecret3 srv", "img"]
+[mcp.web]
+url = "https://mcp.example/hooks/pathsecret4/sse?x=1#token=fragsecret5&page=2"
 """
 
 
@@ -206,7 +214,14 @@ def test_static_config_mcp_declarations(tmp_path, monkeypatch):
     c = lock.config
     assert c["mcp.sales.transport"] == "stdio"
     assert c["mcp.sales.command"] == "sales-server"
-    assert c["mcp.sales.args"] == ["--port", "8080", "--api-key", "***", "***", "***"]
+    assert c["mcp.sales.args"] == ["--port", "8080", "--api-key", "***", "--token=***", "***"]
+    assert c["mcp.gh.args"] == ["run", "-e", "GITHUB_TOKEN=***", "--header", "Authorization: ***",
+                                "-c", "API_KEY=*** srv", "img"]
+    # A credential in a URL path is not detected (documented); one in the fragment is.
+    assert c["mcp.web.url"] == "https://mcp.example/hooks/pathsecret4/sse?x=1#token=***&page=2"
+    assert c["mcp.sales.allowed_tools"] == "none" and c["mcp.sales.tool_name_prefix"] == "none"
+    assert c["mcp.remote.allowed_tools"] == ["query", "lookup"]
+    assert c["mcp.remote.tool_name_prefix"] == "r_"
     assert c["mcp.sales.url"] == "none"
     assert c["mcp.sales.env"] == ["MODE", "SALES_KEY"]
     assert c["mcp.sales.headers"] == []
@@ -219,18 +234,33 @@ def test_static_config_mcp_declarations(tmp_path, monkeypatch):
     assert c["role.r.mcp.sales.env"] == []
     text = lock_to_toml(lock)
     for secret in ("hunter2", "qsecret", "plainvalue123", "abc", "sk-literalsecret",
-                   "literal-env-value", "literal-header-value", "env-secret"):
+                   "literal-env-value", "literal-header-value", "env-secret", "shortsecret1",
+                   "hdrsecret2", "inlinesecret3", "fragsecret5"):
         assert secret not in text, secret
 
 
 def test_mcp_args_redaction_is_the_loaders_check():
     from sheath.lock_capture import _redact_args
-    from sheath.profile_tools import _credential_args
+    from sheath.profile_tools import _credential_args, _redacted_args
 
-    args = ["--x", "ghp_abc", "-p", "1", "--password", "pw", "AKIAXYZ"]
-    flagged = set(_credential_args(args))
-    assert flagged
-    assert _redact_args(args) == ["***" if i in flagged else a for i, a in enumerate(args)]
+    args = ["--x", "ghp_abc", "-p", "1", "--password", "pw", "AKIAXYZ", "-e", "MY_TOKEN=v"]
+    assert _redact_args(args) == _redacted_args(args)
+    changed = [i for i, (a, b) in enumerate(zip(args, _redact_args(args))) if a != b]
+    assert changed == _credential_args(args) == [1, 5, 6, 8]
+
+
+def test_url_path_credentials_are_documented():
+    from sheath.lock_capture import _redact_url
+
+    phrase = "a credential in a URL path is not detected; keep secrets in env"
+    assert phrase in " ".join(_redact_url.__doc__.split())
+    docs = Path(__file__).parent.parent / "docs" / "customizing.md"
+    assert phrase in " ".join(docs.read_text(encoding="utf-8").split())
+
+
+def test_static_config_role_description(tmp_path):
+    lock = _capture(tmp_path, files={"agents/r.toml": 'description = "Checks the totals."\n'})
+    assert lock.config["role.r.description"] == "Checks the totals."
 
 
 def test_no_secret_values(tmp_path, monkeypatch):

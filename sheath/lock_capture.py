@@ -41,7 +41,7 @@ from .config import SheathConfig
 from .handles import HandleStore
 from .lock import AgentLock, CodeLock, Lock, LockError, McpLock, ToolLock, lock_to_toml
 from .paths import PathEscapesRootError, safe_path
-from .profile_tools import McpSpec, _credential_args, _name_is_credential
+from .profile_tools import McpSpec, _name_is_credential, _redacted_args
 from .profiles import Profile
 from .prompts import PromptOverrides, render
 from .session import Session
@@ -182,6 +182,7 @@ def capture_config(profile: Profile) -> dict[str, Any]:
         p = f"role.{name}"
         for server in role.mcp.values():
             out.update(_mcp_config(f"{p}.mcp", server))
+        out[f"{p}.description"] = role.description
         out[f"{p}.bundles"] = _value(role.bundles or profile.bundles)
         out[f"{p}.model"] = role.model or model.name
         out[f"{p}.max_round_trips"] = _value(role.max_round_trips)
@@ -205,13 +206,14 @@ def _mcp_config(prefix: str, server: McpSpec) -> dict[str, Any]:
         f"{p}.url": "none" if server.url is None else _redact_url(server.url),
         f"{p}.env": sorted(server.env),
         f"{p}.headers": sorted(server.headers),
+        f"{p}.allowed_tools": _value(server.allowed_tools),
+        f"{p}.tool_name_prefix": _value(server.tool_name_prefix),
     }
 
 
 def _redact_args(args: tuple[str, ...] | list[str]) -> list[str]:
-    """``args`` with each item the loader's credential notice flags replaced by ``***``."""
-    flagged = set(_credential_args(list(args)))
-    return ["***" if i in flagged else a for i, a in enumerate(args)]
+    """``args`` as the loader's credential notice sees them: each flagged value is ``***``."""
+    return _redacted_args(list(args))
 
 
 def _refuse_secretish(config: Mapping[str, Any]) -> None:
@@ -225,8 +227,9 @@ def _refuse_secretish(config: Mapping[str, Any]) -> None:
 
 
 def _redact_url(url: str) -> str:
-    """``url`` with its user info shown as ``***`` and the value of each query parameter that
-    names a credential replaced by ``***``; anything else as written."""
+    """``url`` with its user info shown as ``***`` and the value of each query or fragment
+    parameter that names a credential replaced by ``***``; anything else as written. Note: a
+    credential in a URL path is not detected; keep secrets in env (or a header)."""
     try:
         parts = urlsplit(url)
     except ValueError:
@@ -234,16 +237,21 @@ def _redact_url(url: str) -> str:
     netloc = parts.netloc
     if "@" in netloc:
         netloc = "***@" + netloc.rpartition("@")[2]
-    query = parts.query
-    if query:
-        pairs = [p.partition("=") for p in query.split("&")]
-        if any(_name_is_credential(unquote(k)) for k, _, _ in pairs):
-            query = "&".join(
-                k + (sep and "=" + ("***" if _name_is_credential(unquote(k)) else v))
-                for k, sep, v in pairs)
-    if (netloc, query) == (parts.netloc, parts.query):
+    query, fragment = _redact_params(parts.query), _redact_params(parts.fragment)
+    if (netloc, query, fragment) == (parts.netloc, parts.query, parts.fragment):
         return url
-    return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+    return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
+
+
+def _redact_params(text: str) -> str:
+    """``a=1&token=x`` with the value of each parameter that names a credential as ``***``."""
+    if not text:
+        return text
+    pairs = [p.partition("=") for p in text.split("&")]
+    if not any(_name_is_credential(unquote(k)) for k, _, _ in pairs):
+        return text
+    return "&".join(k + (sep and "=" + ("***" if _name_is_credential(unquote(k)) else v))
+                    for k, sep, v in pairs)
 
 
 def capture_models(profile: Profile) -> dict[str, str]:

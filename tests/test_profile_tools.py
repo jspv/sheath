@@ -326,6 +326,11 @@ def test_http_server_notice_does_not_claim_a_host_program(tmp_path):
     ([SECRET], 0),
     (["serve", "ghp_abcdefghijklmnop"], 1),
     (["--password", "hunter2"], 1),
+    (["run", "-e", "GITHUB_TOKEN=shortsecret1", "img"], 2),
+    (["--header", "Authorization: Bearer hdrsecret2"], 1),
+    (["-H", "X-Custom: hdrsecret2"], 1),
+    (["serve", "Authorization: Bearer hdrsecret2"], 1),
+    (["-c", "API_KEY=inlinesecret3 srv"], 1),
 ])
 def test_stdio_args_credentials_are_noticed(tmp_path, args, index):
     p = _load(tmp_path, '[mcp.s]\ncommand = "uv"\nargs = ' + json.dumps(args) + "\n")
@@ -333,8 +338,34 @@ def test_stdio_args_credentials_are_noticed(tmp_path, args, index):
     assert [n.key for n in found] == [f"mcp.s.args[{index}]"]
     assert "credential" in found[0].message and "env" in found[0].fix
     text = _text(p.notices)
-    for value in (SECRET, "ghp_abcdefghijklmnop", "hunter2"):
+    for value in (SECRET, "ghp_abcdefghijklmnop", "hunter2", "shortsecret1", "hdrsecret2",
+                  "inlinesecret3"):
         assert value not in text
+
+
+def test_plain_header_and_assignment_args_are_quiet(tmp_path):
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uvx"\n'
+                        'args = ["-e", "MODE=fast", "-c", "LEVEL=3 srv", "Accept: text/plain"]\n')
+    assert not [n for n in p.notices if n.key.startswith("mcp.s.args")]
+
+
+def test_redacted_args_keep_the_rest_of_the_item():
+    from sheath.profile_tools import _credential_args, _redacted_args
+
+    args = ["run", "-e", "GITHUB_TOKEN=shortsecret1", "--header", "Authorization: Bearer x",
+            "-c", "API_KEY=inlinesecret3 srv", "--token=abc", "--password", "pw", SECRET, "img"]
+    assert _redacted_args(args) == [
+        "run", "-e", "GITHUB_TOKEN=***", "--header", "Authorization: ***",
+        "-c", "API_KEY=*** srv", "--token=***", "--password", "***", "***", "img"]
+    assert _credential_args(args) == [2, 4, 6, 7, 9, 10]
+    padded = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0NTY3ODk=="   # base64, ends in "=="
+    assert _redacted_args(["serve", padded, "--x=sk-abc"]) == ["serve", "***", "--x=***"]
+
+
+def test_url_fragment_credentials_are_noticed(tmp_path):
+    p = _load(tmp_path, '[mcp.s]\nurl = "https://mcp.example/sse#token=fragsecret5"\n')
+    assert [n for n in p.notices if n.key == "mcp.s.url"]
+    assert "fragsecret5" not in _text(p.notices)
 
 
 def test_plain_stdio_args_are_quiet(tmp_path):

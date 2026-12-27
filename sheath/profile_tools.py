@@ -115,9 +115,12 @@ def _looks_like_credential(name: str, value: str) -> bool:
 
 
 def _url_has_credentials(url: str) -> bool:
+    """User info, or a query or fragment parameter that names a credential. A credential in
+    the path cannot be told from any other path segment and is not detected."""
     parts = urlsplit(url)
     return bool(parts.username or parts.password
-                or any(_name_is_credential(k) for k, _ in parse_qsl(parts.query)))
+                or any(_name_is_credential(k) for k, _ in parse_qsl(parts.query))
+                or any(_name_is_credential(k) for k, _ in parse_qsl(parts.fragment)))
 
 
 def _dotenv_names() -> set[str]:
@@ -138,22 +141,51 @@ def _is_local_ref(ref: str) -> bool:
     return module == "tools" or module.startswith("tools.")
 
 
-def _credential_args(args: tuple[str, ...] | list[str]) -> list[int]:
-    """Indexes of ``args`` that look like a literal credential: a token-shaped value, the value
-    of ``--name=value`` or of the item after ``--name``, where the name is a credential's."""
-    found = []
+_HEADER_ITEM = re.compile(r"(?P<name>[A-Za-z0-9_-]+):(?P<space>\s*)(?P<value>\S.*)", re.DOTALL)
+_HEADER_FLAGS = ("--header", "-H")
+_REDACTED = "***"
+
+
+def _redact_token(token: str) -> str:
+    """One whitespace-free token, with a credential in it replaced by ``***``: the value of
+    ``NAME=value`` or ``--name=value`` where the name is a credential's or the value is
+    token-shaped, or the whole token when it is token-shaped itself."""
+    name, sep, value = token.partition("=")
+    assignment = bool(sep and name and value)
+    if assignment and _name_is_credential(name):
+        return name + "=" + _REDACTED
+    if not token.startswith("-") and _looks_like_credential("", token):
+        return _REDACTED            # before the next test: base64 padding is not an "="
+    if assignment and _looks_like_credential("", value):
+        return name + "=" + _REDACTED
+    return token
+
+
+def _redacted_args(args: tuple[str, ...] | list[str]) -> list[str]:
+    """``args`` with every literal credential replaced by ``***``, keeping the rest of its item
+    (``GITHUB_TOKEN=***``, ``Authorization: ***``). Flagged: the value of a ``Header: value``
+    item after ``--header``/``-H`` or of one whose name is a credential's; the item after a
+    ``--name`` flag that names a credential; and, in each whitespace-separated token of an
+    item, a ``NAME=value`` value whose name is a credential's or that is token-shaped, or a
+    token-shaped token. The lock writes these; ``_credential_args`` notices them."""
+    out = []
     for i, arg in enumerate(args):
-        name, sep, value = arg.partition("=")
-        if sep and name.startswith("-") and value:
-            hit = _looks_like_credential(name, value)
+        prev = args[i - 1] if i else ""
+        header = _HEADER_ITEM.fullmatch(arg)
+        if header and (prev in _HEADER_FLAGS or _name_is_credential(header["name"])):
+            out.append(header["name"] + ":" + (header["space"] or " ") + _REDACTED)
+        elif (arg and not arg.startswith("-") and prev.startswith("-") and "=" not in prev
+              and _name_is_credential(prev)):
+            out.append(_REDACTED)
         else:
-            prev = args[i - 1] if i else ""
-            flag = prev.startswith("-") and "=" not in prev and _name_is_credential(prev)
-            hit = bool(arg) and not arg.startswith("-") and (
-                flag or _looks_like_credential("", arg))
-        if hit:
-            found.append(i)
-    return found
+            out.append("".join(part if part.isspace() or not part else _redact_token(part)
+                               for part in re.split(r"(\s+)", arg)))
+    return out
+
+
+def _credential_args(args: tuple[str, ...] | list[str]) -> list[int]:
+    """Indexes of ``args`` that hold a literal credential: those ``_redacted_args`` changes."""
+    return [i for i, (a, b) in enumerate(zip(args, _redacted_args(args))) if a != b]
 
 
 def _check_tool_ref(ref: str, root: Path) -> tuple[str, str] | None:

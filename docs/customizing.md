@@ -309,6 +309,7 @@ description = "Read-only sales data."
   (in `env`, `headers` or a stdio server's `args`: a token-shaped value, `--token=...`, or the
   item after `--password`), and a URL carrying user info or a secret query parameter. No notice
   shows the value. Pass a stdio server's secret through `env` rather than `args`.
+  Note: a credential in a URL path is not detected; keep secrets in env.
 - **Each conversation gets its own server instance** (the profile wraps every server in
   `tool_factory`), so conversations never share a connection.
 - Every server prints a notice: it makes its own network calls, which the egress guard does not
