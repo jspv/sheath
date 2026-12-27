@@ -37,6 +37,7 @@ from sheath.runtime._normalize import (
     Unconvertible,
     frame_as_json,
     normalize,
+    parquet_can_hold,
 )
 
 
@@ -1896,3 +1897,48 @@ def test_an_exception_holding_a_framework_object():
     assert n.value == {"type": "ValueError", "args": ["bad", {"type": "text", "text": "visible"}]}
     assert n.note == ("stored as JSON from ValueError; may be incomplete; "
                       "stored as JSON from Content; may be incomplete")
+
+
+# --- parquet_can_hold ------------------------------------------------------------------------
+
+def _nested(n, wrap=lambda v: [v]):
+    value = 1
+    for _ in range(n):
+        value = wrap(value)
+    return value
+
+
+def _cell(value):
+    cells = np.empty(1, dtype=object)
+    cells[0] = value
+    return pd.DataFrame({"a": cells})
+
+
+def test_what_parquet_can_hold_reads_back(tmp_path):
+    # Deeper than this, pyarrow writes a file it can't open again (or crashes).
+    for wrap in (lambda v: [v], lambda v: {"a": v}, lambda v: [{"a": v}]):
+        limit = max(n for n in range(1, MAX_DEPTH + 5) if parquet_can_hold(_cell(_nested(n, wrap))))
+        assert limit >= MAX_DEPTH // 2
+        _cell(_nested(limit, wrap)).to_parquet(tmp_path / "x")
+        assert len(pd.read_parquet(tmp_path / "x")) == 1
+        assert not parquet_can_hold(_cell(_nested(limit + 1, wrap)))
+
+
+def test_parquet_guard_does_not_scan_typed_columns(monkeypatch):
+    df = pd.DataFrame({"i": [1], "f": [0.5], "t": pd.to_datetime(["2026-01-02"]),
+                       "s": pd.array(["x"], dtype="str"), "p": pd.period_range("2026", periods=1),
+                       "v": pd.arrays.IntervalArray.from_breaks([0, 1])})
+    df.columns = pd.Index(list(df.columns), dtype="str")
+
+    looked_at = []
+    objects = _normalize._objects
+    monkeypatch.setattr(_normalize, "_objects",
+                        lambda values: looked_at.append(objects(values)) or looked_at[-1])
+    assert parquet_can_hold(df)
+    assert all(len(items) == 0 for items in looked_at)
+    assert len(looked_at) == 5  # the index, the columns, and s, p and v, whose kind is "O"
+
+
+def test_parquet_guard_allows_ordinary_sharing():
+    row = [0.5] * 100
+    assert parquet_can_hold(pd.DataFrame({"a": [row] * 10_000}))

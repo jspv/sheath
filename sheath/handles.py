@@ -10,14 +10,21 @@ import re
 import stat
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 from . import workspace
 from .paths import PathEscapesRootError, safe_path
-from .runtime._normalize import Normalized, TooLarge, Unconvertible, frame_as_json
+from .runtime._normalize import (
+    MAX_DEPTH,
+    Normalized,
+    TooLarge,
+    Unconvertible,
+    frame_as_json,
+    parquet_can_hold,
+)
 
 _PREVIEW_CHARS = 800  # dataframe and uploaded-input previews
 # json and text previews: whole up to this many characters, else the head and the tail.
@@ -46,7 +53,8 @@ _PREVIEW_READ_BYTES = 4096
 
 # Ids that sandboxed code may name a handle with. One path segment, no leading dot, so the
 # id can be used directly as a filename stem under handles/.
-HANDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+# Use fullmatch(): "$" would also match before a final newline.
+HANDLE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _KIND_EXT = {"dataframe": ".parquet", "json": ".json", "text": ".txt"}
 
 
@@ -104,6 +112,197 @@ def first_group_too_large(pf: Any) -> int | None:
         return None
     size = int(pf.metadata.row_group(0).total_byte_size)
     return size if size > _MAX_PREVIEW_GROUP_BYTES else None
+
+
+# A Parquet schema may nest this many groups; a list takes two.
+_MAX_SCHEMA_DEPTH = 2 * MAX_DEPTH + 10
+# The footer is walked in Python, so its size bounds the time that takes.
+_MAX_FOOTER_BYTES = 16 * 1024 * 1024
+
+
+def _check_parquet_footer(path: Path) -> None:
+    """Raise ``ValueError`` for a Parquet file that would kill this process when opened.
+
+    pyarrow builds and converts schemas recursively, so a few kilobytes written by sandboxed
+    code can overflow the C stack; and it aborts when the statistics of a column whose type
+    contradicts the schema are read. So the footer (a Thrift struct in the compact encoding) is
+    read here first. Anything out of the ordinary is refused, so that pyarrow can't understand
+    the bytes differently.
+    """
+    with path.open("rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        f.seek(max(0, size - 8))
+        tail = f.read(8)
+        length = int.from_bytes(tail[:4], "little")
+        if tail[4:] != b"PAR1" or length > size - 8:
+            raise ValueError("not a Parquet file")
+        if length > _MAX_FOOTER_BYTES:
+            raise ValueError("the Parquet footer is too large")
+        f.seek(size - 8 - length)
+        footer = f.read(length)
+    try:
+        _FooterReader(footer).check()
+    except IndexError:
+        raise ValueError("the Parquet footer is cut short") from None
+
+
+class _FooterReader:
+    """Just enough of Thrift's compact encoding to skip values and check the schema."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        self.pos = 0
+
+    def byte(self) -> int:
+        self.pos += 1
+        return self.data[self.pos - 1]
+
+    def varint(self) -> int:
+        value = shift = 0
+        while True:
+            byte = self.byte()
+            value |= (byte & 0x7F) << shift
+            if byte < 0x80:
+                return value
+            shift += 7
+            if shift > 63:
+                raise ValueError("malformed Parquet footer")
+
+    def small(self) -> int:
+        """A zigzag integer that must fit in 32 bits, as pyarrow would cut it to that."""
+        value = self.varint()
+        if value >> 32:
+            raise ValueError("malformed Parquet footer")
+        return (value >> 1) ^ -(value & 1)
+
+    def fields(self) -> Iterator[tuple[int, int]]:
+        """(field id, type) for each field of a struct. The caller reads or skips the value.
+        Every writer goes in order; a field given twice could be read in two ways."""
+        last = 0
+        while header := self.byte():
+            field = last + (header >> 4) if header >> 4 else self.small()
+            if not last < field < 1 << 15:
+                raise ValueError("malformed Parquet footer")
+            yield field, header & 0x0F
+            last = field
+
+    def list_header(self) -> tuple[int, int]:
+        header = self.byte()
+        count = header >> 4
+        return (self.varint() if count == 15 else count), header & 0x0F
+
+    def skip(self, kind: int, *, in_struct: bool = True, depth: int = 0) -> None:
+        if kind in (4, 5, 6):  # integers
+            self.varint()
+        elif kind == 8:  # bytes
+            length = self.varint()
+            self.pos += length
+        elif kind in (1, 2):  # a bool field is all in its header
+            self.pos += 0 if in_struct else 1
+        elif kind == 3:
+            self.pos += 1
+        elif kind == 7:
+            self.pos += 8
+        elif depth > 32:
+            raise ValueError("malformed Parquet footer")
+        elif kind == 12:
+            for _, inner in self.fields():
+                self.skip(inner, depth=depth + 1)
+        elif kind in (9, 10):  # list, set
+            count, inner = self.list_header()
+            for _ in range(count):
+                self.skip(inner, in_struct=False, depth=depth + 1)
+                if self.pos > len(self.data):
+                    raise IndexError
+        elif kind == 11:  # map
+            count = self.varint()
+            kinds = self.byte() if count else 0
+            for _ in range(count):
+                self.skip(kinds >> 4, in_struct=False, depth=depth + 1)
+                self.skip(kinds & 0x0F, in_struct=False, depth=depth + 1)
+                if self.pos > len(self.data):
+                    raise IndexError
+        else:
+            raise ValueError("malformed Parquet footer")
+
+    def structs(self) -> Iterator[None]:
+        """Once for each struct in a list of them. The caller reads the struct."""
+        count, inner = self.list_header()
+        if inner != 12:
+            raise ValueError("malformed Parquet footer")
+        for _ in range(count):
+            yield
+
+    def check(self) -> None:
+        columns: list[int] | None = None
+        for field in self.fields():
+            if field == (2, 9):
+                columns = self.schema()
+            elif field == (4, 9):
+                for _ in self.structs():
+                    if self.row_group() != columns:
+                        raise ValueError("the Parquet columns do not match the schema")
+            else:
+                self.skip(field[1])
+        if columns is None:
+            raise ValueError("the Parquet footer has no schema")
+
+    def schema(self) -> list[int]:
+        """The physical type of each column."""
+        columns = []
+        # The tree is flattened depth first; each entry says how many children follow it.
+        waiting: list[int] = []
+        for _ in self.structs():
+            kind, children = None, 0
+            for field in self.fields():
+                if field == (1, 5):
+                    kind = self.small()
+                elif field == (5, 5):
+                    children = self.small()
+                else:
+                    self.skip(field[1])
+            while waiting and not waiting[-1]:
+                waiting.pop()
+            if waiting:
+                waiting[-1] -= 1
+            if children:
+                waiting.append(children)
+                if children < 0 or len(waiting) > _MAX_SCHEMA_DEPTH:
+                    raise ValueError(
+                        f"the Parquet schema is nested more than {_MAX_SCHEMA_DEPTH} levels")
+            elif kind is not None:
+                columns.append(kind)
+        return columns
+
+    def row_group(self) -> list[int | None]:
+        """The physical type each column chunk claims."""
+        columns = []
+        for field in self.fields():
+            if field != (1, 9):
+                self.skip(field[1])
+                continue
+            for _ in self.structs():
+                kind = None
+                for part in self.fields():
+                    if part != (3, 12):
+                        self.skip(part[1])
+                        continue
+                    for detail in self.fields():
+                        if detail == (1, 5):
+                            kind = self.small()
+                        else:
+                            self.skip(detail[1])
+                columns.append(kind)
+        return columns
+
+
+class _NestedTooDeeply(ValueError):
+    """A frame that pyarrow must not be given."""
+
+
+def _joined(*notes: str | None) -> str | None:
+    """One note from several, the most important first: a long note is cut at the end."""
+    return "; ".join(note for note in notes if note) or None
 
 
 class HandleTamperedError(RuntimeError):
@@ -329,7 +528,16 @@ class HandleStore:
     def put(self, obj: Any, source: str, *, id: str | None = None,
             kind: str | None = None, ext: str | None = None,
             note: str | None = None) -> Handle:
-        return self._put(obj, source, id=id, kind=kind, ext=ext, note=note)
+        """Store ``obj``. A frame nested so deeply that pyarrow would crash on it is stored as
+        JSON, with a note saying how to rebuild it."""
+        with self._lock:
+            counter = self._counter
+            try:
+                return self._put(obj, source, id=id, kind=kind, ext=ext, note=note)
+            except _NestedTooDeeply:
+                self._counter = counter  # nothing was stored under that id
+            n = frame_as_json(obj)
+            return self._put(n.value, source, id=id, kind=n.kind, note=_joined(n.note, note))
 
     def _put(self, obj: Any, source: str, *, id: str | None = None, kind: str | None = None,
              ext: str | None = None, note: str | None = None,
@@ -392,8 +600,7 @@ class HandleStore:
                 except Exception:  # noqa: BLE001 - pandas and pyarrow raise many types
                     self._counter = counter  # nothing was stored under that id
                 fallback = frame_as_json(n.value, max_bytes=max_bytes)
-                note = "; ".join(x for x in (n.note, fallback.note) if x) or None
-                n = Normalized(fallback.kind, fallback.value, note)
+                n = Normalized(fallback.kind, fallback.value, _joined(fallback.note, n.note))
             try:
                 return self._put(n.value, source, kind=n.kind, note=n.note, **options)
             except UnicodeError:
@@ -430,6 +637,8 @@ class HandleStore:
 
     def _write_dataframe(self, hid: str, df: Any, source: str,
                          max_bytes: int | None) -> Handle:
+        if not parquet_can_hold(df):
+            raise _NestedTooDeeply("the frame is nested too deeply for Parquet")
         rel = f"handles/{hid}.parquet"
         described = self._store("dataframe", rel, lambda tmp: df.to_parquet(tmp), max_bytes)
         return Handle(id=hid, kind="dataframe", path=rel, source=source, **described)
@@ -482,6 +691,7 @@ class HandleStore:
         """
         import pyarrow.parquet as pq
 
+        _check_parquet_footer(path)  # first: opening a hostile file can kill the process
         pf = pq.ParquetFile(path)
         n_rows = int(pf.metadata.num_rows)
         schema_df = pf.schema_arrow.empty_table().to_pandas()
@@ -648,7 +858,7 @@ class HandleStore:
         running. A payload that cannot be described is deleted and the call raises.
         """
         with self._lock:
-            if not isinstance(id, str) or not HANDLE_ID_RE.match(id):
+            if not isinstance(id, str) or not HANDLE_ID_RE.fullmatch(id):
                 raise ValueError(f"invalid handle id {id!r}: use letters, digits, '_', '-', "
                                  f"'.', starting with a letter or digit, at most 64 chars")
             ext = _KIND_EXT.get(kind) if isinstance(kind, str) else None
@@ -820,7 +1030,8 @@ class HandleStore:
             return json.loads(path.read_text(encoding="utf-8"))
         if handle.kind == "binary":
             return str(path)  # binary content is opened by a library; hand back the path
-        return path.read_text(encoding="utf-8")
+        with path.open(encoding="utf-8", newline="") as f:  # keep line endings as they are
+            return f.read()
 
     def _verify_digest(self, handle: Handle, path: Path) -> None:
         """Fail closed if a handle's bytes changed since its metadata was derived.

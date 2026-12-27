@@ -955,3 +955,36 @@ def test_a_crash_without_output_is_reported(tmp_path):
     sb, _ = _sandbox(tmp_path)
     res = sb.run_code("import os\nos.kill(os.getpid(), 9)\n")
     assert res.error == "sheath: the script crashed or was killed (exit code -9)"
+
+
+def test_text_loads_exactly_as_saved(tmp_path):
+    sb, store = _sandbox(tmp_path)
+    res = sb.run_code("save('t', 'a\\r\\nb\\rc\\n')\n")
+    assert res.error is None, res.error
+    assert store.get("t") == "a\r\nb\rc\n"
+    assert sb.run_code("load('t')\n").result == "a\r\nb\rc\n"
+
+
+def test_handle_id_with_a_trailing_newline_is_refused(tmp_path):
+    sb, store = _sandbox(tmp_path)
+    assert "invalid handle id" in sb.run_code("save('a\\n', 1)\n").error
+    res = sb.run_code(_forge("rec('a\\n')\n"))
+    assert res.new_handles == [] and "1 handle record(s) rejected" in res.error
+
+
+@pytest.mark.parametrize("value", ["index", "shared", "view"])
+def test_other_frames_pyarrow_cannot_follow_end_cleanly(tmp_path, value):
+    sb, _ = _sandbox(tmp_path)
+    res = sb.run_code(
+        "import pandas as pd\n"
+        "v = []\nv.append(v)\n"
+        "s = [1]\nfor _ in range(60):\n    s = [s, s]\n"
+        "d = {}\nd['a'] = d.values()\n"
+        "frames = {'index': lambda: pd.DataFrame({'a': [1]}, index=pd.Index([v], dtype=object)),\n"
+        "          'shared': lambda: pd.DataFrame({'a': [s]}),\n"
+        "          'view': lambda: pd.DataFrame({'a': [[d.values()]]})}\n"
+        f"save('f', frames[{value!r}]())\n")
+    if value == "shared":
+        assert "save('f'): value is larger than" in res.error
+    else:
+        assert res.error is None and res.new_handles == ["f"]

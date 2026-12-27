@@ -30,6 +30,7 @@ ITER_MAX_BYTES = 100 * 1024 * 1024  # generator cap when the caller sets no max_
 # Shared data is converted once, but serializing writes it out every time. This is how much
 # those repeats may add when max_bytes doesn't stop them first; distinct data is not limited.
 _REPEAT_BYTES = 1 << 30
+_MAX_REPEATS = 1 << 25  # list items that shared cells may add before Parquet is refused
 _LONG = 1024  # longer strings count as repeats when the same object comes round again
 _KEY_LIMIT = 10_000  # the most text a non-string dict key may become
 _KEY_DATA = 10_000_000  # about the longest text str() of a dataclass key may build on the way
@@ -46,6 +47,10 @@ _SCALARS = (type(None), int, float, complex, str, bytes, Decimal, uuid.UUID, Pur
 # Keys Pydantic writes without str(), which would show a model's raw fields. PurePath is not one.
 _MODEL_KEYS = (type(None), int, float, str, bytes, Decimal, uuid.UUID, Path,
                datetime.date, datetime.time, datetime.timedelta)
+
+
+# The types whose items pyarrow reads, with NumPy arrays and structured scalars.
+_FOLLOWED = (list, tuple, dict, set, frozenset, collections.deque, collections.abc.MappingView)
 
 
 @dataclass(frozen=True)
@@ -108,6 +113,64 @@ def frame_as_json(df: Any, *, max_bytes: int | None = None) -> Normalized:
         raise
     except Exception as e:
         raise Unconvertible(f"could not convert the frame ({type(e).__name__})") from None
+
+
+def parquet_can_hold(df: Any) -> bool:
+    """False if pyarrow must not be given this frame: it follows nested values with no limit, so
+    one that contains itself overflows the C stack and kills the process, and shared lists can
+    multiply without end. A file nested deeper than this could not be read back anyway. Use
+    ``frame_as_json()`` for such a frame. Reads only columns and labels of Python objects."""
+    np = sys.modules["numpy"]
+    level = [_objects(part) for part in (df.index, df.columns)]
+    level += [_objects(df.iloc[:, i]) for i, dtype in enumerate(df.dtypes) if dtype.kind == "O"]
+    level += [list(df.index.names), list(df.columns.names)]
+    kinds: dict[type, bool] = {}
+    for _ in range(MAX_DEPTH + 1):
+        items = itertools.chain.from_iterable
+        for cls in set(map(type, items(level))) - kinds.keys():
+            kinds[cls] = issubclass(cls, _FOLLOWED + (np.ndarray, np.void))
+        nested = list(itertools.compress(items(level),
+                                         map(kinds.__getitem__, map(type, items(level)))))
+        if not nested:
+            return True
+        level = list(map(_items, nested))
+        total = sum(map(len, level))
+        if total > _MAX_REPEATS:
+            distinct = {id(source): len(found) for source, found in zip(nested, level)}
+            if total - sum(distinct.values()) > _MAX_REPEATS:
+                return False
+    return False
+
+
+def _objects(values: Any) -> Any:
+    """The Python objects in a column or an index, or nothing if its type holds none."""
+    pd, np = sys.modules["pandas"], sys.modules["numpy"]
+    if isinstance(values, pd.MultiIndex):
+        return [item for level in values.levels for item in _objects(level)]
+    dtype = values.dtype
+    if isinstance(dtype, pd.CategoricalDtype):
+        return _objects(dtype.categories)
+    if dtype.kind != "O" or isinstance(
+            dtype, (pd.StringDtype, pd.ArrowDtype, pd.PeriodDtype, pd.IntervalDtype)):
+        return ()
+    return values.to_numpy() if isinstance(dtype, np.dtype) else np.asarray(values, dtype=object)
+
+
+def _items(obj: Any) -> Any:
+    """What pyarrow reads out of a nested value; a subclass's own methods don't count."""
+    if type(obj) in (list, tuple):
+        return obj
+    np = sys.modules["numpy"]
+    if isinstance(obj, np.void):
+        return obj.tolist() if obj.dtype.names else ()
+    if isinstance(obj, np.ndarray):
+        return obj.ravel() if obj.dtype.kind == "O" else obj.tolist() if obj.dtype.names else ()
+    if isinstance(obj, dict):
+        return dict.values(obj)
+    for kind in (list, tuple, set, frozenset, collections.deque):
+        if isinstance(obj, kind):
+            return list(kind.__iter__(obj))
+    return list(obj)  # a dict view
 
 
 class _Walk:

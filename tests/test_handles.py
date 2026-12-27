@@ -1070,7 +1070,9 @@ def test_unwritable_frame_falls_back(tmp_path):
     store = HandleStore(tmp_path)
     h = store.put_normalized(Normalized("dataframe", _mixed_frame(), "from a Series"), "t")
     assert h.kind == "json" and h.id == "h1"
-    assert h.note.startswith("from a Series; ") and "pd.DataFrame(**load(" in h.note
+    # The recipe comes first, where cutting a long note can't reach it.
+    assert h.note == ("frame stored as JSON; rebuild it with pd.DataFrame(**load(id)); "
+                      "from a Series")
     assert store.get(h.id)["data"] == [[1], ["two"]]
     assert _stored_files(store) == ["h1.json"]
 
@@ -1277,3 +1279,317 @@ def test_long_cjk_source_and_note_keep_column_and_preview(tmp_path):
     assert summary["schema"] and summary["preview"] == h.preview
     for field in ("source", "note"):
         assert 490 < len(json.dumps(summary[field])) <= 500 and summary[field].endswith("…")
+
+
+@pytest.mark.parametrize("text", ["a\r\nb", "a\rb\n", "\r\n", "é\r\n漢\r"])
+def test_text_reads_back_exactly(tmp_path, text):
+    store = HandleStore(tmp_path)
+    h = store.put(text, source="t")
+    assert store.get(h.id) == text
+    assert store.get(store.put_normalized(Normalized("text", text), "t").id) == text
+
+
+@pytest.mark.parametrize("hid", ["a\n", "a\n\n", "\na", "a\r", "a" * 65, "é", ""])
+def test_adopt_file_checks_the_whole_id(tmp_path, hid):
+    store = HandleStore(tmp_path)
+    (tmp_path / "p.txt").write_text("x")
+    with pytest.raises(ValueError, match="invalid handle id"):
+        store.adopt_file(id=hid, kind="text", src=tmp_path / "p.txt", source="s")
+    assert _stored_files(store) == []
+
+
+# --- frames pyarrow can't follow -------------------------------------------------------------
+# pyarrow walks nested values with no limit, so one of these overflows the C stack and kills the
+# process. Each case therefore runs in a process of its own.
+
+_CRASH_SETUP = """
+import collections, json, os, sys
+import numpy as np, pandas as pd
+from sheath.handles import HandleStore
+from sheath.runtime._normalize import normalize
+
+def one(v):
+    a = np.empty(1, dtype=object)
+    a[0] = v
+    return a
+
+def deep(wrap, n=20_000):
+    v = 1
+    for _ in range(n):
+        v = wrap(v)
+    return v
+
+def cyclic():
+    v = []
+    v.append(v)
+    return v
+
+def shared():
+    v = [1]
+    for _ in range(60):
+        v = [v, v]
+    return v
+
+def cyclic_array():
+    v = one(None)
+    v[0] = v
+    return v
+
+class Hidden(list):
+    def __iter__(self):
+        return iter(())
+
+def hidden():
+    v = Hidden()
+    v.append(v)
+    return v
+
+P = collections.namedtuple("P", "x")
+"""
+
+_CRASH_VALUES = {
+    "cyclic": "cyclic()",
+    "list": "deep(lambda v: [v])",
+    "tuple": "deep(lambda v: (v,))",
+    "dict": "deep(lambda v: {'a': v})",
+    "array": "cyclic_array()",
+    "deep-array": "deep(one, 3_000)",  # NumPy itself crashes on freeing a much deeper one
+    "values-view": "deep(lambda v: {'a': v}.values())",
+    "namedtuple": "deep(P)",
+    "mixed": "deep(lambda v: [{'a': (one(v),)}], 5_000)",
+    "hidden": "hidden()",
+}
+
+
+def _run_apart(tmp_path, body):
+    import subprocess
+    import sys
+
+    proc = subprocess.run([sys.executable, "-c", _CRASH_SETUP + body], cwd=tmp_path,
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, (proc.returncode, proc.stderr[-1500:])
+    return proc.stdout
+
+
+_STORE_BOTH_WAYS = """
+store = HandleStore(os.getcwd())
+for h in (store.put(df, source="t", note="mine"),
+          store.put_normalized(normalize(df), "t", max_bytes=10**8)):
+    assert h.kind == "json", h.kind
+    assert h.note.startswith("frame stored as JSON; rebuild"), h.note
+    assert "may be incomplete" in h.note or "stored as" in h.note, h.note
+    json.dumps(store.get(h.id))
+assert [h.id for h in store.manifest_handles().values()] == ["h1", "h2"]
+assert sorted(os.listdir("handles")) == ["h1.json", "h2.json"]
+assert store.manifest_handles()["h1"].note.endswith("; mine")
+"""
+
+
+@pytest.mark.parametrize("value", _CRASH_VALUES)
+def test_cell_pyarrow_cannot_follow_is_stored_as_json(tmp_path, value):
+    _run_apart(tmp_path, f"df = pd.DataFrame({{'n': [1], 'a': one({_CRASH_VALUES[value]})}})"
+               + _STORE_BOTH_WAYS)
+
+
+@pytest.mark.parametrize("value", [
+    "pd.DataFrame({'c': one(cyclic())})",
+    "pd.Series(one(deep(lambda v: [v])))",
+    "[pd.DataFrame({'c': one(cyclic())})]",
+])
+def test_cell_holding_a_frame_or_series_does_not_crash(tmp_path, value):
+    # pyarrow refuses these without looking inside, so put() raises, as for any such frame.
+    _run_apart(tmp_path, f"df = pd.DataFrame({{'a': one({value})}})" + """
+store = HandleStore(os.getcwd())
+try:
+    store.put(df, source="t")
+except Exception as e:
+    assert "Could not convert" in str(e), e
+else:
+    raise SystemExit("stored")
+h = store.put_normalized(normalize(df), "t")
+assert h.kind == "json" and "may be incomplete" in h.note, h.note
+""")
+
+
+@pytest.mark.parametrize("frame", [
+    "pd.DataFrame({'a': [1]}, index=pd.Index(one(cyclic()), dtype=object))",
+    "pd.DataFrame({'a': [1]}, index=pd.Index(one(deep(lambda v: [v])), dtype=object))",
+    "pd.DataFrame([[1]], columns=pd.Index(one(deep(lambda v: (v,), 5_000)), dtype=object,"
+    " tupleize_cols=False))",
+    "pd.DataFrame({'a': [1]}, index=pd.Index([5], name=deep(lambda v: (v,), 5_000)))",
+    "pd.DataFrame([[1]], columns=pd.Index(['a'], name=deep(lambda v: (v,), 5_000)))",
+    "pd.DataFrame({'a': [1]}, index=pd.MultiIndex.from_arrays("
+    "[pd.Index(one(deep(lambda v: (v,), 5_000)), dtype=object, tupleize_cols=False), [1]]))",
+    "pd.DataFrame({'a': pd.Categorical.from_codes([0], pd.Index("
+    "one(deep(lambda v: (v,), 5_000)), dtype=object, tupleize_cols=False))})",
+])
+def test_label_pyarrow_cannot_follow_is_stored_as_json(tmp_path, frame):
+    _run_apart(tmp_path, f"df = {frame}" + _STORE_BOTH_WAYS)
+
+
+def test_cell_with_endlessly_shared_lists_is_refused(tmp_path):
+    # Not a crash: pyarrow would write 2**60 values.
+    _run_apart(tmp_path, """
+df = pd.DataFrame({'a': one(shared())})
+store = HandleStore(os.getcwd())
+for put in (lambda: store.put(df, source="t"),
+            lambda: store.put_normalized(normalize(df), "t", max_bytes=10**6)):
+    try:
+        put()
+    except ValueError as e:
+        assert "larger than" in str(e), e
+    else:
+        raise SystemExit("stored")
+assert os.listdir("handles") == []
+""")
+
+
+def test_tool_result_pyarrow_cannot_follow_does_not_crash(tmp_path):
+    _run_apart(tmp_path, """
+from sheath import Session, SheathConfig
+from sheath.spill import make_spill_parser
+session = Session.create(SheathConfig(root_dir=os.getcwd()))
+(content,) = make_spill_parser(session, "tool")(pd.DataFrame({'a': one(cyclic())}))
+summary = json.loads(content.text)
+assert summary["kind"] == "json" and "circular" in summary["note"], summary
+""")
+
+
+def test_ordinary_nested_frames_are_still_parquet(tmp_path):
+    store = HandleStore(tmp_path)
+    for df in (pd.DataFrame({"a": [[1, 2], [3]], "b": [{"k": [1]}, {"k": []}]}),
+               pd.DataFrame({"a": [[0.5] * 10] * 1000}),
+               pd.DataFrame({("a", 1): [1]}, index=pd.Index(["x"], dtype=object)),
+               pd.DataFrame({"c": pd.Categorical(["x", "y"])})):
+        assert store.put(df, source="t").kind == "dataframe"
+
+
+# --- hostile Parquet files --------------------------------------------------------------------
+
+def _varint(n):
+    out = b""
+    while n > 127:
+        out += bytes([n & 127 | 128])
+        n >>= 7
+    return out + bytes([n])
+
+
+def _schema_element(name, children=0, leaf=False):
+    """One entry of a Parquet schema in Thrift's compact encoding."""
+    out = b"\x15" + _varint(4) if leaf else b""           # type: INT64
+    out += bytes([(2 if leaf else 3) << 4 | 5, 2])        # repetition: OPTIONAL
+    out += b"\x18" + _varint(len(name)) + name
+    return out + (b"\x15" + _varint(children * 2) if children else b"") + b"\0"
+
+
+def _schema(depth):
+    elements = (_schema_element(b"s", 1) + _schema_element(b"a", 1) * depth
+                + _schema_element(b"v", leaf=True))
+    return b"\xfc" + _varint(depth + 2) + elements
+
+
+def _parquet(meta):
+    return b"PAR1" + meta + len(meta).to_bytes(4, "little") + b"PAR1"
+
+
+_NO_ROWS = b"\x16\0" + b"\x19\x0c" + b"\0"                # num_rows 0, no row groups
+_VERSION = b"\x15\x02"
+
+
+def _deep_parquet(depth):
+    return _parquet(_VERSION + b"\x19" + _schema(depth) + _NO_ROWS)
+
+
+@pytest.mark.parametrize("data", [
+    _deep_parquet(1_000),                                                # crashed on convert
+    _deep_parquet(100_000),                                              # crashed on open
+    # The schema twice, the second time under an explicit field id.
+    _parquet(_VERSION + b"\x19" + _schema(1) + b"\x16\0" + b"\x09\x04" + _schema(1_000)
+             + b"\x26\0" + b"\x19\x0c" + b"\0"),
+    # And under an id that is 2 only once cut to 16 bits.
+    _parquet(_VERSION + b"\x19" + _schema(1) + b"\x16\0" + b"\x09" + _varint(65_538 * 2)
+             + _schema(1_000) + b"\0"),
+    _parquet(b"\x1c" * 100_000),                                         # structs without end
+    _parquet(b"\x19\xfc" + _varint(2**40)),                              # a list without items
+    _parquet(b"\x18" + _varint(2**60)),
+    _parquet(b""), _parquet(b"\x15"), b"PAR1", b"",
+], ids=["convert", "open", "twice", "wrapped-id", "structs", "count", "length", "empty", "short",
+        "magic", "nothing"])
+def test_hostile_parquet_is_refused_without_a_crash(tmp_path, data):
+    (tmp_path / "p").write_bytes(data)
+    _run_apart(tmp_path, """
+from pathlib import Path
+store = HandleStore(os.getcwd())
+try:
+    store.adopt_file(id="x", kind="dataframe", src=Path("p"), source="s")
+except ValueError as e:
+    assert "unreadable dataframe" in str(e), e
+else:
+    raise SystemExit("adopted")
+assert os.listdir("handles") == []
+""")
+
+
+def test_parquet_column_that_contradicts_the_schema_is_refused(tmp_path):
+    # One changed byte: reading that column's statistics aborts the process.
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    pq.write_table(pa.table({"a": [1, 2], "s": ["x", "y"]}), tmp_path / "p",
+                   store_schema=False)
+    data = bytearray((tmp_path / "p").read_bytes())
+    # ColumnMetaData for "s": type BYTE_ARRAY (6), then its list of encodings.
+    at = data.rindex(b"\x15\x0c\x19", 0, data.rindex(b"\x18\x01s"))
+    data[at + 1] = 0                                                     # BOOLEAN
+    (tmp_path / "p").write_bytes(data)
+    _run_apart(tmp_path, """
+from pathlib import Path
+from sheath import Session, SheathConfig
+from sheath.tools.inspect import inspect_handle
+session = Session.create(SheathConfig(root_dir=os.getcwd()))
+try:
+    session.store.adopt_file(id="x", kind="dataframe", src=Path("p"), source="s")
+except ValueError as e:
+    assert "do not match the schema" in str(e), e
+else:
+    inspect_handle(session, "x", stats=True)
+    raise SystemExit("adopted")
+""")
+
+
+def test_hostile_parquet_in_a_manifest_is_skipped(tmp_path):
+    (tmp_path / "handles").mkdir()
+    (tmp_path / "handles" / "x.parquet").write_bytes(_deep_parquet(1_000))
+    (tmp_path / ".sheath").mkdir()
+    (tmp_path / ".sheath" / "manifest.json").write_text(json.dumps(
+        {"x": {"id": "x", "kind": "dataframe", "path": "handles/x.parquet", "source": "s"}}))
+    _run_apart(tmp_path, "assert HandleStore(os.getcwd()).manifest_handles() == {}")
+
+
+def test_hand_written_shallow_parquet_is_adopted(tmp_path):
+    # So the refusals above are for the depth, not for a mistake in the test's encoder.
+    (tmp_path / "p").write_bytes(_deep_parquet(100))
+    h = HandleStore(tmp_path).adopt_file(id="x", kind="dataframe", src=tmp_path / "p", source="s")
+    assert h.n_rows == 0 and h.schema == {"a": "object"}
+
+
+@pytest.mark.parametrize("options", [
+    {}, {"row_group_size": 7}, {"compression": "gzip"}, {"use_dictionary": False},
+    {"write_page_index": True}, {"store_schema": False}, {"version": "1.0"},
+    {"sorting_columns": "a"}, {"bloom_filter_options": {"a": True}},
+])
+def test_footer_reader_accepts_what_pyarrow_writes(tmp_path, options):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from sheath.handles import _check_parquet_footer
+
+    table = pa.table({"a": range(50), "s": ["x"] * 50, "n": [[{"k": 1.5}]] * 50,
+                      "m": pa.array([[("a", 1)]] * 50, pa.map_(pa.string(), pa.int64()))})
+    if "sorting_columns" in options:
+        options = {"sorting_columns": [pq.SortingColumn(0)]}
+    try:
+        pq.write_table(table, tmp_path / "p", **options)
+    except TypeError:
+        pytest.skip("this pyarrow has no such option")
+    _check_parquet_footer(tmp_path / "p")

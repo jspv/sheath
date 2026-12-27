@@ -44,7 +44,7 @@ _EMIT_FRAME_BYTES = 8192        # a larger frame is saved instead of emitted
 _EMIT_BYTES = 512 * 1024        # so is any other larger payload
 _MAX_FIELD_CHARS = 200          # the parent cuts note and source to this
 # Mirrors sheath.handles.HANDLE_ID_RE. Ergonomics only: the parent enforces it for real.
-_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
 
 def load(handle_id: str) -> Any:
@@ -58,7 +58,8 @@ def load(handle_id: str) -> Any:
         return json.loads(path.read_text(encoding="utf-8"))
     if kind == "binary":
         return str(path)  # binary file: hand back the path to open with pandas/Docling/etc.
-    return path.read_text(encoding="utf-8")
+    with path.open(encoding="utf-8", newline="") as f:  # keep line endings as they are
+        return f.read()
 
 
 def save(handle_id: str, obj: Any, source: str = "run_python") -> str:
@@ -74,7 +75,7 @@ def save(handle_id: str, obj: Any, source: str = "run_python") -> str:
     """
     # Ergonomics for honest code only, NOT a security control: a hostile child can skip
     # save() and write the control file directly. The parent's checks are the boundary.
-    if not isinstance(handle_id, str) or not _ID_RE.match(handle_id):
+    if not isinstance(handle_id, str) or not _ID_RE.fullmatch(handle_id):
         raise ValueError(
             f"invalid handle id {handle_id!r}: use letters, digits, '_', '-', '.', "
             f"starting with a letter or digit, at most 64 characters")
@@ -185,36 +186,6 @@ def _is_scalar(cls: type) -> bool:
             or (pd is not None and cls is type(pd.NA)))
 
 
-def _arrow_can_follow(frame: Any) -> bool:
-    """Whether no cell is nested too deeply, or without end. pyarrow follows nested cells with
-    no limit of its own, and the stack overflow kills the process."""
-    np = sys.modules["numpy"]
-    nested = (list, tuple, dict, set, frozenset, collections.deque, np.ndarray)
-    kinds = {}  # whether each type met is one of those
-
-    def inside(values: Any) -> Iterator[Any]:
-        for cls in set(map(type, values)) - kinds.keys():
-            kinds[cls] = issubclass(cls, nested)
-        return compress(values, map(kinds.__getitem__, map(type, values)))
-
-    level: list = []
-    for i, dtype in enumerate(frame.dtypes):
-        if isinstance(dtype, np.dtype) and dtype.kind == "O":
-            level.extend(inside(frame.iloc[:, i].to_numpy()))
-    for _ in range(_normalize.MAX_DEPTH):
-        if not level:
-            return True
-        below: dict[int, Any] = {}
-        for value in level:
-            if isinstance(value, np.ndarray) and value.dtype != object:
-                continue
-            items = (list(dict.values(value)) if isinstance(value, dict)
-                     else value.ravel().tolist() if isinstance(value, np.ndarray) else value)
-            below.update((id(v), v) for v in inside(items))
-        level = list(below.values())
-    return not level
-
-
 def _write(path: Path, write: Callable[[Path], Any]) -> None:
     """``write(path)``, leaving no partial file behind if it fails."""
     try:
@@ -232,7 +203,7 @@ def _store(handle_id: str, kind: str, data: Any, note: str | None, source: str =
     if kind == "dataframe":
         path = _RUN / f"{stem}.parquet"
         try:
-            if not _arrow_can_follow(data):
+            if not _normalize.parquet_can_hold(data):
                 raise ValueError("nested too deeply for Parquet")
             _write(path, data.to_parquet)
         except (OSError, MemoryError):
