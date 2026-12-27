@@ -334,6 +334,10 @@ class Sheath:
         The workspace (handles, sandbox files) persists across turns; conversation history stays
         with the official AG-UI wrapper (CopilotKit replays ``messages``). The thread's workspace
         is reaped only by ``close``/TTL, never at end-of-request. Requires the ``agui`` extra.
+
+        For a ``Sheath`` built with ``from_profile``, lock drift a host escalated to an error
+        arrives as a ``SheathDriftWarning`` raised out of this stream (not a ``RUN_ERROR``
+        event), on that request and on every later one of the thread.
         """
         thread_id = input_data.get("threadId") or input_data.get("thread_id")
         if not thread_id:

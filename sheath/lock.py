@@ -457,8 +457,9 @@ def compare(locked: Lock, current: Lock, *, static: bool = False) -> DriftReport
     With ``static=True`` (also implied when either lock is a static capture) the parts only a
     full capture records are skipped: each agent's ``instructions``, MCP tools and MCP
     entries. Each agent's ``agent_instructions`` (its own text, as the profile gives it) is
-    compared there instead, and wherever either side lacks the instructions as sent; host tools are compared by their ``source`` only, since a static capture names
-    them by reference and a full one by the tool's own name.
+    compared there instead, and wherever either side lacks the instructions as sent; host
+    tools are compared by their ``source`` only, since a static capture names them by
+    reference and a full one by the tool's own name.
 
     Version differences are never drift: they are listed in ``context`` and become the
     ``source`` of the drifts they could explain.
@@ -477,9 +478,14 @@ def compare(locked: Lock, current: Lock, *, static: bool = False) -> DriftReport
     Security-relevant, beyond ``SECURITY_KEYS``: an added tool (tools are told apart by source
     and name, so a same-named tool from another source is a new one), and so a bundle added to
     ``agent.bundles`` or a role's ``bundles``, or ``behaviors.todos`` turned on (the top
-    agent's or a role's); a code file changed or added; spawn enabled, widened, or any of its keys removed (spawn disabled as a whole is
-    not); a role added, or its ``can_spawn`` turned on, or its ``write_to`` / ``message_to``
-    widened; an MCP server declared, dropped, or any key of its declaration changed.
+    agent's or a role's); a code file changed or added; spawn enabled, widened, or any of its
+    keys removed (spawn disabled as a whole is not); a role added, or its ``can_spawn`` turned
+    on, or its ``write_to`` / ``message_to`` widened; an MCP server declared, dropped, or any
+    key of its declaration changed.
+
+    Each drift's ``source`` is honest: a profile file, an environment variable
+    (``current.provenance``), a version that changed, ``"not from a profile file"`` for
+    instructions-as-sent text no profile file accounts for, or ``"source unknown"``.
     """
     static = static or "static" in (locked.capture, current.capture)
     c = _Comparer(locked, current, static)

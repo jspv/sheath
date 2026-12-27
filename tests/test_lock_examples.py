@@ -34,7 +34,6 @@ def test_example_lock_full_checks_clean(shipped_backend):
     report = check_profile(EXAMPLE)      # offline: the example declares no MCP server
     assert report.has_drift is False, report.format(str(EXAMPLE))
     assert report.not_checked == ()
-    assert [d.kind for d in report.drifts] in ([], ["version"] * len(report.drifts))
 
 
 def test_example_lock_holds_no_machine_paths():

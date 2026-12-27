@@ -20,7 +20,7 @@ Plan for piece 3: [`2026-12-26-profile-lock.md`](superpowers/plans/2026-12-26-pr
   customization guide `docs/customizing.md` and the `examples/profiles/csv-analyst/` example).
   Known gaps: an optional limit cannot be set back to unbounded from TOML; some values sheath
   refuses only when it builds the agent (for example `subagent_max_concurrent = 0` with roles)
-  pass `validate` and fail at `sheath run`, which prints them as `error:` lines.
+  pass `validate` and fail at `sheath run` and `sheath lock`, which print them as `error:` lines.
 - **Piece 3, the lock: delivered on `feat/profile-lock`** (`sheath lock` with `--check`,
   `--static`, `--diff` and `--probe`; `lock_profile` / `check_profile` / `diff_profile`; a drift
   check on every conversation of a profile-built `Sheath`, reported as `SheathDriftWarning` and
@@ -28,7 +28,8 @@ Plan for piece 3: [`2026-12-26-profile-lock.md`](superpowers/plans/2026-12-26-pr
   spawned at run time are not checked at run time (their template and the spawn policy are
   locked); the snapshot check covers the top agent's first response only; MCP `args`, `env`
   and `headers` are redacted on a best-effort basis, and a token in a URL path cannot be
-  detected.
+  detected; an MCP server script inside the profile folder (outside `tools/`) gets no digest,
+  so the lock pins its declaration and listed tools but not its code.
 - Piece 4, profile tests (`sheath test`) and the coding-agent guide's test loop: next. The
   guide's session-migration and hazards sections shipped with piece 2.
 

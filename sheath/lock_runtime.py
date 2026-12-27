@@ -16,9 +16,11 @@ report as its message). The status event comes first, so subscribers see the rep
 when a host has escalated ``SheathDriftWarning`` to an error. Escalated, drift aborts the
 run: the top agent's raises out of the run before its request reaches the model; a role's
 stops that role before its request is sent (its task fails with ``ROLE_STOPPED``, which
-holds no report text) and is raised out of the run once the turn ends. Any other failure of
-the check is a one-line status event, ``sheath: the lock check failed: <reason>``, and the
-run goes on.
+holds no report text) and is raised out of the run once the turn ends. Either agent then stays
+stopped for the conversation: each later request of it is stopped the same way (the top
+agent's raises the warning again). Any other failure of the check is a one-line status event,
+``sheath: the lock check failed: <reason>`` (any secret the profile's MCP servers declare
+redacted), and the run goes on; the static drift is still reported.
 
 Host additions are not locked, and never reported as drift. The ``from_profile`` keywords
 the host supplied are named once per ``Sheath``, and a call's own overrides (``asolve``,
@@ -26,7 +28,11 @@ the host supplied are named once per ``Sheath``, and a call's own overrides (``a
 left out of the comparison: tools a host supplied (at build, per call or per run, such as
 AG-UI frontend tools), the instructions as sent when instructions, behaviors, overrides,
 bundles, config, spawn or sub-agents come from the host, and the built-in tools when one of
-those but the instructions does.
+those but the instructions does; the deliver bundle's tools and text when ``on_publish``
+switches it on; the model snapshot with a host client or client factory. What the host's
+values leave out is still compared where it comes from the profile alone, as ``--static``
+compares it: the agent's own instructions (unless the host's ``agent_instructions`` replace
+them), its fragments and its built-in tools as the profile's overrides describe them.
 """
 
 from __future__ import annotations
