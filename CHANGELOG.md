@@ -17,6 +17,26 @@ sub-agents that wrote elsewhere) and adds `wait_for_message` and `subagent_middl
 reconnects, and requires hosts to close conversations that hold an MCP server before the event
 loop ends.
 
+## Unreleased
+
+### Planning, todos, verification and instruction overrides
+- **New:** `Behaviors(plan, todos, verify)`, all off by default, on `Session.create_agent`,
+  `Sheath(...)`, `aopen`, `asolve`, `solve` and `SubagentSpec`. `todos` gives the agent the
+  framework's `todos_*` tools with sheath's wording over a store on the workspace session; the
+  top agent has one list per conversation (in memory, lost on process restart) and a sub-agent
+  one per task. `verify` with `todos` re-runs the agent with a nudge while todos stay open,
+  bounded by `loop_max_iterations` (top agent) or the framework's default passes (sub-agent); a
+  host `loop_should_continue` replaces sheath's loop, turns the gate off and warns.
+- **New:** `PromptOverrides` / `Override` / `FRAGMENTS` (with `PromptOverrides.protective_overrides()`) and
+  `prompt_overrides=` in the same places: append to or replace any of 12 named instruction
+  fragments, and replace the description of a built-in tool. Overrides are validated (unknown
+  names, dropped placeholders, empty descriptions). A spawned sub-agent inherits its creator's
+  behaviors and overrides; a declared role uses only its own. Prompt text never changes what
+  code enforces (`safe_path`, sandbox, egress, write scopes).
+- **Behavior change:** `todo_provider` in `agent_kwargs` or to `create_agent` now raises
+  `TypeError` (it was silently ignored), as do `disable_todo`, `disable_mode`,
+  `disable_file_memory` and `disable_web_search`. Use `behaviors=Behaviors(todos=True)`.
+
 ## 0.5.0 — 2026-12-26
 
 ### Agent Framework 1.29 and MCP SDK 2.x

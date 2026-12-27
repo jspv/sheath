@@ -8,7 +8,14 @@ Last reviewed: 2026-12-26 (against agent-framework-core 1.29.0).
 
 ## In progress
 
-Nothing currently.
+### Agent profiles
+Design: [`2026-12-26-agent-profiles-design.md`](superpowers/specs/2026-12-26-agent-profiles-design.md).
+Plan for piece 1: [`2026-12-26-prompt-fragments-and-behaviors.md`](superpowers/plans/2026-12-26-prompt-fragments-and-behaviors.md).
+- **Piece 1, prompt fragments and behaviors: delivered on `feat/prompt-fragments-behaviors`**
+  (named instruction fragments with overrides; opt-in plan, todos and verify).
+- Piece 2, the profile folder: planned.
+- Piece 3, the lock: planned.
+- Piece 4, tests and a coding-agent guide: planned.
 
 ## Delivered
 
