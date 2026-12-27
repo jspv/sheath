@@ -9,9 +9,13 @@ imported them. The input is untrusted: every call into its own methods may raise
 from __future__ import annotations
 
 import base64
+import collections
+import collections.abc
+import contextlib
 import dataclasses
 import datetime
 import enum
+import io
 import json
 import sys
 import types
@@ -23,6 +27,10 @@ from typing import Any
 
 MAX_DEPTH = 100
 ITER_MAX_BYTES = 100 * 1024 * 1024  # generator cap when the caller sets no max_bytes
+# Re-expanding a container already seen is how shared references blow up (a = [a, a], or lists
+# that all hold each other), so only that is budgeted; distinct data is never limited by it.
+_REPEAT_VISITS = 200_000
+_REPEAT_FACTOR = 100  # plus this much per unit of distinct data
 _MAX_INT_BITS = 10_000  # beyond this, int -> decimal text raises (in json.dumps too)
 _FRAME_NOTE = "frame stored as JSON; rebuild it with pd.DataFrame(**load(id))"
 _UNHANDLED = object()
@@ -68,8 +76,8 @@ def normalize(obj: Any, *, max_bytes: int | None = None) -> Normalized:
         try:
             value = walk.convert(obj, 0)
         except _Unsafe:
-            if walk.consumed:  # str() would show a spent generator, not its items
-                raise Unconvertible("too deep or self-referencing, and holds a generator")
+            if walk.consumed:  # str() would show a spent iterator, not its items
+                raise Unconvertible("too deep or self-referencing, and holds an iterator")
             walk = _Walk(max_bytes)
             text = walk.stringify(obj)
             return Normalized("text", text, walk.note())
@@ -90,7 +98,7 @@ def frame_as_json(df: Any, *, max_bytes: int | None = None) -> Normalized:
     walk = _Walk(max_bytes)
     try:
         value = walk.convert(df, 0)
-        return Normalized("json", value, walk.note(_FRAME_NOTE))
+        return Normalized("json", value, walk.note(_frame_note(df)))
     except (TooLarge, Unconvertible):
         raise
     except Exception as e:  # _Unsafe too: str() of a frame is truncated, so no text fallback
@@ -105,13 +113,46 @@ class _Walk:
         self.size = 0
         self.active: set[int] = set()
         self.notes: dict[str, None] = {}  # ordered set
-        self.consumed = False  # a generator has been read
+        self.consumed = False  # a generator or other one-shot iterator has been read
         self.top_kind: str | None = None  # set if the top value went to to_dict/.text/str
+        self.seen: dict[int, Any] = {}  # containers expanded so far, kept alive for their ids
+        self.replaying = 0  # inside a container that was expanded before
+        self.visits = 0  # distinct
+        self.repeat_visits = 0
+        self.repeat_size = 0
 
     def count(self, n: int) -> None:
         self.size += n
         if self.max_bytes is not None and self.size > self.max_bytes:
             raise TooLarge(self.max_bytes)
+        if self.replaying:
+            self.repeat_size += n
+            distinct = self.size - self.repeat_size
+            if self.repeat_size > ITER_MAX_BYTES + _REPEAT_FACTOR * distinct:
+                raise Unconvertible("shared references expand too far")
+
+    def visit(self, n: int) -> None:
+        if not self.replaying:
+            self.visits += n
+            return
+        self.repeat_visits += n
+        if self.repeat_visits > _REPEAT_VISITS + _REPEAT_FACTOR * self.visits:
+            raise Unconvertible("shared references expand too far")
+
+    @contextlib.contextmanager
+    def entered(self, obj: Any):
+        """Track one container: a cycle raises _Unsafe, a second expansion is budgeted."""
+        if id(obj) in self.active:
+            raise _Unsafe
+        again = id(obj) in self.seen
+        self.seen[id(obj)] = obj
+        self.active.add(id(obj))
+        self.replaying += again
+        try:
+            yield
+        finally:
+            self.replaying -= again
+            self.active.discard(id(obj))
 
     def note(self, first: str | None = None) -> str | None:
         return "; ".join(([first] if first else []) + list(self.notes)) or None
@@ -127,13 +168,8 @@ class _Walk:
             value = _UNHANDLED
         if value is not _UNHANDLED:
             return value
-        if id(obj) in self.active:
-            raise _Unsafe
-        self.active.add(id(obj))
-        try:
+        with self.entered(obj):
             return self.compound(obj, depth)
-        finally:
-            self.active.discard(id(obj))
 
     def scalar(self, obj: Any, depth: int) -> Any:
         pd, np = sys.modules.get("pandas"), sys.modules.get("numpy")
@@ -163,7 +199,8 @@ class _Walk:
         if isinstance(obj, (datetime.date, datetime.time)):
             return self.string(obj.isoformat())
         if isinstance(obj, (bytes, bytearray, memoryview)):
-            self.count(obj.nbytes if isinstance(obj, memoryview) else len(obj))
+            raw = obj.nbytes if isinstance(obj, memoryview) else len(obj)
+            self.count(4 * ((raw + 2) // 3) + 2)  # as base64, with quotes
             return base64.b64encode(bytes(obj)).decode("ascii")
         if np is not None and isinstance(obj, np.generic):
             if isinstance(obj, (np.datetime64, np.timedelta64)):
@@ -181,14 +218,14 @@ class _Walk:
         return text
 
     def compound(self, obj: Any, depth: int) -> Any:
-        if isinstance(obj, types.GeneratorType):
-            return self.generator(obj, depth)
         try:
             shape, data = _expand(obj, self.max_bytes)
-        except TooLarge:
+            children = len(data) if shape in ("map", "seq", "set") else 0
+        except (TooLarge, Unconvertible):
             raise
         except Exception:
-            shape, data = None, None
+            shape, data, children = None, None, 0
+        self.visit(children + 1)
         self.count(2)
         if shape == "map":
             return self.mapping(data, depth)
@@ -198,26 +235,32 @@ class _Walk:
             return self.ordered_set(data, depth)
         if shape == "value":  # a plain stand-in (model_dump, tolist)
             return self.convert(data, depth + 1)
+        if shape == "iter":
+            self.consumed |= not isinstance(obj, range)  # a range can be read again
+            return self.iterate(data, depth)
         return self.unknown(obj, depth)
 
-    def generator(self, obj: Any, depth: int) -> list:
-        self.consumed = True
+    def iterate(self, iterator: Any, depth: int) -> list:
         start, items = self.size, []
-        self.count(2)
         while True:
             try:
-                item = next(obj)
+                item = next(iterator)
             except StopIteration:
                 return items
             except Exception as e:  # returning the items so far would silently lose the rest
-                raise Unconvertible(f"the generator raised {type(e).__name__}") from None
+                raise Unconvertible(f"the iterator raised {type(e).__name__}") from None
+            self.visit(1)
+            self.count(1)  # so that no item is free, however small
             items.append(self.convert(item, depth + 1))
             if self.max_bytes is None and self.size - start > ITER_MAX_BYTES:
                 raise TooLarge(ITER_MAX_BYTES)
 
     def mapping(self, pairs: list, depth: int) -> dict:
         try:
-            names = [str.__str__(k) if isinstance(k, str) else str(k) for k, _ in pairs]
+            names = [str.__str__(k) if isinstance(k, str) else self.key_text(k)
+                     for k, _ in pairs]
+        except (TooLarge, Unconvertible):
+            raise
         except Exception:
             raise _Unsafe from None
         if len(set(names)) < len(names):
@@ -229,6 +272,15 @@ class _Walk:
             self.count(_utf8_len(name) + 3)
             out[name] = self.convert(value, depth + 1)
         return out
+
+    def key_text(self, key: Any) -> str:
+        """str(key), bounded if the key is a container."""
+        if _parts(key) is None:
+            return str(key)
+        before, out = self.size, []
+        self.render(key, out)
+        self.size = before  # mapping() counts the name
+        return "".join(out)
 
     def ordered_set(self, items: list, depth: int) -> list:
         converted = [self.convert(item, depth + 1) for item in items]
@@ -262,12 +314,91 @@ class _Walk:
         return self.string(text)
 
     def stringify(self, obj: Any) -> str:
+        """The str() fallback; containers are rendered here so that it stays bounded."""
         try:
-            text = str.__str__(str(obj))
+            if _parts(obj) is None:
+                text = self.string(str.__str__(str(obj)))
+            else:
+                out: list[str] = []
+                self.render(obj, out)
+                text = "".join(out)
+        except (TooLarge, Unconvertible):
+            raise
         except Exception as e:
             raise Unconvertible(f"str() raised {type(e).__name__}") from None
         self.notes[_text_note(obj)] = None
-        return self.string(text)
+        return text
+
+    def render(self, obj: Any, out: list[str]) -> None:
+        """Append repr(obj) to ``out``, piece by piece and within the budgets."""
+        def put(piece: str) -> None:
+            self.count(_utf8_len(piece))
+            out.append(piece)
+
+        parts = _parts(obj)
+        if parts is None:
+            put(repr(obj))
+            return
+        opening, closing, children = parts
+        if id(obj) in self.active:
+            put({"[": "[...]", "{": "{...}", "(": "(...)"}.get(opening, "..."))
+            return
+        with self.entered(obj):
+            self.visit(len(children) + 1)
+            put(opening)
+            for i, (label, value) in enumerate(children):
+                if i:
+                    put(", ")
+                if isinstance(label, str):  # a field name
+                    put(f"{label}=")
+                elif label is not None:  # (key,) of a mapping
+                    self.render(label[0], out)
+                    put(": ")
+                self.render(value, out)
+            put(closing)
+
+
+def _parts(obj: Any) -> tuple[str, str, list] | None:
+    """(opening, closing, [(label, child)]) for values whose repr recurses, else None."""
+    pydantic = sys.modules.get("pydantic")
+    np = sys.modules.get("numpy")
+    name = type(obj).__name__
+    plain = [(None, child) for child in obj] if isinstance(
+        obj, (list, tuple, set, frozenset, collections.deque, collections.UserList,
+              collections.abc.ValuesView, collections.abc.KeysView,
+              collections.abc.ItemsView)) else None
+    if isinstance(obj, (dict, types.MappingProxyType, collections.UserDict,
+                        collections.ChainMap)):
+        return "{", "}", [((key,), value) for key, value in obj.items()]
+    if isinstance(obj, tuple):
+        fields = getattr(obj, "_fields", None)
+        if isinstance(fields, tuple) and len(fields) == len(obj):
+            return f"{name}(", ")", list(zip(fields, obj))
+        return "(", ",)" if len(obj) == 1 else ")", plain
+    if isinstance(obj, (list, collections.UserList)):
+        return "[", "]", plain
+    if isinstance(obj, set) and plain:
+        return "{", "}", plain
+    if isinstance(obj, (set, frozenset)):
+        return f"{name}({{" if plain else f"{name}(", "})" if plain else ")", plain
+    if plain is not None:  # deque and dict views
+        return f"{name}([", "])", plain
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        if type(obj).__str__ is not object.__str__:
+            return None
+        return f"{name}(", ")", [(f.name, getattr(obj, f.name))
+                                 for f in dataclasses.fields(obj) if f.repr]
+    if pydantic is not None and isinstance(obj, pydantic.BaseModel):
+        if type(obj).__str__ is not pydantic.BaseModel.__str__:
+            return None
+        return f"{name}(", ")", list(obj.__repr_args__())
+    if isinstance(obj, types.SimpleNamespace):
+        return "namespace(", ")", list(vars(obj).items())
+    if isinstance(obj, BaseException):
+        return f"{name}(", ")", [(None, arg) for arg in obj.args]
+    if np is not None and isinstance(obj, np.ndarray) and obj.dtype == object:
+        return "array(", ")", [(None, obj.tolist())]
+    return None
 
 
 def _expand(obj: Any, max_bytes: int | None) -> tuple[str | None, Any]:
@@ -288,15 +419,22 @@ def _expand(obj: Any, max_bytes: int | None) -> tuple[str | None, Any]:
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
         return "map", [(f.name, getattr(obj, f.name)) for f in dataclasses.fields(obj)]
     if pydantic is not None and isinstance(obj, pydantic.BaseModel):
-        return "value", obj.model_dump()
-    if pd is not None and isinstance(obj, (pd.DataFrame, pd.Series)):
-        if isinstance(obj, pd.Series):
-            obj = _series_frame(obj)
-        # Per column: df.values would upcast ints to float in a mixed-dtype frame.
-        columns = [obj.iloc[:, i].tolist() for i in range(obj.shape[1])]
-        rows = [[column[r] for column in columns] for r in range(len(obj))]
-        return "map", [("columns", list(obj.columns)), ("index", list(obj.index)),
-                       ("data", rows)]
+        # serialize_as_any: a subclass instance keeps the fields its declared type lacks
+        return "value", obj.model_dump(serialize_as_any=True)
+    if pd is not None:
+        if isinstance(obj, (pd.DataFrame, pd.Series, pd.MultiIndex)):
+            try:
+                return "map", _split(obj)
+            except Exception as e:  # to_dict() or str() would drop labels or rows
+                raise Unconvertible(f"could not split the frame ({type(e).__name__})") from None
+        if isinstance(obj, (pd.Index, pd.api.extensions.ExtensionArray)):
+            return "value", obj.tolist()
+    if isinstance(obj, range):
+        return "iter", iter(obj)  # a list() of it could be astronomically long
+    if isinstance(obj, (collections.deque, collections.abc.MappingView)):
+        return "seq", list(obj)
+    if isinstance(obj, collections.abc.Iterator) and not isinstance(obj, io.IOBase):
+        return "iter", obj
     if np is not None and isinstance(obj, np.ndarray):
         if max_bytes is not None and obj.nbytes > max_bytes:
             raise TooLarge(max_bytes)  # before tolist() multiplies the memory
@@ -306,6 +444,42 @@ def _expand(obj: Any, max_bytes: int | None) -> tuple[str | None, Any]:
             return "value", obj.astype(str).tolist()
         return "value", obj.tolist()
     return None, None
+
+
+def _split(obj: Any) -> list:
+    """A frame, Series or MultiIndex as the pairs of {"columns", "index", "data"}."""
+    pd = sys.modules["pandas"]
+    if isinstance(obj, pd.MultiIndex):
+        obj = obj.to_frame(index=False, allow_duplicates=True)
+    elif isinstance(obj, pd.Series):
+        obj = _series_frame(obj)
+    multi = isinstance(obj.columns, pd.MultiIndex)
+    if obj.index.nlevels > 1 or obj.index.name is not None:
+        if not multi:  # e.g. categorical columns refuse a new label
+            obj = obj.set_axis(obj.columns.astype(object), axis=1)
+        obj = obj.reset_index(allow_duplicates=True)  # so no label or name is lost
+    # Per column: df.values would upcast ints to float in a mixed-dtype frame.
+    columns = [obj.iloc[:, i].tolist() for i in range(obj.shape[1])]
+    rows = [[column[r] for column in columns] for r in range(len(obj))]
+    pairs = [("columns", list(obj.columns)), ("index", list(obj.index)), ("data", rows)]
+    if multi or obj.columns.name is not None:
+        pairs.append(("column_names", list(obj.columns.names)))
+    return pairs
+
+
+def _frame_note(df: Any) -> str:
+    """How to rebuild what _split() produced."""
+    pd = sys.modules.get("pandas")
+    if pd is not None and isinstance(df, (pd.DataFrame, pd.Series)):
+        if isinstance(df, pd.DataFrame) and isinstance(df.columns, pd.MultiIndex):
+            columns = "pd.MultiIndex.from_tuples(d['columns'],names=d['column_names'])"
+        elif isinstance(df, pd.DataFrame) and df.columns.name is not None:
+            columns = "pd.Index(d['columns'],name=d['column_names'][0])"
+        else:
+            return _FRAME_NOTE
+        return ("frame stored as JSON; rebuild: d=load(id); "
+                f"df=pd.DataFrame(d['data'],d['index'],{columns})")
+    return _FRAME_NOTE
 
 
 def _as_frame(obj: Any) -> Any:
@@ -318,6 +492,12 @@ def _as_frame(obj: Any) -> Any:
             return obj
         if isinstance(obj, pd.Series):
             return _series_frame(obj)
+        if isinstance(obj, pd.MultiIndex):
+            return obj.to_frame(index=False, allow_duplicates=True)
+        if isinstance(obj, pd.Index):
+            return pd.DataFrame({"value" if obj.name is None else obj.name: obj})
+        if isinstance(obj, pd.api.extensions.ExtensionArray):
+            return pd.DataFrame({"value": obj})
         if np is not None and isinstance(obj, np.ndarray):
             if obj.dtype.names:
                 return pd.DataFrame(obj) if obj.ndim == 1 else None
