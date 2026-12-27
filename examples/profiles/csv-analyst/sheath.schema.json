@@ -1,0 +1,613 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sheath profile",
+  "type": "object",
+  "properties": {
+    "format": {
+      "type": "integer",
+      "enum": [
+        1
+      ],
+      "description": "The profile format; this version of sheath reads 1."
+    },
+    "agent": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "The agent's name."
+        },
+        "description": {
+          "type": "string",
+          "default": "",
+          "description": "What the agent is for."
+        },
+        "instructions": {
+          "type": "string",
+          "default": "instructions.md",
+          "description": "The domain prompt: a Markdown file, relative to the folder."
+        },
+        "bundles": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "code",
+              "files",
+              "web",
+              "deliver"
+            ]
+          },
+          "minItems": 1,
+          "default": [
+            "code",
+            "files",
+            "web"
+          ],
+          "description": "The tool bundles the agent gets."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ],
+      "description": "The agent this profile describes."
+    },
+    "model": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "The model name."
+        },
+        "provider": {
+          "type": "string",
+          "enum": [
+            "openai",
+            "azure_openai",
+            "factory"
+          ],
+          "default": "openai",
+          "description": "How the chat client is built: openai, azure_openai, or factory (your own client_factory)."
+        },
+        "base_url": {
+          "type": "string",
+          "description": "An OpenAI-compatible endpoint; needs api_key."
+        },
+        "azure_endpoint": {
+          "type": "string",
+          "description": "The Azure OpenAI endpoint, with provider = azure_openai."
+        },
+        "api_version": {
+          "type": "string",
+          "description": "The Azure OpenAI API version, with provider = azure_openai."
+        },
+        "client_factory": {
+          "type": "string",
+          "pattern": "^(?:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*)$",
+          "description": "A \"module:attr\" chat-client factory, with provider = factory."
+        },
+        "store": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether the provider stores responses."
+        },
+        "api_key": {
+          "type": "object",
+          "properties": {
+            "env": {
+              "type": "string",
+              "pattern": "^(?:[A-Za-z_][A-Za-z0-9_]*)$",
+              "description": "The environment variable to read."
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "env"
+          ],
+          "description": "The environment variable holding the API key, as { env = \"NAME\" }; required with base_url or azure_openai."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ],
+      "description": "The model, and how its chat client is built."
+    },
+    "behaviors": {
+      "type": "object",
+      "properties": {
+        "plan": {
+          "type": "boolean",
+          "default": false,
+          "description": "Let the agent write a plan before it acts."
+        },
+        "todos": {
+          "type": "boolean",
+          "default": false,
+          "description": "Give the agent a todo list tool."
+        },
+        "verify": {
+          "type": "boolean",
+          "default": false,
+          "description": "Have the agent check its work before it finishes."
+        }
+      },
+      "additionalProperties": false,
+      "description": "Opt-in agent behaviors."
+    },
+    "limits": {
+      "type": "object",
+      "properties": {
+        "spill_threshold_bytes": {
+          "type": "integer",
+          "default": 8192,
+          "description": "Tool returns larger than this become handles."
+        },
+        "max_spill_bytes": {
+          "type": "integer",
+          "default": 104857600,
+          "description": "A tool return larger than this is rejected, not stored."
+        },
+        "max_context_window_tokens": {
+          "type": "integer",
+          "default": 128000,
+          "description": "The model's context window, in tokens."
+        },
+        "max_output_tokens": {
+          "type": "integer",
+          "default": 4096,
+          "description": "Tokens reserved for the model's output."
+        },
+        "keep_last_tool_call_groups": {
+          "type": "integer",
+          "default": 4,
+          "description": "Compaction keeps this many of the newest tool-call groups intact."
+        },
+        "tool_loop_max_iterations": {
+          "type": "integer",
+          "description": "Model round-trips allowed per turn; omit for the client's own setting."
+        },
+        "tool_loop_max_consecutive_errors": {
+          "type": "integer",
+          "description": "Tool errors in a row that end a turn; omit for the client's own setting."
+        },
+        "subagent_max_concurrent": {
+          "type": "integer",
+          "default": 2,
+          "description": "Sub-agent tasks that may run at once."
+        },
+        "subagent_task_timeout_s": {
+          "type": "number",
+          "default": 600.0,
+          "description": "Wall-clock bound, in seconds, on one sub-agent task once it has a slot."
+        },
+        "max_emit_bytes": {
+          "type": "integer",
+          "default": 1048576,
+          "description": "Largest emit payload from the sandbox."
+        },
+        "max_control_bytes": {
+          "type": "integer",
+          "default": 8388608,
+          "description": "Largest new-handles file read from the sandbox."
+        },
+        "max_new_handles": {
+          "type": "integer",
+          "default": 256,
+          "description": "Most handle records adopted from one run."
+        },
+        "max_publish_bytes": {
+          "type": "integer",
+          "default": 104857600,
+          "description": "Largest file publish_file will deliver."
+        },
+        "max_input_bytes": {
+          "type": "integer",
+          "default": 104857600,
+          "description": "Largest upload add_input will accept."
+        },
+        "max_input_tree_files": {
+          "type": "integer",
+          "default": 50000,
+          "description": "Most files add_input_tree will stage."
+        },
+        "max_input_tree_bytes": {
+          "type": "integer",
+          "default": 1073741824,
+          "description": "Most bytes add_input_tree will stage."
+        },
+        "idle_ttl_s": {
+          "type": "number",
+          "description": "Seconds an idle conversation lives before it expires; omit for never."
+        },
+        "keep_conversation_workspaces": {
+          "type": "boolean",
+          "default": false,
+          "description": "Keep a conversation's workspace on disk after it closes or expires."
+        }
+      },
+      "additionalProperties": false,
+      "description": "SheathConfig fields."
+    },
+    "sandbox": {
+      "type": "object",
+      "properties": {
+        "timeout_s": {
+          "type": "number",
+          "default": 30.0,
+          "description": "Seconds one run_python call may take."
+        },
+        "max_memory_mb": {
+          "type": "integer",
+          "default": 1024,
+          "description": "Memory limit for run_python, in MB."
+        },
+        "max_file_size_mb": {
+          "type": "integer",
+          "default": 512,
+          "description": "Largest file the code may write, in MB (local backend only)."
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "local",
+            "container"
+          ],
+          "description": "container (isolated) or local (not a security boundary)."
+        },
+        "container_runtime": {
+          "type": "string",
+          "description": "podman or docker; omit to auto-detect."
+        },
+        "network": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether sandboxed code has network access."
+        },
+        "pip_packages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Packages installed into the sandbox's package layer."
+        },
+        "max_cpus": {
+          "type": "number",
+          "default": 2.0,
+          "description": "CPU limit for the container."
+        },
+        "preinstalled": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "pandas",
+            "pyarrow",
+            "numpy",
+            "httpx"
+          ],
+          "description": "Packages the sandbox image already has."
+        },
+        "require_isolation": {
+          "type": "boolean",
+          "default": false,
+          "description": "Refuse to run without a real isolation boundary."
+        },
+        "build_on_demand": {
+          "type": "boolean",
+          "description": "Build a missing sandbox image on first use; omit to build unless isolation is required."
+        },
+        "build_timeout_s": {
+          "type": "number",
+          "default": 900.0,
+          "description": "Seconds allowed to build the image and package layer."
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "default": 8192,
+          "description": "Bytes kept per output stream (head and tail)."
+        }
+      },
+      "additionalProperties": false,
+      "description": "SandboxConfig fields: how run_python runs."
+    },
+    "fetch": {
+      "type": "object",
+      "properties": {
+        "max_bytes": {
+          "type": "integer",
+          "default": 10000000,
+          "description": "Largest response fetch_url will read."
+        },
+        "timeout_s": {
+          "type": "number",
+          "default": 30.0,
+          "description": "Seconds to wait on one request."
+        },
+        "allowed_schemes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "http",
+            "https"
+          ],
+          "description": "URL schemes fetch_url may use."
+        },
+        "allow_private_hosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Hostnames or CIDRs exempted from the internal-address denylist."
+        },
+        "max_redirects": {
+          "type": "integer",
+          "default": 5,
+          "description": "Redirect hops followed."
+        },
+        "total_timeout_s": {
+          "type": "number",
+          "default": 120.0,
+          "description": "Wall-clock bound, in seconds, on one fetch."
+        },
+        "max_bytes_ceiling": {
+          "type": "integer",
+          "default": 100000000,
+          "description": "Hard cap on a per-call max_bytes the model supplies."
+        }
+      },
+      "additionalProperties": false,
+      "description": "FetchConfig fields."
+    },
+    "search": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "default": "tavily",
+          "description": "The search provider."
+        },
+        "max_results": {
+          "type": "integer",
+          "default": 5,
+          "description": "Results returned per search."
+        },
+        "timeout_s": {
+          "type": "number",
+          "default": 20.0,
+          "description": "Seconds to wait on a search."
+        }
+      },
+      "additionalProperties": false,
+      "description": "SearchConfig fields."
+    },
+    "documents": {
+      "type": "object",
+      "properties": {
+        "ocr": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run OCR on scanned or image documents."
+        }
+      },
+      "additionalProperties": false,
+      "description": "DocumentConfig fields."
+    },
+    "instructions": {
+      "type": "object",
+      "properties": {
+        "override": {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^.*$": {
+              "type": "object",
+              "properties": {
+                "replace": {
+                  "type": "string",
+                  "description": "Replace the fragment's text."
+                },
+                "append": {
+                  "type": "string",
+                  "description": "Add a paragraph after the fragment's text."
+                }
+              },
+              "additionalProperties": false,
+              "description": "Set exactly one of replace or append."
+            }
+          },
+          "description": "Overrides by fragment name; instructions/<fragment>.md files do the same."
+        }
+      },
+      "additionalProperties": false,
+      "description": "Overrides of the built-in instruction texts."
+    },
+    "tool_descriptions": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^.*$": {
+          "type": "string",
+          "description": "The new description."
+        }
+      },
+      "description": "Replacement descriptions of built-in tools, by tool name."
+    },
+    "tools": {
+      "type": "object",
+      "properties": {
+        "python": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(?:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*)$"
+          },
+          "description": "Tool functions, each \"module:attr\"; \"tools.<x>:attr\" is the profile's own tools/ package."
+        }
+      },
+      "additionalProperties": false,
+      "description": "Python tools the agent gets."
+    },
+    "mcp": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})$": {
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string",
+              "description": "The program that starts a stdio server."
+            },
+            "args": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Arguments for command."
+            },
+            "env": {
+              "type": "object",
+              "additionalProperties": false,
+              "patternProperties": {
+                "^.*$": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "env": {
+                          "type": "string",
+                          "pattern": "^(?:[A-Za-z_][A-Za-z0-9_]*)$",
+                          "description": "The environment variable to read."
+                        }
+                      },
+                      "additionalProperties": false,
+                      "required": [
+                        "env"
+                      ],
+                      "description": "A value read from the environment, or from ./.env."
+                    }
+                  ]
+                }
+              },
+              "description": "Environment for the server process; a value is a string or { env = \"NAME\" }."
+            },
+            "url": {
+              "type": "string",
+              "description": "The http(s) URL of a streamable-HTTP server."
+            },
+            "headers": {
+              "type": "object",
+              "additionalProperties": false,
+              "patternProperties": {
+                "^.*$": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "env": {
+                          "type": "string",
+                          "pattern": "^(?:[A-Za-z_][A-Za-z0-9_]*)$",
+                          "description": "The environment variable to read."
+                        }
+                      },
+                      "additionalProperties": false,
+                      "required": [
+                        "env"
+                      ],
+                      "description": "A value read from the environment, or from ./.env."
+                    }
+                  ]
+                }
+              },
+              "description": "Request headers; a value is a string or { env = \"NAME\" }."
+            },
+            "allowed_tools": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "description": "Expose only these tools of the server."
+            },
+            "tool_name_prefix": {
+              "type": "string",
+              "description": "Prefix for the names of the server's tools."
+            },
+            "request_timeout": {
+              "type": "integer",
+              "description": "Seconds to wait for a server response."
+            },
+            "description": {
+              "type": "string",
+              "description": "What the server is for."
+            }
+          },
+          "additionalProperties": false,
+          "description": "An MCP server: set command (stdio) or url (streamable HTTP)."
+        }
+      },
+      "description": "MCP servers the agent can use; each is a table named for the server."
+    },
+    "spawn": {
+      "type": "object",
+      "properties": {
+        "models": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Models a spawned sub-agent may use (an allowlist)."
+        },
+        "default_model": {
+          "type": "string",
+          "description": "The model used when the agent names none; omit for the first of models."
+        },
+        "max_subagents": {
+          "type": "integer",
+          "default": 8,
+          "description": "Sub-agents spawned per conversation, at every depth."
+        },
+        "max_depth": {
+          "type": "integer",
+          "default": 3,
+          "description": "Deepest nesting of sub-agents."
+        },
+        "max_messages": {
+          "type": "integer",
+          "default": 200,
+          "description": "send_message calls per conversation."
+        },
+        "max_message_chars": {
+          "type": "integer",
+          "default": 4000,
+          "description": "Characters allowed per message."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "models"
+      ],
+      "description": "SpawnPolicy fields: bounds on sub-agents the model creates; omit the table for no spawning."
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "agent",
+    "model"
+  ],
+  "description": "A sheath profile (sheath.toml). This schema is a subset of what sheath checks when it loads a profile: it covers keys, types, enums, patterns, required keys and non-empty arrays, but not numeric bounds, rules between keys (such as provider combinations), file existence, path confinement, or whether a module:attr reference imports. A document that passes can still be refused by sheath; one that fails always is."
+}

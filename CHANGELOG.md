@@ -37,6 +37,38 @@ loop ends.
   `TypeError` (it was silently ignored), as do `disable_todo`, `disable_mode`,
   `disable_file_memory` and `disable_web_search`. Use `behaviors=Behaviors(todos=True)`.
 
+### Agent profiles and the CLI subcommands
+- **New:** profiles, a folder (`sheath.toml` plus Markdown) that defines one agent: `[agent]`
+  (name, description, domain prompt, bundles), `[model]`, `[behaviors]`, `[limits]`,
+  `[sandbox]`, `[fetch]`, `[search]`, `[documents]`, `[spawn]`, `[tools]` (Python tools from the
+  profile's own `tools/` package or installed packages), `[mcp.<name>]` (stdio or streamable-HTTP
+  servers, each built per conversation), `[instructions.override]`, `[tool_descriptions]`,
+  `instructions/<fragment>.md` / `.append.md`, and sub-agent roles in `agents/<name>.toml`.
+  `format = 1` is required; unknown keys are errors; every error names the file, the dotted key
+  and the fix; paths that leave the folder are refused unread; secrets are only
+  `{ env = "NAME" }`. Load-time notices flag the local sandbox, sandbox network access, internal
+  fetch hosts, every MCP server, unset or literal-looking secrets, overrides of protective
+  fragments, and a custom model endpoint (naming the key variable and the host it is sent to).
+- **New:** `load_profile(path)` (offline: runs no code, opens no connection) returning a frozen
+  `Profile`, or raising `ProfileError` with every problem; `Sheath.from_profile(profile_or_path,
+  root_dir=None, **kwargs)`, where any `Sheath(...)` keyword replaces the profile's value
+  (`agent_kwargs` merges). Profile tools are trusted host code: they are imported into the host
+  process and run outside the sandbox.
+- **New:** a non-default model endpoint (`[model] base_url`, or `provider = "azure_openai"`,
+  which also requires `azure_endpoint`) requires `api_key = { env = "NAME" }`, so
+  `OPENAI_API_KEY` is never sent to another host. `provider = "factory"` names a
+  `client_factory`.
+- **New:** CLI subcommands `sheath init <dir> [--name] [--export-instructions]`,
+  `sheath validate <dir>` (offline), `sheath run <dir> "<task>" [-v] [--root]` and
+  `sheath schema [--role]` (JSON Schema for `sheath.toml` and role files, generated from the
+  loader's key table). The bare `sheath "<task>"` form keeps working with its defaults.
+- **New:** the customization guide, `docs/customizing.md`, and a worked example profile,
+  `examples/profiles/csv-analyst/`.
+- **Behavior change:** the bare `sheath "<task>"` now keeps the run's workspace and prints its
+  path as `[session: ...]` (before, it deleted the workspace and then printed the deleted
+  path). `sheath run` does the same. Without `--root`, workspaces accumulate under
+  `./.sheath/runs/`; delete old ones with `rm -rf .sheath/runs`.
+
 ## 0.5.0 — 2026-12-26
 
 ### Agent Framework 1.29 and MCP SDK 2.x

@@ -11,11 +11,18 @@ Last reviewed: 2026-12-26 (against agent-framework-core 1.29.0).
 ### Agent profiles
 Design: [`2026-12-26-agent-profiles-design.md`](superpowers/specs/2026-12-26-agent-profiles-design.md).
 Plan for piece 1: [`2026-12-26-prompt-fragments-and-behaviors.md`](superpowers/plans/2026-12-26-prompt-fragments-and-behaviors.md).
+Plan for piece 2: [`2026-12-26-profile-folder-loader-cli.md`](superpowers/plans/2026-12-26-profile-folder-loader-cli.md).
 - **Piece 1, prompt fragments and behaviors: delivered on `feat/prompt-fragments-behaviors`**
   (named instruction fragments with overrides; opt-in plan, todos and verify).
-- Piece 2, the profile folder: planned.
-- Piece 3, the lock: planned.
-- Piece 4, tests and a coding-agent guide: planned.
+- **Piece 2, the profile folder: delivered on `feat/profiles`** (`load_profile`,
+  `Sheath.from_profile`, `sheath init` / `validate` / `run` / `schema`, the JSON Schema, the
+  customization guide `docs/customizing.md` and the `examples/profiles/csv-analyst/` example).
+  Known gaps: `validate` does not yet check that a role's `bundles` lie within the top agent's,
+  or that a role's `message_to` has a `[spawn]` table (both fail when the agent is built); an
+  optional limit cannot be set back to unbounded from TOML.
+- Piece 3, the lock (`sheath lock`): next.
+- Piece 4, profile tests (`sheath test`) and the coding-agent guide's test loop: next. The
+  guide's session-migration and hazards sections shipped with piece 2.
 
 ## Delivered
 
