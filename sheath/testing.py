@@ -2,8 +2,9 @@
 
 Drive it with a script of `tool_call(...)` / `text(...)` steps; each model turn pops the
 next step. A tool_call step makes the agent invoke that tool; a text step ends the run. A step
-may also be a callable taking that turn's messages and returning the Content to answer with,
-e.g. to echo the tool results the model was given.
+may also be a list of them, answered as one message (text beside a tool call, as a provider's
+turn often has), or a callable taking that turn's messages and returning the Content to answer
+with, e.g. to echo the tool results the model was given.
 """
 
 from __future__ import annotations
@@ -39,7 +40,8 @@ class StubChatClient(FunctionInvocationLayer, ChatMiddlewareLayer, BaseChatClien
     Layered like the framework's real clients (function invocation over chat middleware), so
     chat middleware an agent wires (message injection among it) runs around each model call."""
 
-    def __init__(self, script: list[Union[Content, Callable[[list[Message]], Content]]]) -> None:
+    def __init__(self, script: list[Union[Content, list[Content],
+                                          Callable[[list[Message]], Content]]]) -> None:
         super().__init__()
         self._script = list(script)
         self._turn = 0
@@ -51,14 +53,15 @@ class StubChatClient(FunctionInvocationLayer, ChatMiddlewareLayer, BaseChatClien
         self._turn += 1
         if callable(step):
             step = step(list(messages))
+        contents = list(step) if isinstance(step, (list, tuple)) else [step]
         if stream:
             async def _updates():
-                yield ChatResponseUpdate(role="assistant", contents=[step])
+                yield ChatResponseUpdate(role="assistant", contents=contents)
 
             return self._build_response_stream(_updates())
 
         async def _response() -> ChatResponse:
-            return ChatResponse(messages=Message(role="assistant", contents=[step]))
+            return ChatResponse(messages=Message(role="assistant", contents=contents))
 
         return _response()
 
@@ -110,7 +113,8 @@ def record_request(messages: Any, options: Any) -> RecordedRequest:
 class RecordingChatClient(StubChatClient):
     """A ``StubChatClient`` that records every request it receives in ``requests``."""
 
-    def __init__(self, script: list[Union[Content, Callable[[list[Message]], Content]]]) -> None:
+    def __init__(self, script: list[Union[Content, list[Content],
+                                          Callable[[list[Message]], Content]]]) -> None:
         super().__init__(script)
         self.requests: list[RecordedRequest] = []
 

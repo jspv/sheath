@@ -157,3 +157,10 @@ def test_fragment_override_must_be_an_override():
 def test_tool_description_must_be_a_str():
     with pytest.raises(TypeError, match="tool description for 'read_file' must be a str, got int"):
         PromptOverrides(tool_descriptions={"read_file": 5})  # type: ignore[dict-item]
+
+
+def test_the_plan_behavior_keeps_the_plan_out_of_the_answer():
+    """A stated plan ("I'll fetch both pages first") is not part of the answer."""
+    text = FRAGMENTS["behavior.plan"].default
+    assert "Do not write the plan or a preview of your next steps in your replies" in text
+    assert "your final answer gives only the result" in text

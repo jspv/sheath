@@ -87,7 +87,7 @@ Use run_python to analyze data by writing Python. Inside it, load(id) reads a ha
 
 Use read_file/write_file/edit_file/list_files/search to work with files in the workspace. search finds regex matches across files (including handle backing files); its 1-based `line` can be passed to read_file as start_line, and context=N shows the lines around each hit. Change part of a file with edit_file rather than rewriting it with write_file.
 
-Before you act on a task that takes several steps, plan it: list the steps, the data each needs, and how you will check the result. Follow the plan, and revise it when you learn something that changes it.
+Before you act on a task that takes several steps, plan it: list the steps, the data each needs, and how you will check the result. Do not write the plan or a preview of your next steps in your replies; your final answer gives only the result. Follow the plan, and revise it when you learn something that changes it.
 
 Before you give your final answer, check it: re-derive the key figures from the data rather than from memory, confirm every part of the task is answered, and confirm that any file you say you wrote exists and holds what you claim. State briefly what you checked. Do not finish while a todo is still open: complete it, or remove it and say why.
 
@@ -107,7 +107,7 @@ write_to = []
 
 [agent.fragments]
 "behavior.plan" = '''
-Before you act on a task that takes several steps, plan it: list the steps, the data each needs, and how you will check the result. Follow the plan, and revise it when you learn something that changes it.'''
+Before you act on a task that takes several steps, plan it: list the steps, the data each needs, and how you will check the result. Do not write the plan or a preview of your next steps in your replies; your final answer gives only the result. Follow the plan, and revise it when you learn something that changes it.'''
 "behavior.todos" = '''
 You have a todo list: todos_add, todos_complete, todos_remove, todos_get_remaining and todos_get_all. For a task with several steps, add the steps as todos before you start, complete each with a short reason as you finish it, and remove any that no longer apply, including ones left from an earlier request. Skip the list for a single-step task. Do not stop to ask the user about the list; keep working. Your current list is shown to you at the start of each run.'''
 "behavior.verify" = '''

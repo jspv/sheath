@@ -36,6 +36,20 @@ _CLOSE_WAIT_S = 30.0
 _CLOSED = "conversation is closed"
 
 
+def final_text(response: Any) -> str:
+    """The run's answer: the text of the messages after its last tool result. A model often
+    writes a line beside a tool call ("I'll fetch both pages first"); the framework's
+    ``response.text`` joins that narration with the answer, so it is left out here. A run
+    with no tool result answers with all of its text."""
+    messages = list(getattr(response, "messages", None) or [])
+    last = -1
+    for i, message in enumerate(messages):
+        # function_result, and a hosted tool's (mcp_server_tool_result, shell_tool_result...)
+        if any(str(getattr(c, "type", "")).endswith("_result") for c in message.contents):
+            last = i
+    return "\n".join(t for m in messages[last + 1:] if (t := m.text))
+
+
 class Conversation:
     def __init__(self, conv_id: str, session: Session, agent: Any, agent_session: Any,
                  *, reap_on_close: bool = True) -> None:
@@ -110,10 +124,10 @@ class Conversation:
             if self._closed:   # e.g. queued behind aclose(): the workspace is gone
                 return Result(final_text="", handles={}, files=[],
                               session_dir=self.session.root, error=f"RuntimeError: {_CLOSED}")
-            final_text, error = "", None
+            answer, error = "", None
             try:
                 response = await self.agent.run(question, session=self.agent_session)
-                final_text = response.text
+                answer = final_text(response)
             except SheathDriftWarning:
                 raise   # a host escalated lock drift to an error: it aborts the run
             except Exception as e:  # noqa: BLE001 - surface, don't crash the conversation
@@ -123,7 +137,7 @@ class Conversation:
                 await self.session.cancel_subagents()
             self.last_activity = time.monotonic()
             self._raise_deferred()
-            return Result(final_text=final_text, handles=dict(self.session.handles),
+            return Result(final_text=answer, handles=dict(self.session.handles),
                           files=self.session.artifacts, session_dir=self.session.root, error=error)
 
     def _raise_deferred(self) -> None:

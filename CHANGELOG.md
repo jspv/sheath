@@ -125,6 +125,13 @@ loop ends.
   sheath.lock"; and `examples/profiles/csv-analyst/sheath.lock`. The profile template's
   `AGENTS.md` loop now ends with `sheath lock --diff` and `sheath lock`.
 
+### Changed
+- **Behavior change:** `Result.final_text` (from `solve`, `asolve` and `aask`, and so what
+  `sheath run` prints) is the answer only: the text after the run's last tool result. Before,
+  it also held any text the model wrote beside a tool call ("I'll fetch both pages first"),
+  since the framework's `response.text` joins every message of the run. A run with no tool
+  call gives all of its text, as before; AG-UI streaming is unchanged.
+
 ### Fixed
 - **Fix:** an agent-framework `FunctionTool` given as a tool (for example a `@tool`-decorated
   function, in `tools=` or a profile's `[tools]`) now reaches the model under its own name,

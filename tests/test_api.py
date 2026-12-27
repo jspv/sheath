@@ -270,3 +270,53 @@ def test_default_client_builds_without_dotenv(tmp_path, monkeypatch):
     h = Sheath(SheathConfig(model="m1"))
     assert h._make_client() is not None
     assert h._subagent_client_factory()("m2") is not None
+
+
+# --- final_text: the answer, not the narration beside a tool call ------------------------------
+
+def _narrating_client():
+    """A model turn with text beside its tool call (as a provider's often has), then the
+    answer."""
+    return StubChatClient([[text("I'll look that up first."), tool_call("lookup")],
+                           text("The answer is 42.")])
+
+
+def lookup() -> str:
+    """Look the value up."""
+    return "42"
+
+
+def test_final_text_is_the_text_after_the_last_tool_result(tmp_path):
+    h = Sheath(SheathConfig(root_dir=tmp_path / "r"), client=_narrating_client(),
+               tools=[lookup], bundles=("files",))
+    result = h.solve("go")
+    assert result.error is None
+    assert result.final_text == "The answer is 42."
+
+
+def test_final_text_of_a_run_without_tool_calls_is_all_its_text(tmp_path):
+    h = Sheath(SheathConfig(root_dir=tmp_path / "r"),
+               client=StubChatClient([[text("Part one."), text("Part two.")]]))
+    assert h.solve("go").final_text == "Part one. Part two."
+
+
+def test_final_text_keeps_every_message_after_the_last_tool_result():
+    from agent_framework import AgentResponse, Content, Message
+
+    from sheath.conversation import final_text
+
+    call = Content("function_call", call_id="c", name="t", arguments={})
+    result = Content("function_result", call_id="c", result="r")
+    response = AgentResponse(messages=[
+        Message(role="assistant", contents=[text("narration"), call]),
+        Message(role="tool", contents=[result]),
+        Message(role="assistant", contents=[text("one")]),
+        Message(role="assistant", contents=[text("two")]),
+    ])
+    assert final_text(response) == "one\ntwo"
+    no_tools = AgentResponse(messages=[Message(role="assistant", contents=[text("a")]),
+                                       Message(role="assistant", contents=[text("b")])])
+    assert final_text(no_tools) == "a\nb"
+    unanswered = AgentResponse(messages=[Message(role="assistant",
+                                                 contents=[text("stopped"), call])])
+    assert final_text(unanswered) == "stopped"
