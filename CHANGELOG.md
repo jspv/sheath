@@ -131,8 +131,8 @@ loop ends.
   description and parameter schema, and runs as itself (its own result parser first); sheath
   only adds the spill of a large return. Before, it was sent as `tool`, described by the
   framework's class docstring.
-- **Behavior change:** because each conversation now gets its own copy of such a tool, a
-  `FunctionTool`'s `max_invocations` counts calls per conversation, not per process.
+- A spilling copy is made per conversation, so a `FunctionTool`'s `max_invocations` now counts
+  per conversation instead of across every conversation built from the same tool object.
 
 ## 0.5.0 — 2026-12-26
 
