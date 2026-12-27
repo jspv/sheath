@@ -1107,3 +1107,49 @@ def test_no_agent_instructions_recorded_as_empty(tmp_path):
     profile = load_profile(write_profile(tmp_path, BASE))
     assert profile.agent_instructions is None
     assert _agent(capture_static(profile)).agent_instructions == ""
+
+
+# --- an MCP connect error never prints a declared secret ----------------------------------------
+
+SECRET_URL = "http://bob:pwsecret1@127.0.0.1:9/mcp?code=urlsecret2&x=1"
+
+
+def _failing_connect(monkeypatch):
+    """Every streamable-HTTP MCP server fails to connect with an error that quotes its URL,
+    as an HTTP client's error does."""
+    from agent_framework import MCPStreamableHTTPTool
+
+    async def connect(self, *args, **kwargs):
+        raise RuntimeError(f"Client error '401 Unauthorized' for url '{SECRET_URL}'")
+
+    monkeypatch.setattr(MCPStreamableHTTPTool, "connect", connect)
+
+
+def test_mcp_connect_error_redacts_the_declared_url(tmp_path, monkeypatch):
+    _failing_connect(monkeypatch)
+    with pytest.raises(LockError) as info:
+        _full(tmp_path, f'[mcp.remote]\nurl = "{SECRET_URL}"\n')
+    message = str(info.value)
+    assert "could not be connected" in message and "401 Unauthorized" in message
+    assert "pwsecret1" not in message and "urlsecret2" not in message
+    assert "code=***" in message
+
+
+def test_redact_declared_secrets():
+    from sheath.lock_capture import redact_declared
+    from sheath.profile_tools import EnvRef, McpSpec
+
+    servers = [McpSpec(name="a", transport="http", url=SECRET_URL,
+                       headers={"Authorization": "Bearer hdrsecret3",
+                                "X-Ref": EnvRef("SHEATH_TEST_UNSET_VAR")}),
+               McpSpec(name="b", transport="stdio", command="srv",
+                       args=("--token=argsecret4", "--port", "8080"),
+                       env={"API_KEY": "envsecret5", "MODE": "fast"})]
+    text = ("GET http://127.0.0.1:9/mcp?code=urlsecret2 with Bearer hdrsecret3; "
+            "started srv --token=argsecret4 --port 8080 (API_KEY=envsecret5, MODE=fast); "
+            f"url {SECRET_URL}")
+    out = redact_declared(text, servers)
+    for secret in ("pwsecret1", "urlsecret2", "hdrsecret3", "argsecret4", "envsecret5"):
+        assert secret not in out, secret
+    assert "--port 8080" in out and "MODE=fast" in out
+    assert redact_declared("nothing to hide", servers) == "nothing to hide"

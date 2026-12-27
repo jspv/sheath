@@ -100,9 +100,18 @@ def host_additions(host: Mapping[str, Any], *, deliver: bool = False) -> tuple[s
     return tuple(names)
 
 
-def _failure(error: BaseException) -> str:
-    reason = " ".join(f"{type(error).__name__}: {error}".split())
-    return FAILED + reason
+def _failure(error: BaseException, profile: Any = None) -> str:
+    """The one-line check failure for ``error``, with every secret ``profile``'s MCP servers
+    declare redacted (an HTTP client's error quotes the URL it requested)."""
+    reason = f"{type(error).__name__}: {error}"
+    if profile is not None:
+        try:
+            from .lock_capture import declared_servers, redact_declared
+
+            reason = redact_declared(reason, declared_servers(profile))
+        except Exception:  # noqa: BLE001 - say less rather than fail
+            reason = type(error).__name__
+    return FAILED + " ".join(reason.split())
 
 
 @dataclass
@@ -167,7 +176,7 @@ class LockCheck:
 
     def _fail(self, error: BaseException) -> None:
         self.locked = self.static = None
-        self._notice = _failure(error)
+        self._notice = _failure(error, self.profile)
 
     # -- building -----------------------------------------------------------------------------
     def tag(self, built: dict[str, Any]) -> dict[str, Any]:
@@ -232,7 +241,8 @@ class LockCheck:
                     if node is not None and node.agent is not None:
                         _add_middleware(node.agent._inner, _FirstRequest(state, name))
         except Exception as e:  # noqa: BLE001
-            conv.session.status_bus.emit(StatusEvent(tool="sheath", message=_failure(e)))
+            conv.session.status_bus.emit(StatusEvent(tool="sheath",
+                                                     message=_failure(e, self.profile)))
 
     # -- once per Sheath ------------------------------------------------------------------------
     def take_notice(self) -> str | None:
@@ -283,7 +293,7 @@ class _RunTools(AgentMiddleware):
             try:
                 self._state.note_run_tools(context.tools, (context.options or {}).get("tools"))
             except Exception as e:  # noqa: BLE001
-                self._state.emit(_failure(e))
+                self._state.fail(e)
         await call_next()
 
 
@@ -388,7 +398,7 @@ class _ConversationCheck:
     def fail(self, error: BaseException) -> None:
         """The one-line check failure, given as a status event (which itself never raises)."""
         try:
-            self.emit(_failure(error))
+            self.emit(_failure(error, self.check.profile))
         except Exception:  # noqa: BLE001
             pass
 
@@ -571,7 +581,7 @@ class _ConversationCheck:
         except SheathDriftWarning:
             raise
         except Exception as e:  # noqa: BLE001
-            self.emit(_failure(e))
+            self.fail(e)
 
     def response(self, model: Any) -> None:
         if self._responded or not isinstance(model, str) or not model:
@@ -581,7 +591,7 @@ class _ConversationCheck:
         try:
             report = self._snapshot_report(model)
         except Exception as e:  # noqa: BLE001
-            self.emit(_failure(e))
+            self.fail(e)
             return
         if report is not None:
             self.give(report)

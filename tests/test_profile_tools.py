@@ -428,3 +428,78 @@ def test_dotenv_names_agree_with_the_build_reader(tmp_path, monkeypatch):
     assert unset == {n for n in names if read(n) is None}
     for value in ("zq-val", "still the value"):
         assert value not in _text(p.notices)
+
+
+# --- final-review redaction gaps ----------------------------------------------------------------
+
+@pytest.mark.parametrize("url, secret", [
+    ("https://fn.example/api/mcp?code=fnkeysecret1", "fnkeysecret1"),          # Azure Functions
+    ("https://mcp.example/x?key=AIzaSyA1234567890abcdefgh", "AIzaSyA1234567890abcdefgh"),
+    ("https://store.example/mcp?sv=2024&sig=sigsecret3%3D", "sigsecret3"),     # Azure SAS
+    ("https://mcp.example/x?Signature=sigsecret4", "sigsecret4"),
+    ("https://mcp.example/x?state=" + "Ab1" * 12, "Ab1" * 12),               # token-shaped
+    ("https://mcp.example/x?q=sk-valuesecret6", "sk-valuesecret6"),            # a key's prefix
+])
+def test_url_query_secrets_by_name_or_shape_are_noticed_and_redacted(tmp_path, url, secret):
+    from sheath.lock_capture import _redact_url, capture_static
+
+    p = _load(tmp_path, f'[mcp.s]\nurl = "{url}"\n')
+    assert [n for n in p.notices if n.key == "mcp.s.url"]
+    assert secret not in _text(p.notices)
+    assert secret not in _redact_url(url)
+    assert secret not in capture_static(p).config["mcp.s.url"]
+
+
+def test_plain_url_query_values_are_kept():
+    from sheath.lock_capture import _redact_url
+
+    url = "https://mcp.example/x?page=2&author=bob&lang=en"
+    assert _redact_url(url) == url
+
+
+@pytest.mark.parametrize("args, expected", [
+    # mixed-case flags
+    (["--Env", "MODE=x"], ["--Env", "MODE=***"]),
+    (["--ENV=MODE=x"], ["--ENV=MODE=***"]),
+    (["-E", "MODE=x"], ["-E", "MODE=***"]),
+    (["--Header", "Accept: x"], ["--Header", "Accept: ***"]),
+    (["-EMODE=x"], ["-EMODE=***"]),
+    # flags inside one item, split as a shell would
+    (["-c", "curl -H 'Authorization: Bearer x1secret'"],
+     ["-c", "curl -H 'Authorization: ***'"]),
+    (["-c", "run -e MODE=x2secret img"], ["-c", "run -e MODE=*** img"]),
+    (["-c", "srv --password x3secret"], ["-c", "srv --password ***"]),
+    (["-c", "curl -u bob:x4secret https://h"], ["-c", "curl -u bob:*** https://h"]),
+    # more credential words
+    (["--pwd", "x5secret"], ["--pwd", "***"]),
+    (["--bearer=x6secret"], ["--bearer=***"]),
+    (["--userpass", "x7secret"], ["--userpass", "***"]),
+    (["--oauth", "x8secret"], ["--oauth", "***"]),
+    (["OAUTH=x9secret"], ["OAUTH=***"]),
+    # user:password after -u / --user
+    (["-u", "bob:x10secret"], ["-u", "bob:***"]),
+    (["--user=bob:x11secret"], ["--user=bob:***"]),
+    (["--user", "bob:x12secret"], ["--user", "bob:***"]),
+    (["-ubob:x13secret"], ["-ubob:***"]),
+])
+def test_argument_redaction_gaps(tmp_path, args, expected):
+    from sheath.profile_tools import _credential_args, _redacted_args
+
+    assert _redacted_args(args) == expected
+    changed = [i for i, (a, b) in enumerate(zip(args, expected)) if a != b]
+    assert _credential_args(args) == changed
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uv"\nargs = ' + json.dumps(args) + "\n")
+    assert [n.key for n in p.notices if n.key.startswith("mcp.s.args")] == [
+        f"mcp.s.args[{i}]" for i in changed]
+
+
+@pytest.mark.parametrize("args", [
+    ["-u", "server.py"],                       # python -u: unbuffered, no password
+    ["--user", "bob"],
+    ["-c", "echo hello world"],
+    ["-c", "srv --port 8080 -v"],
+])
+def test_argument_redaction_leaves_plain_items(args):
+    from sheath.profile_tools import _redacted_args
+
+    assert _redacted_args(args) == args

@@ -937,3 +937,20 @@ def test_snapshot_not_compared_with_a_host_client_factory(tmp_path):
     _with_snapshot(d, "m1-1")
     run = _run(d, client=None, client_factory=lambda m: StubChatClient([text("r")]))
     assert run.warnings == []
+
+
+def test_check_failure_line_redacts_declared_secrets(tmp_path, monkeypatch):
+    import sheath.lock_capture as lock_capture
+
+    url = "http://bob:pwsecret1@127.0.0.1:9/mcp?code=urlsecret2"
+
+    def boom(profile):
+        raise RuntimeError(f"could not reach {url}")
+
+    d = _profile(tmp_path, f'[mcp.remote]\nurl = "{url}"\n')
+    (d / "sheath.lock").write_text('lock_format = 1\ncapture = "static"\n', encoding="utf-8")
+    monkeypatch.setattr(lock_capture, "capture_static", boom)
+    run = _run(d, tools=[extra_tool])     # tools= replaces the server: it is never connected
+    (line,) = [m for m in _sheath_events(run.events) if m.startswith("sheath: the lock check")]
+    assert "pwsecret1" not in line and "urlsecret2" not in line
+    assert "could not reach" in line

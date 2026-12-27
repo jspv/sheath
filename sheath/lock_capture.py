@@ -30,7 +30,7 @@ import shutil
 import sys
 import tempfile
 import warnings
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,7 +43,8 @@ from .config import SheathConfig
 from .handles import HandleStore
 from .lock import AgentLock, CodeLock, Lock, LockError, McpLock, ToolLock, lock_to_toml
 from .paths import PathEscapesRootError, safe_path
-from .profile_tools import McpSpec, _name_is_credential, _redacted_args
+from .profile_tools import (EnvRef, McpSpec, _looks_like_credential, _param_is_credential,
+                            _redacted_args)
 from .profiles import Profile
 from .prompts import PromptOverrides, render
 from .session import Session
@@ -62,7 +63,9 @@ __all__ = [
     "capture_static",
     "capture_versions",
     "configured_models",
+    "declared_servers",
     "probe_models",
+    "redact_declared",
     "static_agents",
 ]
 
@@ -239,7 +242,8 @@ def _refuse_secretish(config: Mapping[str, Any]) -> None:
 
 def _redact_url(url: str) -> str:
     """``url`` with its user info shown as ``***`` and the value of each query or fragment
-    parameter that names a credential replaced by ``***``; anything else as written. Note: a
+    parameter that carries a credential (by its name, or its value's shape) replaced by
+    ``***``; anything else as written. Note: a
     credential in a URL path is not detected; keep secrets in env (or a header)."""
     try:
         parts = urlsplit(url)
@@ -255,14 +259,77 @@ def _redact_url(url: str) -> str:
 
 
 def _redact_params(text: str) -> str:
-    """``a=1&token=x`` with the value of each parameter that names a credential as ``***``."""
+    """``a=1&token=x`` with the value of each parameter that carries a credential (by its
+    name or its value's shape: ``_param_is_credential``) as ``***``."""
     if not text:
         return text
     pairs = [p.partition("=") for p in text.split("&")]
-    if not any(_name_is_credential(unquote(k)) for k, _, _ in pairs):
+
+    def secret(k: str, v: str) -> bool:
+        return _param_is_credential(unquote(k.replace("+", " ")), unquote(v.replace("+", " ")))
+
+    if not any(secret(k, v) for k, _, v in pairs):
         return text
-    return "&".join(k + (sep and "=" + ("***" if _name_is_credential(unquote(k)) else v))
-                    for k, sep, v in pairs)
+    return "&".join(k + (sep and "=" + ("***" if secret(k, v) else v)) for k, sep, v in pairs)
+
+
+def declared_servers(profile: Profile) -> list[McpSpec]:
+    """Every MCP server the profile declares: the top agent's, then each role's."""
+    return [*profile.mcp.values(), *(s for r in profile.subagents.values() for s in r.mcp.values())]
+
+
+def redact_declared(text: str, servers: Iterable[McpSpec]) -> str:
+    """``text`` (an error a framework or server wrote) with each secret the ``servers``
+    declare replaced: a URL by its redacted form, then each credential in it (user info, a
+    credential parameter's value, raw and decoded), each ``args`` item the loader flags, each
+    literal header value, a literal ``env`` value that looks like a credential, and the value
+    each ``{ env }`` reference holds in this environment. Longest first, so no part of one is
+    left behind."""
+    pairs: dict[str, str] = {}
+    secrets: set[str] = set()
+    for server in servers:
+        if server.url:
+            safe = _redact_url(server.url)
+            if safe != server.url:
+                pairs[server.url] = safe
+            secrets.update(_url_secrets(server.url))
+        for item, red in zip(server.args, _redacted_args(list(server.args))):
+            if item != red:
+                pairs[item] = red
+        for table in (server.headers, server.env):
+            for name, value in table.items():
+                if isinstance(value, EnvRef):
+                    found = os.environ.get(value.name)
+                    if found:
+                        secrets.add(found)
+                elif table is server.headers or _looks_like_credential(name, value):
+                    secrets.add(value)
+    for raw in sorted(pairs, key=len, reverse=True):
+        text = text.replace(raw, pairs[raw])
+    for secret in sorted((x for x in secrets if x and x != "***"), key=len, reverse=True):
+        text = text.replace(secret, "***")
+    return text
+
+
+def _url_secrets(url: str) -> set[str]:
+    """The credentials in ``url``: its user info and password, and the value of each
+    parameter ``_redact_url`` redacts, as written and decoded."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return {url}
+    out: set[str] = set()
+    if "@" in parts.netloc:
+        userinfo = parts.netloc.rpartition("@")[0]
+        out.add(userinfo)
+        if parts.password:
+            out.update({parts.password, unquote(parts.password)})
+    for text in (parts.query, parts.fragment):
+        for k, _, v in (p.partition("=") for p in text.split("&") if p):
+            if v and _param_is_credential(unquote(k.replace("+", " ")),
+                                          unquote(v.replace("+", " "))):
+                out.update({v, unquote(v), unquote(v.replace("+", " "))})
+    return out
 
 
 def capture_models(profile: Profile) -> dict[str, str]:
@@ -597,7 +664,8 @@ async def _run(profile: Profile, root: Path, guards: _ConnectGuards) -> _Run:
         if failed:
             # The framework's own error, not sheath's wrapper (which names the tool object).
             cause = e.__cause__ or e
-            error = LockError(f"MCP server {failed[0]!r} could not be connected: {cause}")
+            reason = redact_declared(str(cause), declared_servers(profile))
+            error = LockError(f"MCP server {failed[0]!r} could not be connected: {reason}")
             raise _Unreachable(failed[0], error) from e
         raise
     try:
