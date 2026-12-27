@@ -483,7 +483,7 @@ The CLI exposes the same feed with `-v`/`--verbose` (printed to stderr). MCP-ser
 
 ### Planning, todos and verification
 
-Three opt-in behaviors, all off by default, turned on with `Behaviors`:
+Three opt-in behaviors, all off by default (a profile made with `sheath init` turns them on in `[behaviors]`), turned on with `Behaviors`:
 
 ```python
 from sheath import Behaviors, Sheath

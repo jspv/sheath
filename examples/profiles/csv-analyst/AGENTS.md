@@ -38,7 +38,7 @@ This folder defines one sheath agent. It is meant to be edited by a person or a 
 
 - Notices are not errors. Read each `notice:` line and keep it deliberately or fix it; this is
   where unsafe settings surface (local sandbox, sandbox network, protective-fragment overrides,
-  MCP servers, custom endpoints).
+  MCP servers, Python tools from outside `tools/`, custom endpoints).
 - Prefer `instructions/<fragment>.append.md` to replacing a fragment. The protective fragments
   (they carry a safety statement) are `core`, `subagent`, `delegation.top_messaging` and
   `input_trees`.

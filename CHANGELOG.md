@@ -47,9 +47,15 @@ loop ends.
   `format = 1` is required; unknown keys are errors; every error names the file, the dotted key
   and the fix; paths that leave the folder are refused unread; secrets are only
   `{ env = "NAME" }`. Load-time notices flag the local sandbox, sandbox network access, internal
-  fetch hosts, every MCP server, unset or literal-looking secrets (an unset `[model] api_key`
-  variable included), overrides of protective fragments, and a custom model endpoint (naming
-  the key variable and the host it is sent to). A role whose bundles are outside the top
+  fetch hosts, every MCP server (a stdio one as a program running on the host, outside the
+  sandbox), every Python tool reference outside the profile's own `tools/` package (host code
+  the model can call), unset or literal-looking secrets (in MCP `env`, `headers` and stdio
+  `args`; an unset `[model] api_key` variable included; `./.env` is read with python-dotenv, as
+  at build time), a URL with user info or a secret query parameter (MCP `url`, `[model]
+  base_url` and `azure_endpoint`), overrides of protective fragments, and a custom model
+  endpoint (naming the key variable and the host it is sent to). `[sandbox] container_runtime`
+  is `"podman"` or `"docker"` only. An `agents/` or `instructions/` folder that links out of the
+  profile is one error, and nothing in it is listed. A role whose bundles are outside the top
   agent's, or that sets `message_to` without a `[spawn]` table, is an error at load.
 - **New:** `load_profile(path)` (offline: runs no code, opens no connection) returning a frozen
   `Profile`, or raising `ProfileError` with every problem; `Sheath.from_profile(profile_or_path,

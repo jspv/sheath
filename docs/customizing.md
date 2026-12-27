@@ -275,7 +275,10 @@ my-agent/
 
 Any other module path is imported normally from the environment sheath runs in
 (`"mypkg.lookups:find_customer"`). `validate` checks only that the top-level package is
-installed; the import itself happens at build time.
+installed; the import itself happens at build time. Each such reference prints a notice: it is
+code outside the profile folder that the model can call, running on the host outside the
+sandbox (`"os:system"` would hand the model a shell). References into the profile's own
+`tools/` print none.
 
 ### MCP servers
 
@@ -302,12 +305,15 @@ description = "Read-only sales data."
 - A value in `env` or `headers` is a string or `{ env = "NAME" }`. Use the reference for anything
   secret. The variable is read when the server starts, from the environment and then `./.env`
   (which is never exported into the process); an unset one fails the build with an error naming
-  the variable. `validate` warns about an unset variable, a literal that looks like a credential,
-  and a URL carrying user info or a secret query parameter.
+  the variable. `validate` warns about an unset variable, a literal that looks like a credential
+  (in `env`, `headers` or a stdio server's `args`: a token-shaped value, `--token=...`, or the
+  item after `--password`), and a URL carrying user info or a secret query parameter. No notice
+  shows the value. Pass a stdio server's secret through `env` rather than `args`.
 - **Each conversation gets its own server instance** (the profile wraps every server in
   `tool_factory`), so conversations never share a connection.
 - Every server prints a notice: it makes its own network calls, which the egress guard does not
-  filter. Declare only servers you trust, and set `allowed_tools` to what the agent needs.
+  filter, and a stdio server's `command` runs as a program on the host, outside the sandbox.
+  Declare only servers you trust, and set `allowed_tools` to what the agent needs.
 
 For anything the table cannot express (a `header_provider`, progressive disclosure), build the
 tool in Python and reference it: put `github = tool_factory(lambda: MCPStdioTool(...))` in
@@ -322,8 +328,9 @@ todos = true    # a todo list: todos_add, todos_complete, todos_remove, todos_ge
 verify = true   # check the work before finishing; with todos, a gate while todos are open
 ```
 
-All three are off by default. With `todos` and `verify` both on, the agent is run again, with a
-nudge listing the open items, while any todo is open. The limits:
+All three are off by default; the `sheath init` template turns all three on. With `todos` and
+`verify` both on, the agent is run again, with a nudge listing the open items, while any todo
+is open. The limits:
 
 - **The gate is bounded.** The top agent stops after `loop_max_iterations` runs (framework
   default 10), which only Python can change (`agent_kwargs={"loop_max_iterations": N}`). A
@@ -430,7 +437,9 @@ ocr = false
 with `--root` or `root_dir=`), `cleanup` and the nested configs, which have their own tables.
 `[search] api_key` is refused: set `TAVILY_API_KEY`. The sandbox defaults to the isolated
 container tier; `SHEATH_SANDBOX_BACKEND=local` in the environment still selects the local tier
-when the profile does not set `backend`.
+when the profile does not set `backend`. `[sandbox] container_runtime` is `"podman"` or
+`"docker"` (omit it to auto-detect); a path or any other program is an error, because the
+program it names runs every `run_python` call. (`SandboxConfig` in Python still takes a path.)
 
 **An optional limit cannot be set back to unbounded from TOML.** TOML has no null, so a field
 whose default is a number but which also accepts `None` (today `subagent_task_timeout_s`,
@@ -474,7 +483,8 @@ store = false            # true lets the provider store responses (sheath sends 
 - For a custom endpoint, `validate` prints a notice naming the variable and the host that
   receives the key (`the key in EXAMPLE_API_KEY is sent to https://models.example.com`), and
   another when a non-loopback endpoint uses `http://`, since the key and every request then
-  travel unencrypted.
+  travel unencrypted. A `base_url` or `azure_endpoint` carrying user info or a secret query
+  parameter gets a notice too (the URL is never shown): name the key with `api_key` instead.
 - **`factory`**: `client_factory = "module:attr"` names a function that takes a model name and
   returns a chat client, for any other provider or for custom authentication. It may live in the
   profile (`"tools.clients:make_client"`) or an installed package. `api_key` does not apply: the
@@ -505,12 +515,17 @@ print(result.final_text, result.session_dir)
 `load_profile` returns a frozen `Profile` (`root`, the resolved folder; `name`, `description`, `model`, `bundles`,
 `behaviors`, `config`, `agent_instructions`, `prompt_overrides`, `tools`, `mcp`, `subagents`,
 `spawn`, `notices`). Inspect it, or adjust it with `dataclasses.replace`, before building.
+It is shallowly frozen: `profile.config` is a mutable `SheathConfig` shared by every `Sheath`
+built from that `Profile`, so never set an attribute on it; vary it with
+`dataclasses.replace(profile, config=dataclasses.replace(profile.config, ...))`.
 `Sheath.from_profile` also accepts the folder path directly, and raises `ProfileError` when a
 tool reference or the client cannot be built.
 
 `Sheath.from_profile(profile, root_dir=..., **kwargs)` accepts any `Sheath(...)` keyword. A
 keyword you pass **replaces** the profile's value, and the profile's is then never built; an
-unknown keyword raises `TypeError`. What only Python can supply:
+unknown keyword raises `TypeError`. A keyword passed as `None` whose `Sheath` default is `None`
+(`client=None`, `client_factory=None`, `config=None`, ...) counts as not given: the profile's
+value is used. What only Python can supply:
 
 - `on_publish=`: the callback that receives delivered files (with the `deliver` bundle).
 - `on_status=`: the live status feed.
@@ -559,8 +574,9 @@ Each of these is true today, whatever the profile says. Each comes with what to 
    needs). A tool that must touch files should work in one directory the host chooses, and pass
    every model-supplied path through `sheath.safe_path(that_directory, path)`, which refuses
    anything that resolves outside it.
-4. **MCP servers make their own network calls, which the egress guard does not filter.**
-   Declare only servers you trust, limit them with `allowed_tools`, and give them credentials
+4. **MCP servers make their own network calls, which the egress guard does not filter**, and a
+   stdio server is a program running on the host, outside the sandbox. Declare only servers you
+   trust, limit them with `allowed_tools`, and give them credentials
    scoped to what the agent needs.
 5. **`read_document` parses files with Docling in the host process.** When isolation matters,
    read untrusted uploads inside `run_python` instead, and leave the `web` bundle (which holds
