@@ -78,6 +78,8 @@ class SessionManager:
                     agent_kwargs: dict[str, Any] | None = None,
                     subagents: Any | None = None,
                     spawn: Any | None = None,
+                    behaviors: Any | None = None,
+                    prompt_overrides: Any | None = None,
                     keep: bool | None = None) -> Conversation:
         """Reuse the live conversation for ``session_id`` (if any, not expired), else create one.
 
@@ -88,7 +90,7 @@ class SessionManager:
         an expired conversation (whose teardown may wait for a running turn) happens outside
         the manager lock; only opens of that same id wait for it.
 
-        ``agent_instructions``, ``on_publish``, ``agent_kwargs``, ``subagents``, ``spawn`` and ``keep`` override the Sheath
+        ``agent_instructions``, ``on_publish``, ``agent_kwargs``, ``subagents``, ``spawn``, ``behaviors``, ``prompt_overrides`` and ``keep`` override the Sheath
         defaults for a conversation being *created*; re-opening a live id returns the existing
         conversation unchanged. ``keep`` (default: ``SheathConfig.keep_conversation_workspaces``)
         leaves the workspace on disk when the conversation is closed or expires.
@@ -104,7 +106,10 @@ class SessionManager:
                                                   agent_instructions=agent_instructions,
                                                   on_publish=on_publish,
                                                   agent_kwargs=agent_kwargs,
-                                                  subagents=subagents, spawn=spawn, keep=keep)
+                                                  subagents=subagents, spawn=spawn,
+                                                  behaviors=behaviors,
+                                                  prompt_overrides=prompt_overrides,
+                                                  keep=keep)
                     if not self._expired(existing):
                         # Opening is activity: without this, a caller could be handed a
                         # conversation that a sweep reaps before its turn takes the lock.
@@ -122,7 +127,7 @@ class SessionManager:
 
     async def _create(self, session_id: str | None, *, tools, bundles, agent_instructions,
                       on_publish, agent_kwargs, subagents=None,
-                      spawn=None,
+                      spawn=None, behaviors=None, prompt_overrides=None,
                       keep: bool | None = None) -> Conversation:
         conv_id = session_id if session_id is not None else uuid.uuid4().hex
         config = dataclasses.replace(
@@ -142,6 +147,9 @@ class SessionManager:
             agent_kwargs=self._sheath._merged_agent_kwargs(agent_kwargs),
             subagents=(subagents if subagents is not None else self._sheath._subagents),
             spawn=(spawn if spawn is not None else self._sheath._spawn),
+            behaviors=(behaviors if behaviors is not None else self._sheath._behaviors),
+            prompt_overrides=(prompt_overrides if prompt_overrides is not None
+                              else self._sheath._prompt_overrides),
             client_factory=self._sheath._subagent_client_factory(),
             subagent_middleware=self._sheath._subagent_middleware,
         )

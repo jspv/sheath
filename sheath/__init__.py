@@ -15,6 +15,8 @@ from .sandbox_container import ContainerSandbox
 from .session import Session
 from .conversation import Conversation
 from .manager import SessionManager
+from .behaviors import Behaviors
+from .prompts import FRAGMENTS, Fragment, Override, PromptOverrides
 from .subagents import SpawnPolicy, SubagentSpec
 from .status import StatusBus, StatusEvent, report_progress
 from .tools.registry import build_tools
@@ -33,6 +35,7 @@ __all__ = [
     "PreflightReport", "SandboxImageError", "SandboxImageMissing", "sandbox_preflight",
     "ContainerSandbox",
     "Session", "SubagentSpec", "SpawnPolicy",
+    "Behaviors", "PromptOverrides", "Override", "Fragment", "FRAGMENTS",
     "Conversation", "SessionManager",
     "StatusBus", "StatusEvent", "report_progress",
     "build_tools",

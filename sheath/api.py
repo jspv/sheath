@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Callable
 from .config import SheathConfig
 from .publish import OnPublish
 from .status import StatusEvent
+from .behaviors import Behaviors
+from .prompts import PromptOverrides
 from .subagents import SpawnPolicy, SubagentSpec
 
 if TYPE_CHECKING:
@@ -78,6 +80,8 @@ class Sheath:
                  agent_kwargs: dict[str, Any] | None = None,
                  subagents: Mapping[str, SubagentSpec] | None = None,
                  spawn: SpawnPolicy | None = None,
+                 behaviors: Behaviors | None = None,
+                 prompt_overrides: PromptOverrides | None = None,
                  client_factory: Callable[[str], Any] | None = None,
                  subagent_middleware: Callable[[str], Any] | None = None) -> None:
         cfg = config or SheathConfig()
@@ -94,6 +98,8 @@ class Sheath:
         self._agent_kwargs = dict(agent_kwargs or {})
         self._subagents = None if subagents is None else dict(subagents)
         self._spawn = spawn
+        self._behaviors = behaviors
+        self._prompt_overrides = prompt_overrides
         self._client_factory = client_factory
         self._subagent_middleware = subagent_middleware
         self._client = client
@@ -142,6 +148,8 @@ class Sheath:
                     agent_kwargs: dict[str, Any] | None = None,
                     subagents: Mapping[str, SubagentSpec] | None = None,
                     spawn: SpawnPolicy | None = None,
+                    behaviors: Behaviors | None = None,
+                    prompt_overrides: PromptOverrides | None = None,
                     keep: bool | None = None) -> Conversation:
         """Open (or resume) a persistent continuous Conversation by id.
 
@@ -150,7 +158,7 @@ class Sheath:
         one loop, the v1 contract for both AG-UI and the async terminal loop.
 
         ``agent_instructions``, ``on_publish``, ``agent_kwargs`` and ``subagents`` (``{}`` means
-        none) and ``spawn`` override the Sheath-level
+        none), ``spawn``, ``behaviors`` and ``prompt_overrides`` override the Sheath-level
         defaults for this conversation. ``keep`` overrides
         ``SheathConfig.keep_conversation_workspaces``: when true, closing the conversation (or its
         idle expiry) releases it but leaves its workspace directory on disk.
@@ -158,7 +166,9 @@ class Sheath:
         return await self._sessions().aopen(session_id, tools=tools,
                                             agent_instructions=agent_instructions,
                                             on_publish=on_publish, agent_kwargs=agent_kwargs,
-                                            subagents=subagents, spawn=spawn, keep=keep)
+                                            subagents=subagents, spawn=spawn,
+                                            behaviors=behaviors,
+                                            prompt_overrides=prompt_overrides, keep=keep)
 
     async def aclose_sessions(self) -> None:
         """Close every live continuous Conversation (host shutdown)."""
@@ -175,7 +185,9 @@ class Sheath:
                      agent_instructions: str | None = None,
                      agent_kwargs: dict[str, Any] | None = None,
                      subagents: Mapping[str, SubagentSpec] | None = None,
-                     spawn: SpawnPolicy | None = None) -> Result:
+                     spawn: SpawnPolicy | None = None,
+                     behaviors: Behaviors | None = None,
+                     prompt_overrides: PromptOverrides | None = None) -> Result:
         """Run one ephemeral one-shot: open a Conversation, ask, reap the workspace (unless ``keep``).
 
         The one-shot uses ``config.root_dir`` verbatim. With ``root_dir=None`` each call gets its own
@@ -197,6 +209,9 @@ class Sheath:
             agent_kwargs=self._merged_agent_kwargs(agent_kwargs),
             subagents=subagents if subagents is not None else self._subagents,
             spawn=spawn if spawn is not None else self._spawn,
+            behaviors=behaviors if behaviors is not None else self._behaviors,
+            prompt_overrides=(prompt_overrides if prompt_overrides is not None
+                              else self._prompt_overrides),
             client_factory=self._subagent_client_factory(),
             subagent_middleware=self._subagent_middleware)
         if sink is not None:
@@ -230,11 +245,14 @@ class Sheath:
               agent_instructions: str | None = None,
               agent_kwargs: dict[str, Any] | None = None,
               subagents: Mapping[str, SubagentSpec] | None = None,
-              spawn: SpawnPolicy | None = None) -> Result:
+              spawn: SpawnPolicy | None = None,
+              behaviors: Behaviors | None = None,
+              prompt_overrides: PromptOverrides | None = None) -> Result:
         return asyncio.run(self.asolve(problem, tools=tools, on_status=on_status, keep=keep,
                                        agent_instructions=agent_instructions,
                                        agent_kwargs=agent_kwargs, subagents=subagents,
-                                       spawn=spawn))
+                                       spawn=spawn, behaviors=behaviors,
+                                       prompt_overrides=prompt_overrides))
 
 
 def solve(problem: str, *, tools: list | None = None,
@@ -243,10 +261,13 @@ def solve(problem: str, *, tools: list | None = None,
           agent_instructions: str | None = None,
           subagents: Mapping[str, SubagentSpec] | None = None,
           spawn: SpawnPolicy | None = None,
+          behaviors: Behaviors | None = None,
+          prompt_overrides: PromptOverrides | None = None,
           client_factory: Callable[[str], Any] | None = None,
           subagent_middleware: Callable[[str], Any] | None = None) -> Result:
     """One-shot convenience: build a Sheath and solve a single problem (ephemeral unless keep)."""
     return Sheath(config, client=client, tools=tools, on_status=on_status,
                   agent_instructions=agent_instructions,
-                  subagents=subagents, spawn=spawn, client_factory=client_factory,
+                  subagents=subagents, spawn=spawn, behaviors=behaviors,
+                  prompt_overrides=prompt_overrides, client_factory=client_factory,
                   subagent_middleware=subagent_middleware).solve(problem, keep=keep)
