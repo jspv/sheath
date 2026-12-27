@@ -260,7 +260,28 @@ class Sheath:
 
         check_behavior_types(behaviors, prompt_overrides)
         sink = on_status if on_status is not None else self._on_status
-        conv = await Conversation.acreate(
+        conv = await Conversation.acreate(**self._oneshot_kwargs(
+            tools, keep=keep, agent_instructions=agent_instructions, agent_kwargs=agent_kwargs,
+            subagents=subagents, spawn=spawn, behaviors=behaviors,
+            prompt_overrides=prompt_overrides))
+        if sink is not None:
+            conv.session.subscribe(sink)
+        try:
+            return await conv.aask(problem)
+        finally:
+            await conv.aclose()
+
+    def _oneshot_kwargs(self, tools: list | None = None, *, keep: bool = False,
+                        agent_instructions: str | None = None,
+                        agent_kwargs: dict[str, Any] | None = None,
+                        subagents: Mapping[str, SubagentSpec] | None = None,
+                        spawn: SpawnPolicy | None = None,
+                        behaviors: Behaviors | None = None,
+                        prompt_overrides: PromptOverrides | None = None) -> dict[str, Any]:
+        """The ``Conversation.acreate`` keywords of a one-shot: per-call values over this
+        Sheath's. Builds the client and expands tool factories (an MCP server is built, not
+        connected). Shared by ``asolve`` and the lock capture, so both build the same agent."""
+        return dict(
             id="oneshot", config=self.config, client=self._make_client(),
             tools=expand_tools(self._tools) + expand_tools(tools),
             bundles=self._bundles, reap_on_close=not keep,
@@ -275,12 +296,6 @@ class Sheath:
                               else self._prompt_overrides),
             client_factory=self._subagent_client_factory(),
             subagent_middleware=self._subagent_middleware)
-        if sink is not None:
-            conv.session.subscribe(sink)
-        try:
-            return await conv.aask(problem)
-        finally:
-            await conv.aclose()
 
     async def agui_stream(self, input_data: dict, *, tools: list | None = None,
                           **agui_kwargs: Any) -> AsyncIterator[Any]:

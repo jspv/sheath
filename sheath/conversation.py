@@ -59,7 +59,8 @@ class Conversation:
                       behaviors: Any | None = None,
                       prompt_overrides: Any | None = None,
                       client_factory: Any | None = None,
-                      subagent_middleware: Any | None = None) -> "Conversation":
+                      subagent_middleware: Any | None = None,
+                      _session: Session | None = None) -> "Conversation":
         """Open the workspace, build the agent once, start a MAF conversation thread.
 
         ``agent_instructions`` (the host's domain system prompt) is appended after sheath's
@@ -67,6 +68,9 @@ class Conversation:
         ``agent_kwargs`` are forwarded to ``Session.create_agent``; ``subagents``, ``spawn``,
         ``behaviors``, ``prompt_overrides``, ``client_factory`` and ``subagent_middleware`` likewise, and win over the same keys in
         ``agent_kwargs`` when given.
+
+        ``_session`` is a workspace ``Session`` to use instead of opening one from ``config``;
+        the conversation owns it from then on. The lock capture passes one with no sandbox.
         """
         extra = dict(agent_kwargs or {})
         if subagents is not None:
@@ -81,7 +85,8 @@ class Conversation:
             extra["client_factory"] = client_factory
         if subagent_middleware is not None:
             extra["subagent_middleware"] = subagent_middleware
-        session = Session.create(config, on_publish=on_publish, bundles=bundles)
+        session = (_session if _session is not None
+                   else Session.create(config, on_publish=on_publish, bundles=bundles))
         await session.__aenter__()
         try:
             agent = await session.create_agent(client, agent_instructions=agent_instructions,

@@ -1,11 +1,14 @@
-"""capture_static: what a profile folder turns into, recorded without running it."""
+"""capture_static and capture_full: what a profile folder turns into, recorded as a lock."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
 import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -13,8 +16,9 @@ from profile_helpers import fake_client_factory, write_profile
 from sheath import FRAGMENTS, Sheath, load_profile
 from sheath.bundles import BUNDLE_TOOL_NAMES, CORE_TOOL_NAMES
 from sheath.config import DocumentConfig, FetchConfig, SandboxConfig, SearchConfig, SheathConfig
-from sheath.lock import CodeLock, ToolLock, lock_from_toml, lock_to_toml
-from sheath.lock_capture import capture_static
+from sheath.lock import (AgentLock, CodeLock, LockError, ToolLock, lock_from_toml,
+                         lock_to_toml)
+from sheath.lock_capture import capture_full, capture_static
 from sheath.subagents import SpawnPolicy
 from sheath.testing import RecordingChatClient, text, tool_call
 
@@ -514,8 +518,6 @@ def test_no_config_key_names_a_secret(tmp_path):
 def test_a_new_secretish_config_field_fails(tmp_path):
     import dataclasses
 
-    from sheath.lock import LockError
-
     @dataclasses.dataclass
     class FetchWithToken(FetchConfig):
         auth_token: str = "tok-SECRET"
@@ -571,3 +573,330 @@ def test_a_link_loop_under_tools_terminates(tmp_path):
     os.symlink(folder / "tools", folder / "tools" / "again")
     lock = capture_static(load_profile(folder))
     assert [c.path for c in lock.code] == ["tools/__init__.py", "tools/again"]
+
+
+# === full capture ============================================================================
+
+PROGRESS_SERVER = Path(__file__).parent / "fixtures" / "mcp_progress_server.py"
+STDIO = f"""\
+[mcp.progress]
+command = {str(sys.executable)!r}
+args = [{str(PROGRESS_SERVER)!r}]
+"""
+STATS = {"tools/__init__.py": "",
+         "tools/stats.py": ('def mean(values: list[float]) -> str:\n'
+                            '    """The mean of values."""\n'
+                            '    return str(sum(values) / len(values))\n')}
+
+
+def _full(tmp_path, extra: str = "", files: dict[str, str] | None = None, base: str = BASE):
+    return asyncio.run(capture_full(load_profile(write_profile(tmp_path, base + extra, files))))
+
+
+def test_full_records_the_request(tmp_path):
+    lock = _full(tmp_path, "[behaviors]\ntodos = true\n", {"instructions.md": "Domain rules.\n"})
+    assert lock.capture == "full"
+    top = _agent(lock)
+    assert "Domain rules." in top.instructions
+    todos = [t for t in top.tools if t.name.startswith("todos_")]
+    assert todos and all(t.source == "builtin" for t in todos)
+    assert all(t.parameters is not None for t in top.tools)
+
+
+def test_full_reuses_the_static_parts(tmp_path):
+    """Everything the static capture records is in the full one, unchanged: the full capture
+    adds instructions and the tools as sent, and the built-in tools are the same text."""
+    folder = write_profile(tmp_path, BASE + '[behaviors]\nplan = true\n[spawn]\nmodels = ["m1"]\n'
+                           '[tools]\npython = ["tools.stats:mean"]\n',
+                           {**STATS, "agents/a.toml": 'description = "A."\nwrite_to = ["x"]\n'})
+    profile = load_profile(folder)
+    static = capture_static(profile)
+    full = asyncio.run(capture_full(profile))
+    for name in ("versions", "config", "models", "code"):
+        assert getattr(full, name) == getattr(static, name), name
+    assert [a.path for a in full.agents] == [a.path for a in static.agents]
+    for s, f in zip(static.agents, full.agents):
+        assert f.fragments == s.fragments and f.write_to == s.write_to
+        sent = {t.name: t for t in f.tools}
+        for t in s.tools:
+            if t.source == "builtin":
+                assert sent[t.name] == t, t.name
+        # Each fragment is in the text sent, except the two templates filled per run.
+        for name, body in f.fragments.items():
+            if name not in _NOT_SENT.get(f.path, {"input_trees"}):
+                assert body in f.instructions, (f.path, name)
+
+
+def test_full_host_tool_schema(tmp_path):
+    lock = _full(tmp_path, '[tools]\npython = ["tools.stats:mean"]\n', STATS)
+    mean = _tool(_agent(lock), "mean")
+    assert mean.source == "host:tools.stats:mean"
+    assert mean.description == "The mean of values."
+    schema = json.loads(mean.parameters)
+    assert "values" in schema["properties"]
+    assert mean.parameters == json.dumps(schema, sort_keys=True, indent=1)
+
+
+def test_full_mcp_tools_and_server(tmp_path):
+    lock = _full(tmp_path, STDIO)
+    slow = _tool(_agent(lock), "slow")
+    assert slow.source == "mcp:progress"
+    assert "n" in json.loads(slow.parameters)["properties"]
+    (server,) = lock.mcp
+    assert server.name == "progress"
+    assert server.server == "statusfixture"   # the name the server reports
+    assert server.version is None             # it reports an empty version
+
+
+VERSIONED_SERVER = """\
+from mcp.server.mcpserver import MCPServer
+
+mcp = MCPServer("versioned-srv", version="9.9.9")
+
+
+@mcp.tool()
+def ping() -> str:
+    \"\"\"Ping.\"\"\"
+    return "pong"
+
+
+if __name__ == "__main__":
+    mcp.run()
+"""
+
+
+def test_full_mcp_reported_version_and_prefix(tmp_path, monkeypatch):
+    folder = write_profile(tmp_path, BASE + f"""\
+[mcp.v]
+command = {str(sys.executable)!r}
+args = ["servers/versioned.py"]
+tool_name_prefix = "v_"
+""", {"servers/versioned.py": VERSIONED_SERVER})
+    monkeypatch.chdir(folder)   # the server's path is relative to the profile folder
+    lock = asyncio.run(capture_full(load_profile(folder)))
+    assert [(m.name, m.server, m.version) for m in lock.mcp] == [("v", "versioned-srv", "9.9.9")]
+    names = {t.name for t in _agent(lock).tools if t.source == "mcp:v"}
+    assert names == {"v_ping"}       # as the model sees it, prefix included
+
+
+def test_full_role_mcp_tools(tmp_path):
+    lock = _full(tmp_path, files={"agents/r.toml": 'description = "R."\n' + STDIO})
+    assert _tool(_agent(lock, "r"), "slow").source == "mcp:progress"
+    assert "slow" not in {t.name for t in _agent(lock).tools}
+    assert [m.name for m in lock.mcp] == ["progress"]
+
+
+def test_full_closes_mcp_servers(tmp_path, monkeypatch):
+    from agent_framework import MCPStdioTool
+
+    closed: list = []
+    real = MCPStdioTool.close
+
+    async def close(self, *a, **k):
+        closed.append(self.name)
+        return await real(self, *a, **k)
+
+    monkeypatch.setattr(MCPStdioTool, "close", close)
+    _full(tmp_path, STDIO)
+    assert "progress" in closed
+
+
+def test_full_unreachable_mcp(tmp_path):
+    with pytest.raises(LockError, match="unreachable"):
+        _full(tmp_path, '[mcp.unreachable]\ncommand = "/nonexistent"\n')
+
+
+def test_full_unreachable_role_mcp(tmp_path):
+    with pytest.raises(LockError, match="gone"):
+        _full(tmp_path, files={"agents/r.toml": 'description = "R."\n'
+                                                '[mcp.gone]\ncommand = "/nonexistent"\n'})
+
+
+def test_full_roles_captured(tmp_path):
+    lock = _full(tmp_path, files={"agents/checker.toml": 'description = "Checks."\n',
+                                  "agents/checker.md": "CHECKER-RULES.\n"})
+    checker = _agent(lock, "checker")
+    assert isinstance(checker, AgentLock)
+    assert "You are a sub-agent" in checker.instructions
+    assert "agents/checker" in checker.instructions
+    assert "CHECKER-RULES." in checker.instructions
+    assert "CHECKER-RULES." not in _agent(lock).instructions
+    # The top agent delegates to it; the role does not delegate.
+    assert "checker: Checks." in _agent(lock).instructions
+    assert any(t.name.startswith("background_agents_") for t in _agent(lock).tools)
+    assert not any(t.name.startswith("background_agents_") for t in checker.tools)
+
+
+def test_full_role_host_tool(tmp_path):
+    lock = _full(tmp_path, files={**STATS, "agents/r.toml": (
+        'description = "R."\n[tools]\npython = ["tools.stats:mean"]\n')})
+    assert _tool(_agent(lock, "r"), "mean").source == "host:tools.stats:mean"
+    assert "mean" not in {t.name for t in _agent(lock).tools}
+
+
+def test_full_is_reproducible(tmp_path, monkeypatch):
+    made: list[str] = []
+    real = tempfile.mkdtemp
+
+    def spy(*a, **k):
+        made.append(real(*a, **k))
+        return made[-1]
+
+    monkeypatch.setattr(tempfile, "mkdtemp", spy)
+    folder = write_profile(tmp_path, BASE + '[behaviors]\ntodos = true\n[spawn]\nmodels = ["m1"]\n'
+                           '[tools]\npython = ["tools.stats:mean"]\n' + STDIO,
+                           {**STATS, "agents/b.toml": 'description = "B."\nwrite_to = ["x"]\n',
+                            "agents/a.toml": 'description = "A."\n'})
+    one = lock_to_toml(asyncio.run(capture_full(load_profile(folder))))
+    two = lock_to_toml(asyncio.run(capture_full(load_profile(folder))))
+    assert one == two
+    assert lock_from_toml(one).capture == "full"
+    assert made   # the captures did use temporary folders
+    for path in {*made, *(str(Path(p).resolve()) for p in made), str(tmp_path),
+                 str(tmp_path.resolve())}:
+        assert path not in one, path
+    assert "sheath-lock-" not in one
+    assert not any(Path(p).exists() for p in made)   # removed afterwards
+
+
+_CAPTURE_SCRIPT = """\
+import asyncio, sys
+from sheath import load_profile
+from sheath.lock import lock_to_toml
+from sheath.lock_capture import capture_full
+sys.stdout.write(lock_to_toml(asyncio.run(capture_full(load_profile(sys.argv[1])))))
+"""
+
+
+def test_full_is_reproducible_across_processes(tmp_path):
+    """Separate processes with different hash seeds (so set and str-hash order differ)
+    write the same lock."""
+    import os
+    import subprocess
+
+    folder = write_profile(tmp_path, BASE + '[behaviors]\ntodos = true\n[spawn]\nmodels = ["m1"]\n'
+                           '[tools]\npython = ["tools.stats:mean"]\n' + STDIO,
+                           {**STATS, "agents/b.toml": 'description = "B."\n',
+                            "agents/a.toml": 'description = "A."\nwrite_to = ["x", "y"]\n'})
+    outs = []
+    for seed in ("1", "2"):
+        env = {**os.environ, "PYTHONHASHSEED": seed}
+        done = subprocess.run([sys.executable, "-c", _CAPTURE_SCRIPT, str(folder)], env=env,
+                              capture_output=True, text=True, timeout=120)
+        assert done.returncode == 0, done.stderr
+        outs.append(done.stdout)
+    assert outs[0] == outs[1]
+    assert lock_from_toml(outs[0]).capture == "full"
+
+
+def test_full_scrubs_the_workspace(tmp_path, monkeypatch):
+    """A workspace path that reaches the text sent is recorded as <workspace>."""
+    import sheath.lock_capture as lc
+
+    seen: list[str] = []
+    real = tempfile.mkdtemp
+
+    def spy(*a, **k):
+        seen.append(real(*a, **k))
+        return seen[-1]
+
+    monkeypatch.setattr(tempfile, "mkdtemp", spy)
+    real_run = lc._run_capture
+
+    async def run(*a, **k):
+        out = await real_run(*a, **k)
+        out.agents[""].instructions += f"\nworkspace: {Path(seen[-1]).resolve()}"
+        out.agents[""].instructions += f"\nunresolved: {seen[-1]}"
+        return out
+
+    monkeypatch.setattr(lc, "_run_capture", run)
+    lock = _full(tmp_path)
+    assert _agent(lock).instructions.endswith("\nworkspace: <workspace>\nunresolved: <workspace>")
+
+
+def test_full_refuses_a_lock_with_a_temporary_path(tmp_path, monkeypatch):
+    """A workspace path that escapes the scrubbing (in a spelling it does not know) stops the
+    capture instead of reaching the lock."""
+    import sheath.lock_capture as lc
+
+    real_run = lc._run_capture
+
+    async def run(profile, root):
+        out = await real_run(profile, root)
+        out.agents[""].instructions += f"\nworkspace: {root}"
+        return out
+
+    monkeypatch.setattr(lc, "_run_capture", run)
+    monkeypatch.setattr(lc, "_scrub", lambda text, roots: text)
+    with pytest.raises(LockError, match="temporary workspace"):
+        _full(tmp_path)
+
+
+def test_full_makes_no_model_call(tmp_path, monkeypatch):
+    from agent_framework.openai import OpenAIChatClient
+
+    def refuse(self, *a, **k):
+        raise AssertionError("capture_full must not build a model client")
+
+    monkeypatch.setattr(OpenAIChatClient, "__init__", refuse)
+    lock = _full(tmp_path, files={"agents/r.toml": 'description = "R."\nmodel = "m2"\n'})
+    assert {a.path for a in lock.agents} == {"", "r"}
+
+
+def test_full_factory_provider_imports_no_factory(tmp_path):
+    from profile_helpers import FACTORY_MODEL
+
+    base = BASE.replace('[model]\nname = "m1"\n', FACTORY_MODEL)
+    lock = _full(tmp_path, base=base, files={
+        "tools/__init__.py": "", "tools/client.py": "raise RuntimeError('factory imported')\n"})
+    assert lock.models == {"": "m1"}
+
+
+def test_full_needs_no_container(tmp_path, monkeypatch):
+    """The capture runs no code, so it needs no sandbox: the default (container) backend with
+    no runtime available still captures."""
+    import sheath.session as session_mod
+
+    def refuse(*a, **k):
+        raise AssertionError("capture_full must not build a sandbox")
+
+    monkeypatch.delenv("SHEATH_SANDBOX_BACKEND", raising=False)
+    monkeypatch.setattr(session_mod, "_build_sandbox", refuse)
+    lock = _full(tmp_path, "[sandbox]\nrequire_isolation = true\n")
+    assert lock.config["sandbox.require_isolation"] is True
+
+
+def test_full_no_secret_values(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHEATH_LOCK_TOKEN", SECRET_VALUE)
+    monkeypatch.setenv("TAVILY_API_KEY", SECRET_VALUE + "-tavily")
+    lock = _full(tmp_path, STDIO + 'env = { T = { env = "SHEATH_LOCK_TOKEN" } }\n')
+    out = lock_to_toml(lock)
+    assert SECRET_VALUE not in out
+    assert _tool(_agent(lock), "slow").source == "mcp:progress"
+
+
+SECRET_VALUE = "tok-SECRET-full-9b1e"
+
+
+# --- the recording client --------------------------------------------------------------------
+
+def test_recorder_snapshots_schemas_on_receipt():
+    """A client further down that edits a tool's cached schema in place (as the Responses
+    client adds additionalProperties) does not change what was recorded."""
+    from agent_framework import Agent, FunctionTool
+
+    def f(x: int) -> str:
+        """F."""
+        return ""
+
+    tool = FunctionTool(func=f, name="f", description="F.")
+    client = RecordingChatClient([text("ok")])
+    asyncio.run(Agent(client, tools=[tool]).run("hi"))
+    tool.parameters()["additionalProperties"] = False   # cached dict, edited in place
+    (recorded,) = client.requests[0].tool_list
+    assert recorded.name == "f" and recorded.description == "F."
+    assert "additionalProperties" not in recorded.parameters
+    assert recorded.parameters == json.dumps({k: v for k, v in tool.parameters().items()
+                                              if k != "additionalProperties"},
+                                             sort_keys=True, indent=1)
+    assert recorded.tool is tool

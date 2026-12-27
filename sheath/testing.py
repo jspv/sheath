@@ -8,6 +8,8 @@ e.g. to echo the tool results the model was given.
 
 from __future__ import annotations
 
+import copy
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Union
@@ -61,14 +63,37 @@ class StubChatClient(FunctionInvocationLayer, ChatMiddlewareLayer, BaseChatClien
         return _response()
 
 
+@dataclass(frozen=True)
+class RecordedTool:
+    """One tool as a request carried it: its name, model-facing description, the JSON Schema
+    of its parameters (``json.dumps(..., sort_keys=True, indent=1)``, taken when the request
+    arrived; ``None`` for a tool with no schema), and the tool object itself."""
+
+    name: str
+    description: str
+    parameters: str | None
+    tool: Any = field(compare=False, repr=False)
+
+
+def _snapshot(tool: Any) -> RecordedTool:
+    # The framework caches a function tool's schema and a provider client may edit that dict
+    # in place later (adding additionalProperties, say): serialize a copy now.
+    schema = getattr(tool, "parameters", None)
+    params = (json.dumps(copy.deepcopy(schema()), sort_keys=True, indent=1)
+              if callable(schema) else None)
+    return RecordedTool(str(getattr(tool, "name", "") or ""),
+                        str(getattr(tool, "description", "") or ""), params, tool)
+
+
 @dataclass
 class RecordedRequest:
     """What one model call was given: instructions (option plus system messages), tool
-    descriptions by name, and the messages."""
+    descriptions by name, the messages, and each tool in the order sent (``tool_list``)."""
 
     instructions: str
     tools: dict[str, str]
     messages: list = field(default_factory=list)
+    tool_list: tuple[RecordedTool, ...] = ()
 
 
 class RecordingChatClient(StubChatClient):
@@ -79,10 +104,10 @@ class RecordingChatClient(StubChatClient):
         self.requests: list[RecordedRequest] = []
 
     def _inner_get_response(self, *, messages, stream, options, **kwargs):
+        sent = tuple(_snapshot(t) for t in options.get("tools") or [])
         seen = [str(options.get("instructions") or "")]
         seen += [m.text for m in messages if m.role == "system"]
-        tools = {getattr(t, "name", ""): getattr(t, "description", "") or ""
-                 for t in options.get("tools") or []}
-        self.requests.append(RecordedRequest("\n".join(seen), tools, list(messages)))
+        tools = {t.name: t.description for t in sent}
+        self.requests.append(RecordedRequest("\n".join(seen), tools, list(messages), sent))
         return super()._inner_get_response(messages=messages, stream=stream, options=options,
                                            **kwargs)

@@ -6,6 +6,12 @@ descriptions come from sheath's own rendering (``Session.harness_fragments``, ``
 ``subagent_instructions``, ``Session.tools``), run over a throwaway workspace with no sandbox,
 so a change to a fragment in sheath shows up in the lock.
 
+``capture_full`` adds what the model is actually sent: it builds the agents from the profile
+(importing its tools and connecting its MCP servers, for this capture only) with recording
+clients in place of any model client, sends each one task, and records the instructions and
+tools of its first request. No model client is built and no code runs: the recording client
+answers at once, with no tool call, and the workspace has no sandbox.
+
 The parts (``capture_versions``, ``capture_config``, ``capture_models``, ``capture_code``,
 ``static_agents``) are public so a fuller capture can reuse them.
 """
@@ -19,18 +25,21 @@ import json
 import os
 import platform
 import re
+import shutil
 import sys
 import tempfile
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from .behaviors import Behaviors
 from .bundles import subagent_instructions
+from .config import SheathConfig
 from .handles import HandleStore
-from .lock import AgentLock, CodeLock, Lock, LockError, ToolLock
+from .lock import AgentLock, CodeLock, Lock, LockError, McpLock, ToolLock, lock_to_toml
 from .paths import PathEscapesRootError, safe_path
 from .profile_tools import _name_is_credential
 from .profiles import Profile
@@ -38,10 +47,12 @@ from .prompts import PromptOverrides, render
 from .session import Session
 
 __all__ = [
+    "CAPTURE_TASK",
     "REVIEWED_CONFIG_KEYS",
     "WORKSPACE",
     "capture_code",
     "capture_config",
+    "capture_full",
     "capture_models",
     "capture_static",
     "capture_versions",
@@ -49,6 +60,7 @@ __all__ = [
 ]
 
 WORKSPACE = "<workspace>"   # stands in for the workspace path in any captured text
+CAPTURE_TASK = "sheath lock capture"   # the one task each agent is sent by capture_full
 
 # SheathConfig fields that are not limits: per-run or not locked, or a table of their own.
 _NOT_LIMITS = ("model", "root_dir", "cleanup", "sandbox", "fetch", "search", "documents")
@@ -271,14 +283,24 @@ class _NoSandbox:
     """The capture's workspace runs no code; a tool never gets this far."""
 
 
+def _no_sandbox_session(root: Path, config: SheathConfig) -> Session:
+    """A ``Session`` over ``root`` with no sandbox: no code can run in it."""
+    return Session(root=root, store=HandleStore(root), sandbox=_NoSandbox(),  # type: ignore[arg-type]
+                   config=config)
+
+
 @contextmanager
 def _offline_session(profile: Profile) -> Iterator[Session]:
     """A ``Session`` over a throwaway workspace with no sandbox, deleted on exit. It exists
     only so sheath's own builders render the texts a run would; nothing is run in it."""
     with tempfile.TemporaryDirectory(prefix="sheath-lock-") as tmp:
-        root = Path(tmp)
-        yield Session(root=root, store=HandleStore(root), sandbox=_NoSandbox(),  # type: ignore[arg-type]
-                      config=profile.config)
+        yield _no_sandbox_session(Path(tmp), profile.config)
+
+
+def _roots(root: Path) -> tuple[str, ...]:
+    """The spellings of a workspace path to scrub, longest first (``/private/var/...`` before
+    ``/var/...``), so no part of one is left behind."""
+    return tuple(sorted({str(root), str(root.resolve())}, key=len, reverse=True))
 
 
 def _scrub(text: str, roots: tuple[str, ...]) -> str:
@@ -326,8 +348,7 @@ def static_agents(profile: Profile) -> tuple[AgentLock, ...]:
     and their tools: built-in ones in full, host tools by reference, MCP servers not listed."""
     spawn = profile.spawn
     with _offline_session(profile) as session:
-        roots = tuple(sorted({str(session.root), str(session.root.resolve())}, key=len,
-                             reverse=True))
+        roots = _roots(session.root)
         ov = profile.prompt_overrides
         frags = _fragments(session, profile.bundles, profile.behaviors, ov)
         if profile.subagents or spawn is not None:
@@ -362,3 +383,194 @@ def static_agents(profile: Profile) -> tuple[AgentLock, ...]:
                                + _host_tools(role.tools)),
                 write_to=tuple(grants)))
     return tuple(sorted(agents, key=lambda a: a.path))
+
+
+# --- full capture -----------------------------------------------------------------------------
+
+@dataclass
+class _Sent:
+    """What one agent's first request carried, before the workspace path is scrubbed."""
+    instructions: str
+    tools: list[ToolLock]
+
+
+@dataclass
+class _Run:
+    agents: dict[str, _Sent]     # by agent path
+    mcp: list[McpLock]
+
+
+async def capture_full(profile: Profile) -> Lock:
+    """The full lock of ``profile``: ``capture_static``'s parts, plus each agent's instructions
+    and tools as its first request carries them, and each MCP server's reported name and
+    version. Raises ``LockError`` naming a server that cannot be connected."""
+    static = capture_static(profile)
+    root = Path(tempfile.mkdtemp(prefix="sheath-lock-"))
+    try:
+        roots = _roots(root)
+        run = await _run_capture(profile, root.resolve())
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    agents = []
+    for agent in static.agents:
+        sent = run.agents[agent.path]
+        tools = [ToolLock(t.name, t.source, _scrub(t.description, roots),
+                          None if t.parameters is None else _scrub(t.parameters, roots))
+                 for t in sent.tools]
+        agents.append(AgentLock(path=agent.path, fragments=agent.fragments,
+                                instructions=_scrub(sent.instructions, roots),
+                                tools=_by_name(tools), write_to=agent.write_to))
+    lock = Lock(capture="full", versions=static.versions, config=static.config,
+                models=static.models, snapshots={}, agents=tuple(agents),
+                mcp=tuple(sorted(set(run.mcp), key=lambda m: (m.name, m.server or "",
+                                                              m.version or ""))),
+                code=static.code)
+    text = lock_to_toml(lock)
+    if any(r in text for r in roots):
+        raise LockError("the capture recorded the path of its temporary workspace; "
+                        "it cannot be locked reproducibly")
+    return lock
+
+
+async def _run_capture(profile: Profile, root: Path) -> _Run:
+    """Build the profile's agents over ``root`` with recording clients, send the top agent and
+    then each declared role ``CAPTURE_TASK`` (each role run directly, not delegated), and
+    return what each first request carried. MCP servers are connected for the run only."""
+    from .api import Sheath
+    from .conversation import Conversation
+    from .profile_build import _build
+    from .testing import RecordingChatClient, text
+
+    def recorder() -> RecordingChatClient:
+        return RecordingChatClient([text("ok")])
+
+    owners: dict[str, list[tuple[str, Any]]] = {}
+    failed: list[str] = []
+    # The profile's own tools and roles, each tagged with the source the lock names it by;
+    # the profile's client and client factory are never built (recorders replace them).
+    built = _build(profile, skip=frozenset({"client", "client_factory"}))
+    tools = _tagged(built.get("tools") or [], _sources(profile.tools, profile.mcp),
+                    owners.setdefault("", []), failed)
+    subagents = {name: dataclasses.replace(spec, tools=tuple(_tagged(
+        spec.tools, _sources(profile.subagents[name].tools, profile.subagents[name].mcp),
+        owners.setdefault(name, []), failed)))
+        for name, spec in (built.get("subagents") or {}).items()}
+    top = recorder()
+    sheath = Sheath.from_profile(profile, client=top, client_factory=lambda model: recorder(),
+                                 root_dir=root, tools=tools, subagents=subagents or None)
+    session = _no_sandbox_session(root, sheath.config)
+    try:
+        conv = await Conversation.acreate(**sheath._oneshot_kwargs(), _session=session)
+    except Exception as e:
+        if failed:
+            # The framework's own error, not sheath's wrapper (which names the tool object).
+            cause = e.__cause__ or e
+            raise LockError(f"MCP server {failed[0]!r} could not be connected: {cause}") from e
+        raise
+    try:
+        result = await conv.aask(CAPTURE_TASK)
+        if result.error is not None or not top.requests:
+            raise LockError(f"the capture run failed: {result.error or 'no request was sent'}")
+        sent = {"": _sent(top.requests[0], owners[""])}
+        for name in profile.subagents:
+            node = conv.session.delegation.node(name)
+            client = node.client
+            before = len(client.requests)
+            await node.agent.run(CAPTURE_TASK)
+            sent[name] = _sent(client.requests[before], owners[name])
+        mcp = [_server(source, obj) for path_owners in owners.values()
+               for source, obj in path_owners if source.startswith("mcp:")]
+    finally:
+        await conv.aclose()
+    return _Run(agents=sent, mcp=mcp)
+
+
+def _sources(refs: tuple[str, ...], servers: Mapping[str, Any]) -> list[str]:
+    """The source of each tool entry ``_build`` makes, in its order: references, then MCP
+    servers."""
+    return [f"host:{ref}" for ref in refs] + [f"mcp:{name}" for name in servers]
+
+
+def _tagged(entries: list[Any] | tuple[Any, ...], sources: list[str],
+            owners: list[tuple[str, Any]], failed: list[str]) -> list[Any]:
+    """``entries`` with each one recorded in ``owners`` with its source once it is built (a
+    ``tool_factory`` when the conversation expands it)."""
+    from .api import ToolFactory
+
+    if len(entries) != len(sources):
+        raise LockError("internal: the profile's tools and their references do not line up")
+
+    def own(source: str, obj: Any) -> Any:
+        owners.append((source, obj))
+        _guard_connect(source, obj, failed)
+        return obj
+
+    out: list[Any] = []
+    for source, entry in zip(sources, entries):
+        if isinstance(entry, ToolFactory):
+            out.append(ToolFactory(lambda s=source, e=entry: own(s, e.build())))
+        else:
+            out.append(own(source, entry))
+    return out
+
+
+def _guard_connect(source: str, obj: Any, failed: list[str]) -> None:
+    """Note an MCP server's name (or a host tool's reference) in ``failed`` when connecting it
+    fails, so the error can name it."""
+    from .spill import looks_like_mcp
+
+    if not looks_like_mcp(obj):
+        return
+    connect = obj.connect
+    label = source.partition(":")[2]
+
+    async def guarded(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return await connect(*args, **kwargs)
+        except BaseException:
+            failed.append(label)
+            raise
+
+    obj.connect = guarded
+
+
+def _sent(request: Any, owned: list[tuple[str, Any]]) -> _Sent:
+    """The request's instructions and its tools, each with its source: the profile tool or MCP
+    server it came from, otherwise ``builtin``. Fails if a profile tool is not found in it."""
+    from .session import _every_mcp_function
+    from .spill import looks_like_mcp
+
+    by_tool: dict[int, str] = {}     # the tool object sent
+    by_func: dict[int, str] = {}     # the callable a function tool wraps
+    plain: set[str] = set()
+    for source, obj in owned:
+        if looks_like_mcp(obj):
+            for f in _every_mcp_function(obj, list(obj.functions)):
+                by_tool[id(f)] = source
+        else:
+            by_tool[id(obj)] = source
+            by_func[id(obj)] = source
+            plain.add(source)
+    tools, found = [], set()
+    for t in request.tool_list:
+        source = (by_tool.get(id(t.tool))
+                  or by_func.get(id(getattr(t.tool, "func", None)), "builtin"))
+        found.add(source)
+        tools.append(ToolLock(t.name, source, t.description, t.parameters))
+    missing = sorted(plain - found)
+    if missing:
+        raise LockError(f"internal: {', '.join(missing)} not found among the tools sent")
+    return _Sent(instructions=request.instructions, tools=tools)
+
+
+def _server(source: str, tool: Any) -> McpLock:
+    """The MCP server's entry: its name in the profile, and the name and version it reported
+    when it connected (``None`` for one it did not report)."""
+    connection = getattr(tool, "_connection", None)
+    peer = getattr(connection, "client", None) or getattr(connection, "session", None)
+    info = getattr(peer, "server_info", None)
+    name = getattr(info, "name", None)
+    version = getattr(info, "version", None)
+    return McpLock(name=source.partition(":")[2],
+                   server=name if isinstance(name, str) and name else None,
+                   version=version if isinstance(version, str) and version else None)
