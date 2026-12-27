@@ -1,0 +1,70 @@
+"""Opt-in agent behaviors (plan, todos, verify) and the todo store they use.
+
+Todo state lives on the workspace ``Session`` rather than on a conversation's
+``AgentSession``, so a list outlives a single run and is shared by everything built over
+the workspace.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from agent_framework import AgentSession, TodoItem, TodoStore
+
+TODO_SOURCE_ID = "sheath_todos"
+
+
+@dataclass(frozen=True)
+class Behaviors:
+    """Which opt-in behaviors an agent has. All off by default."""
+
+    plan: bool = False
+    todos: bool = False
+    verify: bool = False
+
+    def __post_init__(self) -> None:
+        for name in ("plan", "todos", "verify"):
+            if not isinstance(getattr(self, name), bool):
+                raise TypeError(f"Behaviors.{name} must be a bool")
+
+
+def todo_key(path: str, session: AgentSession | None) -> str | None:
+    """The key of one agent's todo list: ``""`` for the top agent, ``path#session_id`` for a
+    sub-agent (each of its runs has its own list), ``None`` for a sub-agent with no session."""
+    if path == "":
+        return ""
+    if session is None:
+        return None
+    return f"{path}#{session.session_id}"
+
+
+def open_todos(lists: dict, key: str | None) -> list[TodoItem]:
+    """The incomplete todos at ``key``."""
+    if key is None or key not in lists:
+        return []
+    return [i for i in lists[key][0] if not i.is_complete]
+
+
+class WorkspaceTodoStore(TodoStore):
+    """Todo lists kept in a dict owned by the workspace ``Session``.
+
+    ``load_state`` and ``save_state`` never await, so the read-modify-write in each of the
+    framework's todo tools cannot interleave with another coroutine. Keep it that way.
+    """
+
+    def __init__(self, lists: dict[str, tuple[list[TodoItem], int]], path: str) -> None:
+        self._lists = lists
+        self._path = path
+
+    async def load_state(self, session, *, source_id: str) -> tuple[list[TodoItem], int]:
+        key = todo_key(self._path, session)
+        if key is None or key not in self._lists:
+            return [], 1
+        items, next_id = self._lists[key]
+        return list(items), next_id
+
+    async def save_state(self, session, items, *, next_id: int, source_id: str) -> None:
+        key = todo_key(self._path, session)
+        if key is None:
+            raise ValueError("a sub-agent's todo list needs a session")
+        self._lists[key] = (list(items), next_id)

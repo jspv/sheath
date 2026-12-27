@@ -25,7 +25,8 @@ from . import input_trees as _input_trees
 from .config import SheathConfig, SandboxConfig
 from .handles import Handle, HandleStore
 from .paths import safe_filename, safe_path, validate_segment
-from .prompts import PromptOverrides
+from .behaviors import TODO_SOURCE_ID, Behaviors, WorkspaceTodoStore
+from .prompts import PromptOverrides, render
 from .publish import OnPublish, PublishError, validate_publication
 from .sandbox import (
     ControlPlaneLimits, LocalSubprocessSandbox, NoSandboxIsolationWarning,
@@ -128,6 +129,10 @@ def _described(fn: Callable[..., Any], description: str) -> Callable[..., Any]:
     return wrapper
 
 
+_SHEATH_FIXED_KWARGS = frozenset({"disable_todo", "todo_provider", "disable_mode",
+                                   "disable_file_memory", "disable_web_search"})
+
+
 @dataclass
 class Session:
     root: Path
@@ -148,6 +153,8 @@ class Session:
     # (last writer, sha256); and (agent, path) -> sha256 that agent last read or wrote.
     _file_writers: dict = field(default_factory=dict, init=False, repr=False)
     _file_seen: dict = field(default_factory=dict, init=False, repr=False)
+    # Todo lists (sheath.behaviors), by todo_key: key -> (items, next id).
+    todo_lists: dict = field(default_factory=dict, init=False, repr=False)
     # The agent tree and its tasks (sheath.delegation), created on first use.
     _delegation: Any = field(default=None, init=False, repr=False)
     # The subagent_max_concurrent semaphore, created lazily inside the running loop.
@@ -495,9 +502,11 @@ class Session:
         client_factory: Callable[[str], Any] | None = None,
         spawn: "SpawnPolicy | None" = None,
         prompt_overrides: PromptOverrides | None = None,
+        behaviors: Behaviors | None = None,
         subagent_middleware: Callable[[str], Any] | None = None,
         _mcp_agent: str | None = None,
         _harness_extra: str | None = None,
+        _agent_path: str = "",
         _prebuilt_tools: list | None = None,
         _node: Any = None,
         _message_node: Any = None,
@@ -519,6 +528,9 @@ class Session:
 
         ``prompt_overrides`` (a ``PromptOverrides``) replaces or extends the instruction texts
         and built-in tool descriptions this agent is given; sub-agents are unaffected.
+
+        ``behaviors`` (a ``Behaviors``) turns on opt-in plan, todos and verify instructions; todos
+        also gives the agent the todo tools, kept on this session.
 
         ``subagent_middleware`` is called with each sub-agent's path (declared and spawned, at
         every depth) and returns that sub-agent's own middleware; the caller's ``middleware``
@@ -546,6 +558,13 @@ class Session:
                 "outside the sandbox, safe_path and egress checks")
         if prompt_overrides is not None and not isinstance(prompt_overrides, PromptOverrides):
             raise TypeError("prompt_overrides must be a sheath.prompts.PromptOverrides")
+        if behaviors is not None and not isinstance(behaviors, Behaviors):
+            raise TypeError("behaviors must be a sheath.behaviors.Behaviors")
+        fixed = sorted(_SHEATH_FIXED_KWARGS & maf_kwargs.keys())
+        if fixed:
+            raise TypeError(f"{', '.join(fixed)}: set by sheath; turn todos on with "
+                            "behaviors=Behaviors(todos=True)")
+        behaviors = behaviors or Behaviors()
         _quiet_rejected_compaction_summaries()
         if subagent_middleware is not None and not callable(subagent_middleware):
             raise TypeError("subagent_middleware must be a callable taking a sub-agent's path "
@@ -644,15 +663,27 @@ class Session:
             options["store"] = False
         maf_kwargs["default_options"] = options
         harness_instructions = self.sheath_instructions(*bundles, overrides=prompt_overrides)
+        for flag, fragment in ((behaviors.plan, "behavior.plan"),
+                               (behaviors.verify, "behavior.verify")):
+            if flag:
+                harness_instructions = (
+                    f"{harness_instructions}\n\n{render(fragment, prompt_overrides)}")
         if _harness_extra:
             harness_instructions = f"{harness_instructions}\n\n{_harness_extra}"
+        todo_kwargs: dict[str, Any] = {"disable_todo": True}
+        if behaviors.todos:
+            from agent_framework import TodoProvider
+
+            todo_kwargs = {"disable_todo": False, "todo_provider": TodoProvider(
+                TODO_SOURCE_ID, instructions=render("behavior.todos", prompt_overrides),
+                store=WorkspaceTodoStore(self.todo_lists, _agent_path))}
         return create_harness_agent(
             client,
             name=name,
             harness_instructions=harness_instructions,
             agent_instructions=agent_instructions,
             tools=builtin + external,
-            disable_todo=True,
+            **todo_kwargs,
             disable_mode=True,
             disable_file_memory=True,
             disable_web_search=True,
