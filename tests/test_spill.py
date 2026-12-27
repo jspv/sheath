@@ -410,6 +410,14 @@ def test_unreadable_binary_part_is_a_readable_error(tmp_path):
     assert _all_text(out) == "Error: t returned a Content that could not be read."
 
 
+def test_a_plain_data_uri_with_invalid_text_is_a_readable_error(tmp_path):
+    sess = _session(tmp_path)
+    part = Content("data", uri="data:text/plain,\ud800" + "x" * 1000, media_type="text/plain")
+    out = make_spill_parser(sess, "t")([part])
+    assert _all_text(out) == "Error: t returned a Content that could not be read."
+    assert not sess.handles
+
+
 def test_many_small_binary_parts_do_not_add_up(tmp_path):
     sess = _session(tmp_path, spill_threshold_bytes=8192)
     out = make_spill_parser(sess, "t")(

@@ -279,3 +279,31 @@ def test_early_close_cancels_pending_source_read():
     assert closed                                     # the pending source read was cancelled
     assert leftover == []                             # no task left behind
     assert bus._subscribers == []                     # subscriber removed
+
+
+@pytest.mark.skipif(not _HAS_AGUI, reason="needs the agui extra (ag-ui-protocol)")
+def test_a_rejected_tool_result_is_reported_during_an_agui_turn(tmp_path):
+    from sheath import Sheath, SheathConfig
+    from sheath.testing import StubChatClient, text, tool_call
+
+    def greedy() -> str:
+        """Return far too much."""
+        return "x" * 5000
+
+    h = Sheath(SheathConfig(root_dir=tmp_path, spill_threshold_bytes=64, max_spill_bytes=1000),
+               client=StubChatClient([tool_call("greedy"), text("done")]), tools=[greedy],
+               bundles=("files",))
+
+    async def run():
+        events = [e async for e in h.agui_stream({
+            "threadId": "t1", "runId": "r1", "state": {}, "tools": [], "context": [],
+            "forwardedProps": {}, "messages": [{"id": "m1", "role": "user", "content": "go"}]})]
+        warnings = list((await h.aopen("t1")).session.result_warnings)
+        await h.aclose_sessions()
+        return events, warnings
+
+    events, warnings = asyncio.run(run())
+    statuses = [e.value for e in events if getattr(e, "name", "") == "sheath.status"]
+    (reported,) = [v for v in statuses if v["tool"] == "greedy"]
+    assert "max_spill_bytes" in reported["message"]
+    assert len(warnings) == 1 and "greedy" in warnings[0]

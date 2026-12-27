@@ -316,12 +316,12 @@ def _as_array(obj: Any, split: dict[str, Any]) -> Any:
 
 def _data_uri_bytes(uri: str) -> bytes:
     head, _, body = uri.partition(",")
-    if not head.lower().endswith(";base64"):
-        return unquote_to_bytes(body)
     try:
+        if not head.lower().endswith(";base64"):
+            return unquote_to_bytes(body)
         return base64.b64decode("".join(body.split()), validate=True)
-    except ValueError:
-        raise Unconvertible("invalid base64") from None
+    except ValueError:  # bad base64, or text that is not valid Unicode
+        raise Unconvertible("invalid data URI") from None
 
 
 def make_spill_parser(session: Session, tool_name: str) -> Callable[[Any], list[Content]]:

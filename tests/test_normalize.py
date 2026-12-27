@@ -1771,3 +1771,128 @@ def test_a_framework_cycle_is_marked():
     item.outputs.append(item)
     n = normalize([item])
     assert "<circular reference>" in json.dumps(n.value)
+
+
+class ListSub(list):
+    pass
+
+
+class DictSub(dict):
+    pass
+
+
+# Every shape a framework object may hold another one in.
+AROUND_FRAMEWORK = {
+    "deque": lambda c: collections.deque([c]),
+    "list_subclass": lambda c: ListSub([c]),
+    "ordered_dict": lambda c: collections.OrderedDict(a=c),
+    "dict_subclass_in_list": lambda c: [DictSub(a=c)],
+    "namedtuple": lambda c: Pair(c, 1),
+    "namedtuple_in_list": lambda c: [Pair(c, 1)],
+    "mapping_proxy": lambda c: types.MappingProxyType({"a": c}),
+    "user_dict": lambda c: collections.UserDict(a=c),
+    "chain_map": lambda c: collections.ChainMap({"a": c}),
+    "dict_values": lambda c: {"a": c}.values(),
+    "namespace": lambda c: types.SimpleNamespace(a=c),
+    "generator": lambda c: (x for x in [c]),
+    "array": lambda c: np.array([c, None], dtype=object),
+    "series": lambda c: pd.Series([c, None], dtype=object),
+    "host_object": lambda c: Linked([c]),
+    "dataclass": lambda c: Holding(collections.deque([c])),
+    "model": lambda c: AnyModel(item=collections.deque([c])),
+    "exception": lambda c: ValueError("bad", c),
+}
+
+
+@pytest.mark.parametrize("size", [7, 20_000], ids=["small", "spilled"])
+@pytest.mark.parametrize("around", AROUND_FRAMEWORK.values(), ids=AROUND_FRAMEWORK.keys())
+@pytest.mark.parametrize("holder", ["content", "arguments", "message", "part"])
+def test_framework_objects_in_any_container_hide_host_only_fields(tmp_path, holder, around, size):
+    import agent_framework as af
+
+    from sheath import Session, SheathConfig
+    from sheath.spill import make_spill_parser
+
+    class Extended(af.Message):  # Message itself holds only Contents
+        def __init__(self, extra):
+            super().__init__(role="user", contents=[])
+            self.extra = extra
+
+    text = "visible" + "v" * (size - 7)
+    held = around(af.Content.from_text(text, additional_properties={"k": SECRET}))
+    if holder == "message":
+        value = {"m": Extended(held)}
+    elif holder == "arguments":
+        value = {"m": af.Content("function_call", call_id="c", name="f", arguments=held)}
+    else:
+        value = af.Content("code_interpreter_tool_result", outputs=held)
+        value = {"m": value} if holder == "content" else [value]
+    sess = Session.create(SheathConfig(root_dir=tmp_path / "r"))
+    out = make_spill_parser(sess, "t")(value)
+    stored = "".join(p.read_text() for p in (sess.root / "handles").iterdir())
+    shown = "".join(c.text for c in out if c.text)
+    assert SECRET not in shown + stored
+    if holder != "part" or size > 7:  # a small part is passed on to the framework as it is
+        assert text in shown + stored
+    assert bool(sess.handles) == (size > 7)
+
+
+def test_a_callers_own_keys_survive_inside_a_framework_object():
+    import agent_framework as af
+
+    own = {"additional_properties": 1, "raw_representation": 2}
+    for held in (own, collections.OrderedDict(own), [DictSub(own)]):
+        n = normalize({"c": af.Content("code_interpreter_tool_result", outputs=held)})
+        got = n.value["c"]["outputs"]
+        assert (got[0] if isinstance(held, list) else got) == own
+
+
+def test_what_the_framework_skips_is_still_skipped():
+    """An attribute the framework cannot serialize (a client, say) is dropped, not str()-ed."""
+    import agent_framework as af
+
+    class Client:
+        def __repr__(self):
+            return SECRET
+
+    message = af.Message(role="user", contents=["x"])
+    message.client = Client()
+    message.clients = [Client()]
+    written = json.dumps(normalize({"m": message}).value)
+    assert SECRET not in written
+
+
+class Shut(pydantic.BaseModel):
+    shown: str = "visible"
+    key: str = pydantic.Field(default=SECRET, exclude=True)
+
+
+@pytest.mark.parametrize("pad", ["", "p" * 20_000], ids=["small", "spilled"])
+@pytest.mark.parametrize("make", [
+    lambda pad: ValueError("bad row", Shut(), pad),
+    lambda pad: {"errors": [ValueError([{"row": Shut()}], pad)]},
+    lambda pad: RuntimeError(ValueError(Shut()), pad),
+    lambda pad: {ValueError(Shut()): pad},
+    lambda pad: KeyError(Holding(Shut()), pad),
+    lambda pad: AnyModel(item=ValueError(Shut()), pad=pad),
+], ids=["alone", "nested", "chained", "key", "dataclass", "in_model"])
+def test_an_exception_holding_a_model_is_not_written_with_str(tmp_path, make, pad):
+    from sheath import Session, SheathConfig
+    from sheath.spill import make_spill_parser
+
+    sess = Session.create(SheathConfig(root_dir=tmp_path / "r"))
+    out = make_spill_parser(sess, "t")(make(pad))
+    text = out[0].text + "".join(p.read_text() for p in (sess.root / "handles").iterdir())
+    assert "visible" in text and "Error" in text and SECRET not in text
+    assert bool(sess.handles) == bool(pad)
+
+
+def test_an_exception_holding_a_framework_object():
+    import agent_framework as af
+
+    held = af.Content.from_text("visible", additional_properties={"k": SECRET})
+    n = normalize(ValueError("bad", held))
+    assert n.kind == "json"
+    assert n.value == {"type": "ValueError", "args": ["bad", {"type": "text", "text": "visible"}]}
+    assert n.note == ("stored as JSON from ValueError; may be incomplete; "
+                      "stored as JSON from Content; may be incomplete")

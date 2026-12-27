@@ -429,7 +429,7 @@ class _Walk:
         """An agent framework object as its to_dict() writes it, without the host-only fields.
 
         to_dict(exclude=...) does not reach every object nested inside, so to_dict() runs on a
-        stand-in whose nested objects are tokens; the walk then converts each of those here.
+        stand-in where all but plain data is a token; the walk then converts what each stands for.
         """
         name = _type_name(obj)
         try:
@@ -447,19 +447,19 @@ class _Walk:
         swapped: dict[int, Any] = {}  # by id, so a container that holds itself ends
 
         def swap(value: Any) -> Any:
-            if type(value) in (list, tuple, dict):
-                if id(value) not in swapped:
-                    if type(value) is dict:
-                        new = swapped[id(value)] = {}
-                        new.update((k, swap(v)) for k, v in value.items())
-                    else:
-                        new = swapped[id(value)] = []
-                        new.extend(map(swap, value))
-                return swapped[id(value)]
-            if _is_framework(value) or _is_model(value) or (
-                    dataclasses.is_dataclass(value) and not isinstance(value, type)):
+            if _is_leaf(value) or _is_opaque(value):
+                return value
+            if type(value) not in (list, tuple, dict) or (
+                    type(value) is dict and not all(map(_is_leaf, value))):
                 return self.token(value)
-            return value
+            if id(value) not in swapped:
+                if type(value) is dict:
+                    new = swapped[id(value)] = {}
+                    new.update((k, swap(v)) for k, v in value.items())
+                else:
+                    new = swapped[id(value)] = []
+                    new.extend(map(swap, value))
+            return swapped[id(value)]
 
         fields = dict(vars(obj))
         if "additional_properties" in fields:
@@ -594,6 +594,12 @@ class _Walk:
         except Exception:
             text = None
         if text is None:
+            if isinstance(obj, BaseException) and _survey(obj, self.surveyed)[0]:
+                # str() would show what the objects in its args leave out.
+                self.notes[f"stored as JSON from {_type_name(obj)}; may be incomplete"] = None
+                if depth == 0:
+                    self.top_kind = "json"
+                return self.convert({"type": _type_name(obj), "args": list(obj.args)}, depth + 1)
             return self.stringify(obj)
         self.notes[_text_note(obj)] = None
         return self.string(text)
@@ -623,6 +629,20 @@ def _is_framework(obj: Any) -> bool:
     if "agent_framework" not in sys.modules or not callable(getattr(type(obj), "to_dict", None)):
         return False
     return any(str(cls.__module__).startswith("agent_framework") for cls in type(obj).__mro__)
+
+
+def _is_leaf(obj: Any) -> bool:
+    return isinstance(obj, (enum.Enum, *_SCALARS)) and not hasattr(type(obj), "to_dict")
+
+
+def _is_opaque(obj: Any) -> bool:
+    """Neither data nor a container, such as a client or a function. The framework's to_dict()
+    knows whether to leave it out; the walk could only write its str()."""
+    if isinstance(obj, type):
+        return True
+    if isinstance(obj, (types.SimpleNamespace, BaseException)) or dataclasses.is_dataclass(obj):
+        return False
+    return not any(hasattr(type(obj), name) for name in ("to_dict", "__iter__", "__getitem__"))
 
 
 def _framework_dump(obj: Any) -> Any:
@@ -709,18 +729,21 @@ def _shown_fields(cls: type) -> list[str]:
 
 
 def _survey(obj: Any, seen: dict[int, tuple]) -> tuple[bool, int]:
-    """(may hold a model, about how long its text is), reading each object once."""
+    """(may hold a model or a framework object, about how long its text is), reading each
+    object once."""
     if isinstance(obj, (str, bytes)) and not isinstance(obj, enum.Enum):
         return False, len(obj) + 2
     if isinstance(obj, _SCALARS) and not isinstance(obj, enum.Enum):
         return False, 8
-    if _is_model(obj):
+    if _is_model(obj) or _is_framework(obj):
         return True, 1
     if id(obj) in seen:
         return seen[id(obj)][1:]
     seen[id(obj)] = (obj, True, 1)  # met again inside itself: assume the worst
     if isinstance(obj, enum.Enum):
         shape, data = "value", obj.value
+    elif isinstance(obj, BaseException):
+        shape, data = "seq", list(obj.args)
     else:
         shape, data = _expand(obj, None)
     if shape == "map":
