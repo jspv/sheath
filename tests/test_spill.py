@@ -72,6 +72,90 @@ def test_spill_tool_builds_functiontool_with_name_and_doc(tmp_path):
     assert "big payload" in ft.description
 
 
+def _pct_tool():
+    from agent_framework import tool
+
+    @tool(name="pct", description="Percent of a part in a whole.")
+    def pct(part: float, whole: float) -> str:
+        """The docstring, not the description."""
+        return f"{100 * part / whole:.1f}%"
+
+    return pct
+
+
+def test_spill_tool_keeps_a_function_tools_identity(tmp_path):
+    """An agent-framework tool keeps its name, description, schema and function; only the
+    spill parser is added."""
+    sess = _session(tmp_path)
+    pct = _pct_tool()
+    ft = spill_tool(sess, pct)
+    assert (ft.name, ft.description) == ("pct", "Percent of a part in a whole.")
+    assert ft.parameters() == pct.parameters()
+    assert ft.func is pct.func
+    assert ft.result_parser is not None and pct.result_parser is None   # the original untouched
+
+
+def test_a_function_tool_reaches_the_model_as_itself(tmp_path):
+    from sheath import Sheath
+    from sheath.testing import RecordingChatClient, text
+
+    class _Client(RecordingChatClient):
+        def _inner_get_response(self, *, messages, stream, options, **kwargs):
+            self.sent_tools = list(options.get("tools") or [])
+            return super()._inner_get_response(messages=messages, stream=stream,
+                                               options=options, **kwargs)
+
+    pct = _pct_tool()
+    client = _Client([text("ok")])
+    Sheath(SheathConfig(root_dir=tmp_path / "r"), client=client, tools=[pct],
+           bundles=("files",)).solve("go")
+    assert client.requests[0].tools["pct"] == "Percent of a part in a whole."
+    assert "tool" not in client.requests[0].tools
+    (sent,) = [t for t in client.sent_tools if getattr(t, "name", "") == "pct"]
+    assert sent.parameters() == pct.parameters()
+
+
+def test_a_function_tools_large_return_is_spilled(tmp_path):
+    from agent_framework import tool
+
+    from sheath import Sheath
+    from sheath.testing import StubChatClient, text, tool_call
+
+    @tool(name="rows", description="Many rows.")
+    def rows(n: int) -> dict:
+        return {"rows": list(range(n))}
+
+    seen: list = []
+
+    def answer(messages):
+        seen.extend(c for m in messages for c in m.contents if c.type == "function_result")
+        return text("done")
+
+    client = StubChatClient([tool_call("rows", {"n": 500}), answer])
+    result = Sheath(SheathConfig(root_dir=tmp_path / "r", spill_threshold_bytes=64),
+                    client=client, tools=[rows], bundles=("files",)).solve("go")
+    assert result.error is None
+    (handle,) = result.handles.values()
+    assert handle["source"] == "tool:rows"
+    assert seen and '"id"' in str(seen[-1].result)   # the model got a handle summary
+
+
+def test_a_function_tools_own_parser_still_applies_then_spills(tmp_path):
+    from agent_framework import tool
+
+    sess = _session(tmp_path)
+
+    @tool(name="shout", description="Shout.", result_parser=lambda r: str(r).upper())
+    def shout(word: str) -> str:
+        return word
+
+    ft = spill_tool(sess, shout)
+    assert _as_text(ft.result_parser("hi")) == "HI"
+    ft.result_parser("x" * 500)
+    (handle,) = sess.handles.values()
+    assert handle["source"] == "tool:shout"
+
+
 def test_looks_like_mcp_detection(tmp_path):
     class FakeMCP:
         functions = []
