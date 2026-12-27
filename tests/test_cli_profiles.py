@@ -178,32 +178,36 @@ def test_agents_md_covers_the_guidance(tmp_path):
         assert phrase in body
 
 
-def _template_blocks() -> list[list[str]]:
-    """Each commented example block of the template: lines after '# ' with a header line."""
+_EXAMPLE_LINE = __import__("re").compile(r'^# (\[|[A-Za-z_"][\w."-]* = )')
+
+
+def _template_lines() -> list[str]:
     from importlib import resources
-    lines = (resources.files("sheath") / "templates" / "profile" / "sheath.toml"
-             ).read_text(encoding="utf-8").splitlines()
-    blocks: list[list[str]] = []
-    cur: list[str] = []
-    for line in lines:
-        if line.startswith("# [") or (cur and line.startswith("# ") and "=" in line
-                                      and not line.startswith("# A ")):
-            if line.startswith("# [") and cur:
-                blocks.append(cur)
-                cur = []
-            cur.append(line[2:])
-        elif cur and not line.strip():
-            blocks.append(cur)
-            cur = []
-    if cur:
-        blocks.append(cur)
+    return (resources.files("sheath") / "templates" / "profile" / "sheath.toml"
+            ).read_text(encoding="utf-8").splitlines()
+
+
+def _template_blocks() -> list[tuple[int, int]]:
+    """Line ranges (start, end exclusive) of each run of commented-out TOML in the template."""
+    blocks: list[tuple[int, int]] = []
+    start = None
+    for n, line in enumerate(_template_lines() + [""]):
+        if _EXAMPLE_LINE.match(line):
+            start = n if start is None else start
+        elif start is not None:
+            blocks.append((start, n))
+            start = None
     return blocks
 
 
-def test_template_has_example_blocks():
-    heads = {b[0] for b in _template_blocks()}
+def test_template_has_every_example_block():
+    lines = _template_lines()
+    blocks = _template_blocks()
+    heads = {lines[a][2:].split()[0] for a, _ in blocks if lines[a].startswith("# [")}
     assert {"[limits]", "[sandbox]", "[fetch]", "[tools]", "[mcp.example]", "[spawn]",
             "[instructions.override]", "[tool_descriptions]"} <= heads
+    # The eight tables plus the [model] endpoint example: a new block must update this.
+    assert len(blocks) == 9
 
 
 def _load_with(tmp_path, blocks):
@@ -211,15 +215,24 @@ def _load_with(tmp_path, blocks):
     (d / "tools").mkdir()
     (d / "tools" / "__init__.py").write_text("")
     (d / "tools" / "my_tools.py").write_text("def lookup(q: str) -> str:\n    return q\n")
-    with (d / "sheath.toml").open("a") as f:
-        f.write("\n" + "\n\n".join("\n".join(b) for b in blocks) + "\n")
+    lines = _template_lines()
+    for a, b in blocks:
+        for n in range(a, b):
+            lines[n] = lines[n][2:]
+    (d / "sheath.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return d
 
 
 def test_each_template_example_loads(tmp_path_factory):
     for block in _template_blocks():
-        d = _load_with(tmp_path_factory.mktemp("one"), [block])
-        load_profile(d)  # must not raise; notices are allowed
+        load_profile(_load_with(tmp_path_factory.mktemp("one"), [block]))
+
+
+def test_endpoint_example_loads_with_its_notice(tmp_path):
+    lines = _template_lines()
+    block = next(b for b in _template_blocks() if "base_url" in lines[b[0]])
+    p = load_profile(_load_with(tmp_path, [block]))
+    assert any("base_url" in n.key or "endpoint" in n.message for n in p.notices)
 
 
 def test_all_template_examples_together_load(tmp_path):

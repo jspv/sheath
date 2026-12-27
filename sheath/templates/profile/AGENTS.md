@@ -15,9 +15,11 @@ This folder defines one sheath agent. It is meant to be edited by a person or a 
   change; `--export-instructions` refuses a non-empty folder.
 - `agents/*.toml`: role files for sub-agents (`prompt = "..."` names the role's prompt file).
 - `tools/`: Python tools named in `[tools] python`.
-- `.sheath/`: runtime state (run workspaces, handle manifests); git-ignored. Unless you pass
+- `.sheath/`: runtime state (run workspaces, handle manifests). Unless you pass
   `--root`, `sheath run` keeps its workspace in `.sheath/runs/run-XXXXXXXX` under the current
-  directory and prints the path as `[session: ...]`.
+  directory (not this folder) and prints the path as `[session: ...]`. This folder's
+  `.gitignore` covers it only when you run `sheath run .` from inside the folder; otherwise add
+  `.sheath/` to the `.gitignore` of the directory you run from.
 
 ## The loop
 
