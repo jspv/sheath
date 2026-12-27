@@ -124,7 +124,9 @@ _REF_HINT = 'a "module:attr" reference, such as "mypkg.clients:make_client"'
 _SERVER_NAME = r"[A-Za-z][A-Za-z0-9_-]{0,63}"
 _SECRET_FIX = 'write it as a string, or as { env = "NAME" } to read it from the environment.'
 _SECRET_VALUE = Key(Choice((str, Table(keys={
-    "env": Key(str, required=True, doc="The environment variable to read.")}))),
+    "env": Key(str, required=True, pattern=r"[A-Za-z_][A-Za-z0-9_]*",
+               pattern_hint="an environment variable name (letters, digits and _)",
+               doc="The environment variable to read.")}))),
     fix=_SECRET_FIX)
 
 MCP_SERVER = Table(doc="An MCP server: set command (stdio) or url (streamable HTTP).", keys={
@@ -411,12 +413,20 @@ def parse_tools_and_mcp(tools_table: Mapping[str, Any] | None,
                 file, base, "must set exactly one of command (a stdio server) or url (an HTTP "
                 "server).", "set command for a program, or url for a streamable-HTTP server."))
         if has_url:
-            scheme = urlsplit(raw["url"]).scheme.lower()
             url_key = _join(base, "url")
-            if scheme in ("ws", "wss"):
+            try:
+                parts = urlsplit(raw["url"])
+                scheme, hostname = parts.scheme.lower(), parts.hostname
+            except ValueError:
+                scheme = hostname = None   # malformed (e.g. a bad IPv6 host); never echoed
+                problems.append(Problem(file, url_key, "is not a valid URL.",
+                                        "write a URL such as https://host/path."))
+            if scheme is None:
+                pass
+            elif scheme in ("ws", "wss"):
                 problems.append(Problem(file, url_key, "WebSocket MCP servers are not "
                                         "supported yet.", "use a streamable-HTTP http(s) URL."))
-            elif scheme not in ("http", "https") or not urlsplit(raw["url"]).hostname:
+            elif scheme not in ("http", "https") or not hostname:
                 problems.append(Problem(
                     file, url_key, "must be an http or https URL"
                     + (f" (the scheme is {scheme!r})." if scheme else "."),

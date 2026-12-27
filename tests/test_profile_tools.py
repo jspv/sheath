@@ -262,3 +262,16 @@ def test_credential_names_match(tmp_path, name):
 def test_non_credential_names_do_not_match(tmp_path, name):
     p = _load(tmp_path, f'[mcp.s]\ncommand = "uv"\nenv = {{ {name} = "zq9" }}\n')
     assert not [n for n in p.notices if "credential" in n.message]
+
+
+def test_malformed_url_is_a_problem_not_a_crash(tmp_path):
+    problems = _errors(tmp_path, '[mcp.db]\nurl = "https://[::1/x"\n')
+    assert [p.key for p in problems] == ["mcp.db.url"]
+    assert "[::1" not in _text(problems)
+
+
+def test_env_name_that_is_not_a_name_is_never_echoed(tmp_path):
+    problems = _errors(tmp_path, '[mcp.db]\ncommand = "x"\n'
+                                 '[mcp.db.env]\nTOKEN = { env = "sk-live-abc123" }\n')
+    assert [p.key for p in problems] == ["mcp.db.env.TOKEN.env"]
+    assert "sk-live-abc123" not in _text(problems)
