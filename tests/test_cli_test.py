@@ -158,3 +158,38 @@ def test_cli_test_verbose_prints_status_on_stderr_without_repeating_drift(tmp_pa
     assert _test(d, "-v") == 0
     cap = capsys.readouterr()
     assert (cap.out + cap.err).count("differs from") == 1
+
+
+def _json_error(capsys, d, *args, client=None):
+    capsys.readouterr()
+    assert _test(d, "--json", *args, client=client) == 1
+    cap = capsys.readouterr()
+    doc = json.loads(cap.out)   # stdout is exactly one JSON document
+    assert doc["exit_code"] == 1 and doc["profile"] == str(d)
+    assert "error:" in cap.err and "error:" not in cap.out
+    return doc["errors"], cap
+
+
+def test_cli_test_json_no_cases(tmp_path, capsys):
+    errors, _ = _json_error(capsys, _profile(tmp_path))
+    assert len(errors) == 1 and "tests/<name>.toml" in errors[0]["message"]
+
+
+def test_cli_test_json_bad_case_file(tmp_path, capsys):
+    errors, _ = _json_error(capsys, _profile(tmp_path, {"bad": 'task = "x"\n'}))
+    assert errors and all(set(e) == {"file", "key", "message", "fix"} for e in errors)
+    assert "bad" in errors[0]["file"] and errors[0]["fix"]
+
+
+def test_cli_test_json_unknown_case(tmp_path, capsys):
+    d = _profile(tmp_path, {"a": _case("a", "42"), "b": _case("b", "42")})
+    errors, _ = _json_error(capsys, d, "nope")
+    text_ = json.dumps(errors)
+    assert "nope" in text_ and "a" in text_ and "b" in text_
+
+
+def test_cli_test_json_build_time_value_error(tmp_path, capsys):
+    d = _profile(tmp_path, {"a": _case("a", "42")})
+    errors, cap = _json_error(capsys, d, "-j", "0")
+    assert errors == [{"message": errors[0]["message"]}] and "jobs" in errors[0]["message"]
+    assert "1 error(s)" in cap.err

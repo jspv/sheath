@@ -17,6 +17,7 @@ from .lock_capture import capture_static
 from .lock_runtime import is_lock_notice
 from .sandbox import SandboxRuntimeUnavailable
 from .profile_schema import case_schema, profile_schema, role_schema
+from .profile_tables import Problem
 from .profiles import Profile, ProfileError, load_profile
 from .prompts import FRAGMENTS
 from .status import StatusEvent
@@ -331,6 +332,16 @@ def _cmd_test(argv: list[str], client) -> int:
                    help="Print live tool status to stderr as the cases run.")
     args = p.parse_args(argv)
     from .profile_tests import test_profile
+
+    def fail(errors: list[dict], lines: list[str]) -> int:
+        # --json: stdout is one JSON document whatever happens; the text goes to stderr.
+        out = sys.stderr if args.json else sys.stdout
+        for line in lines:
+            print(line, file=out)
+        if args.json:
+            print(json.dumps({"profile": args.dir, "errors": errors, "exit_code": 1}, indent=2))
+        return 1
+
     try:
         profile = load_profile(args.dir)
         for notice in profile.notices:
@@ -343,15 +354,15 @@ def _cmd_test(argv: list[str], client) -> int:
                                   model=args.model, jobs=args.jobs, root_dir=args.root,
                                   on_status=_test_status_printer(args.verbose), _client=client)
     except ProfileError as e:
-        return _print_problems(e)
+        errors = [{"file": q.file, "key": q.key, "message": q.message, "fix": q.fix}
+                  if isinstance(q, Problem) else {"message": str(q)} for q in e.problems]
+        return fail(errors, [f"error: {q}" for q in e.problems] + [f"{len(e.problems)} error(s)"])
     except (ValueError, TypeError) as e:
-        print(f"error: {e}")
-        print("1 error(s)")
-        return 1
+        return fail([{"message": str(e)}], [f"error: {e}", "1 error(s)"])
     if not report.cases:
-        print(f"error: {args.dir} has no test cases. Fix: add tests/<name>.toml (a task and "
-              "[[check]] tables); see the profile tests section of docs/customizing.md.")
-        return 1
+        message = (f"{args.dir} has no test cases. Fix: add tests/<name>.toml (a task and "
+                   "[[check]] tables); see the profile tests section of docs/customizing.md.")
+        return fail([{"message": message}], [f"error: {message}"])
     if args.json:
         print(json.dumps(report.to_json(), indent=2))
     else:
