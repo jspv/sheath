@@ -1042,7 +1042,9 @@ cases), it gives `{"profile": ..., "errors": [...], "exit_code": 1}`; each error
 `key`, `message` and `fix` when it came from a file, or `message` alone. `profile` is `null`
 when the command line could not be read. An unexpected failure of `sheath test` itself gives
 the same form with `exit_code` 2, its message redacted of the profile's declared secrets. A
-tool's own `print()` goes to stderr under `--json`, so it cannot break the document.
+tool's own `print()` goes to stderr under `--json`. Output written straight to the process's
+stdout, such as a subprocess the tool starts without capturing its output, is not redirected:
+capture it in the tool.
 
 **`--model NAME`** runs the top agent on another model, to compare models on the same cases.
 It covers the top agent only: roles in `agents/` and spawned agents keep the model they have.
