@@ -20,7 +20,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, Optional
 from urllib.parse import urlsplit
 
 from .behaviors import Behaviors
@@ -35,6 +35,7 @@ from .profile_tables import (NO_DEFAULT, Choice, Key, MapOf, Problem, Table, _Ch
                              _where, check_document)
 from .profile_tools import (_REF_HINT, _REF_PATTERN, MCP_KEY, MCP_SERVER, TOOLS_KEY,  # noqa: F401
                             TOOLS_TABLE, ENV_REF_TABLE, EnvRef, McpSpec, _dotenv_names,
+                            _url_has_credentials,
                             parse_tools_and_mcp)
 from .prompts import Override, PromptOverrides
 from .subagents import SpawnPolicy, validate_spawn_policy
@@ -75,7 +76,14 @@ class ModelSpec:
 
 @dataclass(frozen=True)
 class Profile:
-    """A loaded profile folder. Inspect or adjust it (``dataclasses.replace``) before building."""
+    """A loaded profile folder. Inspect or adjust it (``dataclasses.replace``) before building.
+
+    It is shallowly frozen: its fields cannot be reassigned, but ``config`` is a mutable
+    ``SheathConfig``, and every ``Sheath`` built from this ``Profile`` shares that one object
+    (it is copied only to set ``root_dir=`` or fill in a search key). Never set an attribute on
+    ``profile.config``; to vary it, build a new one with ``dataclasses.replace`` --
+    ``dataclasses.replace(profile, config=dataclasses.replace(profile.config, ...))``.
+    """
 
     root: Path
     name: str
@@ -119,7 +127,12 @@ PROFILE_DOCUMENT = Table(doc="A sheath profile (sheath.toml).", keys={
                             "model", "root_dir", "cleanup", "sandbox", "fetch", "search",
                             "documents")))),
     "sandbox": Key(Table(target=SandboxConfig, doc="SandboxConfig fields: how run_python runs.",
-                         keys=_dataclass_keys(SandboxConfig))),
+                         # Python's SandboxConfig takes any executable; a profile may name
+                         # only the two runtimes sheath hardens, since whatever it names runs
+                         # every run_python call.
+                         keys=_dataclass_keys(SandboxConfig, changes={
+                             "container_runtime": {
+                                 "type": Optional[Literal["podman", "docker"]]}}))),
     "fetch": Key(Table(target=FetchConfig, doc="FetchConfig fields.",
                        keys=_dataclass_keys(FetchConfig))),
     "search": Key(Table(target=SearchConfig, doc="SearchConfig fields.",
@@ -295,6 +308,8 @@ class _Loader(_RoleLoader):
         """The overrides in ``instructions/``: ``<fragment>.md`` replaces and
         ``<fragment>.append.md`` appends. Anything else in the folder is a problem."""
         folder = self.root / "instructions"
+        if not self.folder_inside("instructions"):
+            return []
         if folder.exists() and not folder.is_dir():
             self.problem("", "is not a folder.", "make instructions a folder of Markdown "
                          "files, or remove it.", file="instructions")
@@ -420,6 +435,13 @@ class _Loader(_RoleLoader):
     def collect_notices(self) -> None:
         model = self.values.get("model", {})
         for key in ("base_url", "azure_endpoint"):
+            if key in model and _endpoint(model[key]) is not None \
+                    and _url_has_credentials(model[key]):
+                self.notice(f"model.{key}",
+                            "contains what looks like a credential (user info, or a secret "
+                            "query parameter).",
+                            'remove it from the URL and name the key with api_key = '
+                            '{ env = "NAME" }.')
             if key not in model or "api_key" not in model:
                 continue
             scheme, host = _endpoint(model[key])

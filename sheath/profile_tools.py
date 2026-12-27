@@ -121,20 +121,39 @@ def _url_has_credentials(url: str) -> bool:
 
 
 def _dotenv_names() -> set[str]:
-    """The variable names ``./.env`` sets (names only; values are never kept)."""
+    """The variable names ``./.env`` sets, parsed by python-dotenv exactly as the build reads
+    the file (names only: each value is dropped as soon as it is parsed). A name with no value
+    (a bare ``NAME`` line) is not set, as at build time."""
+    from dotenv import dotenv_values
+
     try:
-        text = Path(".env").read_text(encoding="utf-8")
+        return {name for name, value in dotenv_values(".env").items() if value is not None}
     except (OSError, UnicodeDecodeError):
         return set()
-    names = set()
-    for line in text.splitlines():
-        line = line.strip()
-        if line.startswith("export "):
-            line = line[len("export "):].lstrip()
-        name, sep, _ = line.partition("=")
-        if sep and not line.startswith("#"):
-            names.add(name.strip())
-    return names
+
+
+def _is_local_ref(ref: str) -> bool:
+    """Whether ``module:attr`` names the profile's own ``tools`` package."""
+    module = ref.partition(":")[0]
+    return module == "tools" or module.startswith("tools.")
+
+
+def _credential_args(args: tuple[str, ...] | list[str]) -> list[int]:
+    """Indexes of ``args`` that look like a literal credential: a token-shaped value, the value
+    of ``--name=value`` or of the item after ``--name``, where the name is a credential's."""
+    found = []
+    for i, arg in enumerate(args):
+        name, sep, value = arg.partition("=")
+        if sep and name.startswith("-") and value:
+            hit = _looks_like_credential(name, value)
+        else:
+            prev = args[i - 1] if i else ""
+            flag = prev.startswith("-") and "=" not in prev and _name_is_credential(prev)
+            hit = bool(arg) and not arg.startswith("-") and (
+                flag or _looks_like_credential("", arg))
+        if hit:
+            found.append(i)
+    return found
 
 
 def _check_tool_ref(ref: str, root: Path) -> tuple[str, str] | None:
@@ -191,6 +210,11 @@ def parse_tools_and_mcp(tools_table: Mapping[str, Any] | None,
         error = _check_tool_ref(ref, root)
         if error is None:
             refs.append(ref)
+            if not _is_local_ref(ref):
+                notices.append(Problem(
+                    file, key, f"{json.dumps(ref)} is code outside this folder that the model "
+                    "can call; it runs on the host, outside the sandbox.",
+                    "name only code you trust; keep the profile's own tools in tools/."))
         else:
             problems.append(Problem(file, key, f"{json.dumps(ref)} {error[0]}", error[1]))
 
@@ -240,8 +264,16 @@ def parse_tools_and_mcp(tools_table: Mapping[str, Any] | None,
             continue
 
         notices.append(Problem(
-            file, base, "makes its own network calls, which the egress guard does not filter.",
+            file, base, ("runs its command as a program on the host, outside the sandbox, and "
+                         if has_command else "")
+            + "makes its own network calls, which the egress guard does not filter.",
             "declare only servers you trust, and set allowed_tools to the tools needed."))
+        for i in _credential_args(raw.get("args", ())):
+            notices.append(Problem(
+                file, f"{_join(base, 'args')}[{i}]",
+                "looks like a credential written into the file.",
+                'pass it through env instead: env = { NAME = { env = "NAME" } }, with the '
+                "server reading NAME, and set NAME in the environment or in ./.env."))
         if has_url and _url_has_credentials(raw["url"]):
             notices.append(Problem(
                 file, _join(base, "url"),

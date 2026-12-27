@@ -18,7 +18,8 @@ INSTRUCTIONS_KEY = Key(Table(doc="Overrides of the built-in instruction texts.",
             "replace": Key(str, doc="Replace the fragment's text."),
             "append": Key(str, doc="Add a paragraph after the fragment's text."),
         }), doc="Set exactly one of replace or append."),
-        doc="Fragment overrides, by fragment name (see `sheath instructions`)."),
+        doc="Fragment overrides, by fragment name (`sheath init <scratch> "
+            "--export-instructions` writes each fragment to a file named for it)."),
         doc="Overrides by fragment name; instructions/<fragment>.md files do the same."),
 }))
 TOOL_DESCRIPTIONS_KEY = Key(MapOf(

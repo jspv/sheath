@@ -313,3 +313,10 @@ def test_run_without_a_client_calls_the_profile_factory(tmp_path, capsys, monkey
     assert run_cli(["run", str(d), "go", "--root", str(tmp_path / "r")]) == 0
     assert "from-factory-m1" in capsys.readouterr().out
     assert seen == []
+
+
+def test_init_turns_the_behaviors_on(tmp_path):
+    from sheath import Behaviors
+    p = load_profile(_init(tmp_path))
+    assert p.behaviors == Behaviors(plan=True, todos=True, verify=True)
+    assert p.notices == ()

@@ -258,6 +258,10 @@
         },
         "container_runtime": {
           "type": "string",
+          "enum": [
+            "podman",
+            "docker"
+          ],
           "description": "podman or docker; omit to auto-detect."
         },
         "network": {

@@ -13,6 +13,7 @@ from typing import Any, Literal
 
 from .behaviors import Behaviors
 from .bundles import BUNDLE_TOOL_NAMES
+from .paths import PathEscapesRootError, safe_path
 from .profile_overrides import (BEHAVIORS_KEY, INSTRUCTIONS_KEY, TOOL_DESCRIPTIONS_KEY,
                                 parse_overrides)
 from .profile_tables import Key, Problem, Table, _Checker, _sentence
@@ -75,10 +76,24 @@ class _RoleLoader(_Checker):
     raw: dict[str, Any]
     notices: list[Problem]
 
+    def folder_inside(self, name: str) -> bool:
+        """Whether the folder ``name`` (which may not exist) resolves inside the profile
+        folder. One that links out is a single problem, and nothing in it is listed."""
+        try:
+            safe_path(self.root, name)
+        except PathEscapesRootError:
+            self.problem("", "resolves outside the profile folder; nothing in it was read.",
+                         f"replace the link with a real {name}/ folder inside the profile "
+                         "folder.", file=name)
+            return False
+        return True
+
     def scan_roles(self) -> dict[str, tuple[str, Path]]:
         """The role files in ``agents/``: ``{name: (relative path, path)}``. Anything that is
         not ``<name>.toml`` (or the ``<name>.md`` of one) is a problem."""
         folder = self.root / "agents"
+        if not self.folder_inside("agents"):
+            return {}
         if folder.exists() and not folder.is_dir():
             self.problem("", "is not a folder.", "make agents a folder of role files, or "
                          "remove it.", file="agents")

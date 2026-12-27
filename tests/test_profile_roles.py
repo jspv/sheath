@@ -213,3 +213,26 @@ def test_message_to_without_spawn_is_an_error(tmp_path):
 
 def test_empty_message_to_needs_no_spawn(tmp_path):
     assert _load(tmp_path, {"agents/a.toml": CHECKER + "message_to = []\n"}).subagents["a"]
+
+
+@pytest.mark.parametrize("folder_name, outside_files", [
+    ("agents", {"secret-plans.toml": CHECKER, "payroll.md": "x"}),
+    ("instructions", {"secret-plans.md": "x", "payroll.append.md": "y"}),
+])
+def test_folder_linking_out_is_one_problem_and_not_listed(tmp_path, folder_name, outside_files):
+    """An ``agents/`` or ``instructions/`` that is itself a link out of the folder is one
+    problem on that folder; nothing in the outside folder is listed or read."""
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    for name, text in outside_files.items():
+        (outside / name).write_text(text, encoding="utf-8")
+    folder = write_profile(tmp_path, BASE + '[spawn]\nmodels = ["m"]\n')
+    (folder / folder_name).symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ProfileError) as info:
+        load_profile(folder)
+    [problem] = info.value.problems
+    assert (problem.file, problem.key) == (folder_name, "")
+    assert "outside the profile folder" in problem.message
+    text = str(info.value)
+    for name in (*outside_files, "elsewhere", str(outside)):
+        assert name not in text

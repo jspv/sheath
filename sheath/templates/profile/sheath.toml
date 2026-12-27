@@ -15,10 +15,10 @@ name = "gpt-6.1-sol"
 # base_url = "https://models.example.com/v1"
 # api_key = { env = "EXAMPLE_API_KEY" }
 
-[behaviors]
-plan = false
-todos = false
-verify = false
+[behaviors]   # all three are off when this table is left out
+plan = true
+todos = true
+verify = true
 
 # [limits]
 # max_context_window_tokens = 128000

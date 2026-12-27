@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -275,3 +276,101 @@ def test_env_name_that_is_not_a_name_is_never_echoed(tmp_path):
                                  '[mcp.db.env]\nTOKEN = { env = "sk-live-abc123" }\n')
     assert [p.key for p in problems] == ["mcp.db.env.TOKEN.env"]
     assert "sk-live-abc123" not in _text(problems)
+
+
+# --- host code outside the folder (item: outside refs are noticed) ---------------------------
+
+def test_outside_tool_refs_are_noticed(tmp_path):
+    p = _load(tmp_path, '[tools]\npython = ["os:system", "builtins:exec", "tools.stats:mean"]\n',
+              TOOLS_PKG)
+    outside = [n for n in p.notices if n.key.startswith("tools.python")]
+    assert [n.key for n in outside] == ["tools.python[0]", "tools.python[1]"]
+    for notice, ref in zip(outside, ("os:system", "builtins:exec")):
+        assert f'"{ref}"' in notice.message
+        assert "outside this folder" in notice.message
+        assert "host" in notice.message and "outside the sandbox" in notice.message
+
+
+def test_local_tool_refs_are_quiet(tmp_path):
+    p = _load(tmp_path, '[tools]\npython = ["tools.stats:mean", "tools:f"]\n', TOOLS_PKG)
+    assert p.notices == ()
+
+
+def test_outside_tool_refs_in_a_role_are_noticed(tmp_path):
+    p = _load(tmp_path, '[spawn]\nmodels = ["m"]\n',
+              {"agents/r.toml": 'description = "d"\n[tools]\npython = ["os:system"]\n'})
+    [notice] = [n for n in p.notices if n.key.startswith("tools.python")]
+    assert (notice.file, notice.key) == ("agents/r.toml", "tools.python[0]")
+    assert '"os:system"' in notice.message and "outside the sandbox" in notice.message
+
+
+# --- stdio servers run a program on the host --------------------------------------------------
+
+def test_stdio_server_notice_says_it_runs_on_the_host(tmp_path):
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uv"\n')
+    [notice] = [n for n in p.notices if n.key == "mcp.s"]
+    assert "runs" in notice.message and "on the host" in notice.message
+    assert "outside the sandbox" in notice.message
+    assert "egress guard does not filter" in notice.message
+
+
+def test_http_server_notice_does_not_claim_a_host_program(tmp_path):
+    p = _load(tmp_path, '[mcp.s]\nurl = "https://mcp.example/x"\n')
+    [notice] = [n for n in p.notices if n.key == "mcp.s"]
+    assert "on the host" not in notice.message
+
+
+@pytest.mark.parametrize("args, index", [
+    (["--api-key", SECRET], 1),
+    ([f"--token={SECRET}"], 0),
+    ([SECRET], 0),
+    (["serve", "ghp_abcdefghijklmnop"], 1),
+    (["--password", "hunter2"], 1),
+])
+def test_stdio_args_credentials_are_noticed(tmp_path, args, index):
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uv"\nargs = ' + json.dumps(args) + "\n")
+    found = [n for n in p.notices if n.key.startswith("mcp.s.args")]
+    assert [n.key for n in found] == [f"mcp.s.args[{index}]"]
+    assert "credential" in found[0].message and "env" in found[0].fix
+    text = _text(p.notices)
+    for value in (SECRET, "ghp_abcdefghijklmnop", "hunter2"):
+        assert value not in text
+
+
+def test_plain_stdio_args_are_quiet(tmp_path):
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uvx"\n'
+                        'args = ["example-mcp-server", "--port", "8080", "--author", "bob"]\n')
+    assert not [n for n in p.notices if n.key.startswith("mcp.s.args")]
+
+
+# --- ./.env is read the way the build reads it -------------------------------------------------
+
+def test_dotenv_names_agree_with_the_build_reader(tmp_path, monkeypatch):
+    from sheath.profile_build import _EnvReader
+    from sheath.profile_tools import _dotenv_names
+
+    names = ["SHEATH_T_EXPORTED", "SHEATH_T_DOUBLE", "SHEATH_T_SINGLE", "SHEATH_T_INSIDE",
+             "SHEATH_T_BARE", "SHEATH_T_SPACED"]
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(
+        "export SHEATH_T_EXPORTED=zq-val-one\n"
+        'SHEATH_T_DOUBLE="zq-val-two # not a comment"\n'
+        "SHEATH_T_SINGLE='zq-val-three'\n"
+        'SHEATH_T_MULTI="line one\n'
+        'SHEATH_T_INSIDE=still the value of MULTI"\n'
+        "SHEATH_T_BARE\n"
+        "export   SHEATH_T_SPACED = zq-val-four\n")
+    read = _EnvReader()
+    found = _dotenv_names()
+    for name in names:
+        assert (name in found) == (read(name) is not None), name
+    assert {"SHEATH_T_EXPORTED", "SHEATH_T_DOUBLE", "SHEATH_T_SINGLE"} <= found
+    assert "SHEATH_T_INSIDE" not in found and "SHEATH_T_BARE" not in found
+    extra = "\n".join(f'{n[-6:]} = {{ env = "{n}" }}' for n in names)
+    p = _load(tmp_path, f'[mcp.s]\ncommand = "uv"\n[mcp.s.env]\n{extra}\n')
+    unset = {n.message.split()[0] for n in p.notices if n.key.startswith("mcp.s.env.")}
+    assert unset == {n for n in names if read(n) is None}
+    for value in ("zq-val", "still the value"):
+        assert value not in _text(p.notices)

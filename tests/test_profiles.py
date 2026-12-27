@@ -624,12 +624,14 @@ def _endpoint_notices(tmp_path, model: str) -> list[Problem]:
 
 
 def test_endpoint_notice_names_the_host_only(tmp_path):
-    (notice,) = _endpoint_notices(tmp_path, 'base_url = "https://u:pw@api.example.com:8443/v1'
-                                            '?token=abc"\napi_key = { env = "EX_KEY" }')
-    assert notice.key == "model.base_url"
+    credential, notice = _endpoint_notices(
+        tmp_path, 'base_url = "https://u:pw@api.example.com:8443/v1'
+                  '?token=abc"\napi_key = { env = "EX_KEY" }')
+    assert credential.key == notice.key == "model.base_url"
+    assert "credential" in credential.message
     assert "the key in EX_KEY is sent to https://api.example.com" in notice.message
     for leaked in ("pw", "u:", "8443", "/v1", "token", "abc"):
-        assert leaked not in str(notice)
+        assert leaked not in str(notice) and leaked not in str(credential)
 
 
 def test_azure_endpoint_notice(tmp_path):
@@ -708,3 +710,64 @@ def test_malformed_api_key_table_is_a_problem_not_a_crash(tmp_path):
     with pytest.raises(ProfileError) as exc:
         load_profile(folder)
     assert any(p.key == "model.api_key.name" for p in exc.value.problems)
+
+
+@pytest.mark.parametrize("runtime", ["/bin/sh", "nerdctl", "/usr/local/bin/podman", ""])
+def test_container_runtime_is_podman_or_docker(tmp_path, runtime):
+    """Whatever executable this names runs every run_python call, so a profile may only pick
+    one of the two runtimes sheath knows how to harden."""
+    err = _errors(tmp_path, _toml(extra=f'[sandbox]\ncontainer_runtime = "{runtime}"\n'))
+    [problem] = _on(err, "sandbox.container_runtime")
+    assert '"podman"' in problem.fix and '"docker"' in problem.fix
+
+
+@pytest.mark.parametrize("runtime", ["podman", "docker"])
+def test_container_runtime_podman_or_docker_loads(tmp_path, runtime):
+    p = load_profile(write_profile(
+        tmp_path, _toml(extra=f'[sandbox]\ncontainer_runtime = "{runtime}"\n')))
+    assert p.config.sandbox.container_runtime == runtime
+    assert p.notices == ()
+
+
+@pytest.mark.parametrize("url", ["https://user:pw0rd@models.example/v1",
+                                 "https://models.example/v1?api_key=abc123"])
+def test_model_base_url_credentials_are_noticed(tmp_path, url):
+    p = load_profile(write_profile(tmp_path, _toml(
+        model=f'base_url = "{url}"\napi_key = {{ env = "SHEATH_T_KEY" }}\n')))
+    [notice] = [n for n in p.notices if n.key == "model.base_url" and "credential" in n.message]
+    text = "\n".join(str(n) for n in p.notices)
+    assert url not in text and "pw0rd" not in text and "abc123" not in text
+    assert "api_key" in notice.fix
+
+
+def test_model_azure_endpoint_credentials_are_noticed(tmp_path):
+    p = load_profile(write_profile(tmp_path, _toml(
+        model='provider = "azure_openai"\nazure_endpoint = "https://u:pw0rd@r.example/"\n'
+              'api_key = { env = "SHEATH_T_KEY" }\n')))
+    assert [n for n in p.notices if n.key == "model.azure_endpoint" and "credential" in n.message]
+    assert "pw0rd" not in "\n".join(str(n) for n in p.notices)
+
+
+def test_model_plain_base_url_has_no_credential_notice(tmp_path):
+    p = load_profile(write_profile(tmp_path, _toml(
+        model='base_url = "https://models.example/v1"\napi_key = { env = "SHEATH_T_KEY" }\n')))
+    assert not [n for n in p.notices if "credential" in n.message]
+
+
+def test_profile_docstring_says_it_is_shallowly_frozen():
+    from sheath.profiles import Profile
+    doc = " ".join(Profile.__doc__.split())
+    assert "shallowly frozen" in doc and "SheathConfig" in doc and "dataclasses.replace" in doc
+
+
+def test_varying_a_profiles_config_with_replace_leaves_it_untouched(tmp_path):
+    import dataclasses
+
+    from sheath import Sheath
+    p = load_profile(write_profile(tmp_path, _toml()))
+    before = p.config.spill_threshold_bytes
+    varied = dataclasses.replace(p, config=dataclasses.replace(p.config,
+                                                               spill_threshold_bytes=123))
+    assert Sheath.from_profile(varied).config.spill_threshold_bytes == 123
+    assert p.config.spill_threshold_bytes == before
+    assert Sheath.from_profile(p).config.spill_threshold_bytes == before

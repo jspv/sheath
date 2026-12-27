@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import textwrap
 import tomllib
 
@@ -42,6 +43,8 @@ VALID = [
     BASE,
     BASE + '[limits]\nspill_threshold_bytes = 100\nsubagent_task_timeout_s = 5\n',
     BASE + '[sandbox]\nbackend = "local"\npip_packages = ["x"]\nmax_cpus = 1\n',
+    BASE + '[sandbox]\ncontainer_runtime = "podman"\n',
+    BASE + '[sandbox]\ncontainer_runtime = "docker"\n',
     BASE + '[fetch]\nmax_bytes = 5\nallowed_schemes = ["https"]\n',
     BASE + '[search]\nmax_results = 3\n[documents]\nocr = true\n[behaviors]\nplan = true\n',
     BASE + '[spawn]\nmodels = ["m"]\nmax_depth = 2\n',
@@ -81,6 +84,8 @@ INVALID = [
     BASE + "[limits]\nnope = 1\n",
     BASE + "[limits]\nspill_threshold_bytes = true\n",
     BASE + '[sandbox]\nbackend = "vm"\n',
+    BASE + '[sandbox]\ncontainer_runtime = "/bin/sh"\n',
+    BASE + '[sandbox]\ncontainer_runtime = "nerdctl"\n',
     BASE + "[sandbox]\nnope = 1\n",
     BASE + '[fetch]\nmax_bytes = "x"\n',
     BASE + "[fetch]\nnope = 1\n",
@@ -285,3 +290,30 @@ def test_field_docs_name_real_config_fields():
         cls, _, name = key.partition(".")
         assert cls in classes, key
         assert name in {f.name for f in dataclasses.fields(classes[cls])}, key
+
+
+def _docs(form) -> list[str]:
+    """Every doc string in a key-table form, whether or not the schema shows it."""
+    from sheath.profile_tables import Key
+    if isinstance(form, Key):
+        return [form.doc, *_docs(form.type)]
+    if isinstance(form, Table):
+        return [form.doc, *(d for k in form.keys.values() for d in _docs(k))]
+    if isinstance(form, MapOf):
+        return [form.doc, *_docs(form.value)]
+    if isinstance(form, Choice):
+        return [d for f in form.forms for d in _docs(f)]
+    return []
+
+
+def test_docs_name_only_real_commands():
+    """A ``sheath <command>`` in a key's doc names a real subcommand (docs can reach the
+    generated sheath.schema.json)."""
+    import re
+
+    from sheath.cli import SUBCOMMANDS
+
+    text = json.dumps([profile_schema(), role_schema(),
+                       _docs(PROFILE_DOCUMENT), _docs(ROLE_DOCUMENT)])
+    named = set(re.findall(r"`sheath ([a-z][a-z-]*)", text))
+    assert named <= set(SUBCOMMANDS), named - set(SUBCOMMANDS)
