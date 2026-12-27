@@ -39,6 +39,7 @@
 ## File Structure
 
 - Create `sheath/profiles.py`: `Problem`, `ProfileError`, `EnvRef`, `ModelSpec`, `McpSpec`, `RoleSpec`, `Profile`, `load_profile`, the key tables.
+- Create `sheath/profile_tables.py` (split out at the start of Task 2): the key-table forms and the table checker.
 - Create `sheath/profile_schema.py`: `profile_schema()`, `role_schema()` generated from the key tables.
 - Create `sheath/profile_build.py`: `build_sheath_kwargs(profile) -> dict`, tool import, MCP factories, client factory, role mapping.
 - Modify `sheath/api.py`: `Sheath.from_profile`.
@@ -212,7 +213,7 @@ Rules:
 - Consumes: Tasks 1–3 helpers (`parse_overrides`, `parse_tools_and_mcp`).
 - Produces: `@dataclass(frozen=True) class RoleSpec: description: str; instructions: str | None = None; bundles: tuple[str, ...] | None = None; tools: tuple[str, ...] = (); mcp: Mapping[str, McpSpec] = {}; model: str | None = None; max_round_trips: int | None = None; can_spawn: bool = False; message_to: tuple[str, ...] = (); write_to: tuple[str, ...] = (); behaviors: Behaviors | None = None; prompt_overrides: PromptOverrides | None = None`, and `Profile.subagents: Mapping[str, RoleSpec]` keyed by file stem, sorted by name.
 
-`agents/<name>.toml` keys: `description` (required), `instructions` (path, default `agents/<name>.md` when it exists), `bundles`, `model`, `max_round_trips`, `can_spawn`, `message_to`, `write_to`, and the tables `[behaviors]`, `[tools]`, `[mcp.<server>]`, `[instructions.override]`, `[tool_descriptions]` with the same rules as the top level. Paths in a role file resolve from the profile folder, not from `agents/`.
+`agents/<name>.toml` keys: `description` (required), `prompt` (path to the role's prompt file, default `agents/<name>.md` when it exists; not `instructions`, which in a role file would collide with the `[instructions.override]` table), `bundles`, `model`, `max_round_trips`, `can_spawn`, `message_to`, `write_to`, and the tables `[behaviors]`, `[tools]`, `[mcp.<server>]`, `[instructions.override]`, `[tool_descriptions]` with the same rules as the top level. Paths in a role file resolve from the profile folder, not from `agents/`.
 
 Rules:
 - `<name>` must match `^[A-Za-z][A-Za-z0-9_-]{0,63}$`; a non-matching stem is an error on that file. Files in `agents/` other than `<name>.toml` and `<name>.md` (whose stem has a `.toml`) are errors.
@@ -222,7 +223,7 @@ Rules:
 
 - [ ] **Step 1: Write the failing tests** in `tests/test_profile_roles.py`:
   - `test_role_loads`: `agents/checker.toml` (`description = "Checks numbers"`, `bundles = ["code"]`, `model = "gpt-5-mini"`, `max_round_trips = 12`, `[behaviors] verify = true` and `todos = true`) plus `agents/checker.md` → `p.subagents["checker"]` equals the expected `RoleSpec` with `instructions` = the md text.
-  - `test_role_instructions_path_from_folder`: `instructions = "prompts/check.md"` resolves to `<folder>/prompts/check.md`.
+  - `test_role_prompt_path_from_folder`: `prompt = "prompts/check.md"` resolves to `<folder>/prompts/check.md`.
   - `test_role_errors` (parametrized: missing `description`; `agents/9bad.toml`; `agents/notes.txt`; `message_to = ["ghost"]`; `can_spawn = true` without `[spawn]`; `bundles = ["shell"]`; typo `descripton`) → a problem with `file == "agents/<stem>.toml"` (or the offending file) and the right key.
   - `test_role_tools_and_mcp`: a role with `[tools] python = ["json:dumps"]` and `[mcp.db] command = "x"` → recorded on the `RoleSpec`, with the MCP egress notice keyed under the role file.
   - `test_role_overrides`: `[instructions.override] subagent = { append = "Report in a table." }` → `RoleSpec.prompt_overrides.fragments["subagent"] == Override(append="Report in a table.")`.
