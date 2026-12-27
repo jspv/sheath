@@ -21,13 +21,14 @@ from .profiles import Profile, ProfileError, load_profile
 from .prompts import FRAGMENTS
 from .status import StatusEvent
 
-SUBCOMMANDS = ("init", "validate", "run", "schema", "lock")
+SUBCOMMANDS = ("init", "validate", "run", "schema", "lock", "test")
 
 _EPILOG = """\
 profile commands (a folder holding sheath.toml):
   sheath init <dir> [--name NAME] [--export-instructions]   create a starter profile
   sheath validate <dir>                                     check a profile offline
   sheath run <dir> "<task>" [-v] [--root R]                 run a task with a profile
+  sheath test <dir> [case ...] [--model M] [-j N] [--json]  run a profile's test cases
   sheath schema [--role]                                    print the JSON Schema
   sheath lock <dir> [--check [--static]|--diff|--probe]     pin a profile in sheath.lock
 """
@@ -298,6 +299,66 @@ def _cmd_run(argv: list[str], client) -> int:
     return _print_result(result)
 
 
+def _test_status_printer(verbose: bool) -> Callable[[StatusEvent], None] | None:
+    """``sheath test``'s status sink: with ``verbose``, each event but the lock check's (the
+    report carries those, once per case) as ``--verbose`` prints it, on stderr."""
+    if not verbose:
+        return None
+    printer = make_status_printer()
+
+    def on_status(event: StatusEvent) -> None:
+        if not is_lock_notice(event):
+            printer(event)
+
+    return on_status
+
+
+def _cmd_test(argv: list[str], client) -> int:
+    p = argparse.ArgumentParser(
+        prog="sheath test",
+        description="Run a profile's test cases (tests/<name>.toml). This runs the profile "
+                    "for real: its tools are imported, its MCP servers started and their side "
+                    "effects happen. Exit 0 if every case passes, 1 on a failed check, 2 on a "
+                    "run error.")
+    p.add_argument("dir")
+    p.add_argument("cases", nargs="*", help="Case names to run (default: all).")
+    p.add_argument("--model", default=None,
+                   help="Run the top agent on this model instead of the profile's.")
+    p.add_argument("-j", "--jobs", type=int, default=1, help="Cases to run at once.")
+    p.add_argument("--json", action="store_true", help="Print the report as JSON.")
+    p.add_argument("--root", default=None, help="Workspace root dir.")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="Print live tool status to stderr as the cases run.")
+    args = p.parse_args(argv)
+    from .profile_tests import test_profile
+    try:
+        profile = load_profile(args.dir)
+        for notice in profile.notices:
+            print(f"notice: {notice}", file=sys.stderr)
+        with warnings.catch_warnings():
+            # The report carries each case's lock check once; Python's own display of a
+            # SheathDriftWarning would print it a second time.
+            warnings.simplefilter("ignore", SheathDriftWarning)
+            report = test_profile(args.dir, args.cases or None,
+                                  model=args.model, jobs=args.jobs, root_dir=args.root,
+                                  on_status=_test_status_printer(args.verbose), _client=client)
+    except ProfileError as e:
+        return _print_problems(e)
+    except (ValueError, TypeError) as e:
+        print(f"error: {e}")
+        print("1 error(s)")
+        return 1
+    if not report.cases:
+        print(f"error: {args.dir} has no test cases. Fix: add tests/<name>.toml (a task and "
+              "[[check]] tables); see the profile tests section of docs/customizing.md.")
+        return 1
+    if args.json:
+        print(json.dumps(report.to_json(), indent=2))
+    else:
+        print(report.format(), end="")
+    return report.exit_code
+
+
 def _cmd_schema(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="sheath schema", description="Print a JSON Schema.")
     which = p.add_mutually_exclusive_group()
@@ -321,6 +382,8 @@ def run_cli(argv: list[str] | None = None, client=None) -> int:
             return _cmd_run(rest, client)
         if command == "lock":
             return _cmd_lock(rest)
+        if command == "test":
+            return _cmd_test(rest, client)
         return _cmd_schema(rest)
     args = build_parser().parse_args(argv)
     on_status = make_status_printer() if args.verbose else None

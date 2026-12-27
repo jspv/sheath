@@ -527,3 +527,26 @@ def test_a_plain_profile_run_still_warns(tmp_path):
         warnings.simplefilter("error", SheathDriftWarning)
         with pytest.raises(SheathDriftWarning, match="differs from"):
             Sheath.from_profile(d).solve("go")
+
+
+# --- the report's lock block; model= with host values --------------------------------------------
+
+def test_the_report_labels_the_lock_block_lock():
+    case = CaseResult(name="c", passed=True, checks=(), final_text="a", tools_used=(),
+                      drift="not locked: extra tool", workspace=None, error=None, seconds=0.0)
+    report = ProfileTestReport(profile="p", model_override=None, cases=(case,))
+    text_ = report.format()
+    assert "  lock: not locked: extra tool" in text_
+    assert "drift:" not in text_
+    assert report.to_json()["cases"][0]["drift"] == "not locked: extra tool"
+
+
+@pytest.mark.parametrize("keyword", ["client", "config", "subagents"])
+def test_model_with_a_host_value_is_refused_before_any_case_runs(tmp_path, keyword):
+    d = _profile(tmp_path, {"a": _case("alpha", 'answer_contains = "x"')})
+    client = ByTask({"alpha": [text("x")]})
+    with pytest.raises(ValueError, match=keyword):
+        test_profile(d, model="other", **{keyword: object()})
+    with pytest.raises(ValueError, match=keyword):
+        asyncio.run(atest_profile(d, model="other", **{keyword: object()}))
+    assert client.requests == {}

@@ -349,8 +349,10 @@ def evaluate(check: Check, run: RunRecord) -> CheckResult:
 @dataclass(frozen=True)
 class CaseResult:
     """One case's run. ``passed`` is false when ``error`` is set (a run error, a timeout or an
-    exception), whatever the checks say. ``drift`` is the lock check's report for the run
-    (drift, the ``not locked`` line, the no-lock notice), or ``None``: it never fails a case.
+    exception), whatever the checks say. ``drift`` holds every notice the lock check gave for
+    the run, not only drift (the drift report, the ``not locked`` line, the no-lock notice, a
+    check that could not run), or ``None``; the text report labels it ``lock:``. It never
+    fails a case.
     ``workspace`` is the kept workspace, or ``None`` when none was made."""
 
     name: str
@@ -382,7 +384,7 @@ class ProfileTestReport:
 
     def format(self) -> str:
         """The text report: a summary, then per case each check's pass or fail, the answer,
-        the tools used, the drift report and the kept workspace."""
+        the tools used, the lock check's report and the kept workspace."""
         errors = sum(c.error is not None for c in self.cases)
         passed = sum(c.passed for c in self.cases)
         failed = len(self.cases) - passed - errors
@@ -405,7 +407,7 @@ class ProfileTestReport:
             lines.append(_indented("answer: ", case.final_text or "(none)"))
             lines.append(f"  tools: {_tools_line(case.tools_used)}")
             if case.drift:
-                lines.append(_indented("drift: ", case.drift))
+                lines.append(_indented("lock: ", case.drift))
             lines.append(f"  workspace: {case.workspace if case.workspace else '(none)'}")
         return "\n".join(lines) + "\n"
 
@@ -616,6 +618,7 @@ async def atest_profile(path: str | os.PathLike | Profile, cases: Sequence[str] 
                         *, model: str | None = None, jobs: int = 1,
                         root_dir: str | os.PathLike | None = None,
                         on_status: Callable[[StatusEvent], None] | None = None,
+                        _client: Any = None,
                         **sheath_kwargs: Any) -> ProfileTestReport:
     """Run the profile's test cases (``tests/<name>.toml``; only those named in ``cases``, if
     given) and judge each by its checks. The async twin of ``test_profile``."""
@@ -626,6 +629,15 @@ async def atest_profile(path: str | os.PathLike | Profile, cases: Sequence[str] 
 
     if isinstance(jobs, bool) or not isinstance(jobs, int) or jobs < 1:
         raise ValueError(f"jobs must be an integer >= 1, got {jobs!r}")
+    if model is not None:
+        # model= replaces the top agent's model in the profile; a host client, config or
+        # subagents decide the model themselves, so the override would silently not apply.
+        clash = [k for k in ("client", "config", "subagents") if k in sheath_kwargs]
+        if clash:
+            raise ValueError(f"model= does not combine with {clash[0]}=: the {clash[0]} you "
+                             "passed decides the model, so the override would not apply")
+    if _client is not None:
+        sheath_kwargs = {**sheath_kwargs, "client": _client}   # the CLI's injected test client
     if isinstance(cases, str):
         cases = [cases]
     if isinstance(path, Profile):
@@ -657,6 +669,7 @@ def test_profile(path: str | os.PathLike | Profile, cases: Sequence[str] | None 
                  model: str | None = None, jobs: int = 1,
                  root_dir: str | os.PathLike | None = None,
                  on_status: Callable[[StatusEvent], None] | None = None,
+                 _client: Any = None,
                  **sheath_kwargs: Any) -> ProfileTestReport:
     """Run the test cases of the profile at ``path`` (a folder, or a loaded ``Profile``), or
     only those named in ``cases``, and return a ``ProfileTestReport``.
@@ -672,17 +685,19 @@ def test_profile(path: str | os.PathLike | Profile, cases: Sequence[str] | None 
 
     The tools each agent called are recorded by middleware the lock check does not count as a
     host addition. Drift against ``sheath.lock`` is reported in each case's ``drift`` and
-    never fails it; it is not given as a ``SheathDriftWarning``, so a warnings filter that
+    never fails it (the text report labels it ``lock:``); it is not given as a ``SheathDriftWarning``, so a warnings filter that
     makes that an error does not stop the run. ``model`` replaces the top agent's model for the run (roles keep the
     model they had); the lock check then reports the change as drift, and the report says
     the model was overridden. ``on_status`` receives every case's status events.
 
     Raises ``ProfileError`` when the profile or a case cannot be loaded, and ``ValueError``
-    for ``jobs`` below 1. Sync: from async code use ``atest_profile``."""
+    for ``jobs`` below 1 or for ``model`` combined with ``client``, ``config`` or ``subagents``
+    (checked before any case runs). Sync: from async code use ``atest_profile``."""
     import asyncio
 
     return asyncio.run(atest_profile(path, cases, model=model, jobs=jobs, root_dir=root_dir,
-                                     on_status=on_status, **sheath_kwargs))
+                                     on_status=on_status, _client=_client,
+                                     **sheath_kwargs))
 
 
 # pytest collects a test_* function a host's test module imports; these are not tests.
