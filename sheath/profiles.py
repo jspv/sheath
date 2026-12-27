@@ -373,6 +373,8 @@ class _Loader(_Checker):
                 self.problem("", "is empty; appending nothing does nothing.",
                              "write the text, or delete the file.", file=rel)
                 continue
+            if not append and not text.strip():
+                text = ""   # an empty replacement blanks the fragment
             found.append((name, rel, Override(append=text) if append else Override(replace=text)))
         return found
 

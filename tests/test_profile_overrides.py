@@ -231,3 +231,23 @@ def test_parse_overrides_names_the_given_file():
                                                    "instructions.override.core")]
     assert overrides.fragments["core"] == Override(append="y")
     assert parse_overrides(None, None, file="x.toml") == (None, [], [])
+
+
+@pytest.mark.parametrize("text", ["  \n", "\t\n", " \n\n"])
+def test_whitespace_only_replace_file_blanks_the_fragment(tmp_path, text):
+    p = _load(tmp_path, files={"instructions/bundle.web.md": text})
+    assert p.prompt_overrides.fragments["bundle.web"] == Override(replace="")
+
+
+@pytest.mark.parametrize("top, tail, key", [
+    ('instructions = "x"\n', "", "instructions"),
+    ("tool_descriptions = 3\n", "", "tool_descriptions"),
+    ("", "[instructions]\noverride = 5\n", "instructions.override"),
+])
+def test_malformed_top_level_shapes_report_once_with_file_problems(tmp_path, top, tail, key):
+    toml = f"format = 1\n{top}" + BASE.removeprefix("format = 1\n") + tail
+    folder = write_profile(tmp_path, toml, {"instructions/bundle.shell.md": "x\n"})
+    with pytest.raises(ProfileError) as info:
+        load_profile(folder)
+    assert sorted((p.file, p.key) for p in info.value.problems) == sorted([
+        ("sheath.toml", key), ("instructions/bundle.shell.md", "")])
