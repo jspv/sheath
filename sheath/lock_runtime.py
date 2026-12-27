@@ -144,9 +144,13 @@ class LockCheck:
     """The lock check of one ``Sheath``. Building it never raises: a lock that cannot be
     read, or a capture that fails, becomes the check-failure line, given once."""
 
-    def __init__(self, profile: Any, folder: str, host: Mapping[str, Any]) -> None:
+    def __init__(self, profile: Any, folder: str, host: Mapping[str, Any], *,
+                 warn: bool = True) -> None:
         self.profile = profile
         self.folder = folder
+        # False (the profile test runner's): drift is given as the status event only, never
+        # as a SheathDriftWarning, so a host's warnings filter cannot turn it into an error.
+        self.warn = warn
         self.delivering = _delivering(profile)
         self.not_locked = host_additions(host, deliver=bool(self.delivering))
         self.tools_replaced = "tools" in host
@@ -399,7 +403,7 @@ class _ConversationCheck:
             if not text:
                 return
             self.emit(text)
-            if report.has_drift:
+            if report.has_drift and self.check.warn:
                 warnings.warn(text, SheathDriftWarning, stacklevel=2)
         except SheathDriftWarning:
             raise

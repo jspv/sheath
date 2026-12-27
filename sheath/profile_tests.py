@@ -562,8 +562,11 @@ async def _run_case(case: Case, profile: Profile, folder: str | None, *,
     sheath = None
     conv_id = _conversation_id(case)
     try:
+        # _lock_warn=False: drift is reported (the status event), never raised, whatever the
+        # host's warnings filter says.
         sheath = Sheath.from_profile(profile, root_dir=root_dir, _lock_folder=folder,
-                                     _observe=recorder.middleware, on_status=sink,
+                                     _lock_warn=False, _observe=recorder.middleware,
+                                     on_status=sink,
                                      **sheath_kwargs)
         workspace = _conv_root(sheath.config, conv_id)
         conv = await _open(sheath, conv_id)
@@ -669,7 +672,8 @@ def test_profile(path: str | os.PathLike | Profile, cases: Sequence[str] | None 
 
     The tools each agent called are recorded by middleware the lock check does not count as a
     host addition. Drift against ``sheath.lock`` is reported in each case's ``drift`` and
-    never fails it. ``model`` replaces the top agent's model for the run (roles keep the
+    never fails it; it is not given as a ``SheathDriftWarning``, so a warnings filter that
+    makes that an error does not stop the run. ``model`` replaces the top agent's model for the run (roles keep the
     model they had); the lock check then reports the change as drift, and the report says
     the model was overridden. ``on_status`` receives every case's status events.
 

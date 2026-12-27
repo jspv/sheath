@@ -159,7 +159,7 @@ class Sheath:
     @classmethod
     def from_profile(cls, profile: Profile | str | os.PathLike, *,
                      root_dir: str | os.PathLike | None = None, _lock_check: bool = True,
-                     _lock_folder: str | None = None,
+                     _lock_folder: str | None = None, _lock_warn: bool = True,
                      _observe: Callable[[str], list] | None = None, **kwargs: Any) -> Sheath:
         """Build a Sheath from a profile folder (loaded with ``load_profile``) or a loaded
         ``Profile``. This imports the tool and client-factory references the profile names.
@@ -187,7 +187,9 @@ class Sheath:
         raised once the turn ends. The keywords given here, and a call's own overrides, are
         not locked and never drift: they are named in a ``not locked: ...`` line and what they
         replace is left out of the comparison. ``_lock_check=False`` (the lock capture's) turns the check off;
-        ``_lock_folder`` is the folder as the reports name it (default: as given).
+        ``_lock_folder`` is the folder as the reports name it (default: as given);
+        ``_lock_warn=False`` (the profile test runner's) gives drift as the status event only,
+        never as a ``SheathDriftWarning``, so no warnings filter can make it abort the run.
 
         ``_observe`` (the profile test runner's tool recorder) is called with each agent's path
         (``""`` for the top agent) and returns middleware that only watches. The top agent's
@@ -214,7 +216,7 @@ class Sheath:
         if _lock_check:
             from .lock_runtime import LockCheck
 
-            check = LockCheck(profile, folder or str(profile.root), kwargs)
+            check = LockCheck(profile, folder or str(profile.root), kwargs, warn=_lock_warn)
             built = check.tag(built)
         merged = {**built, **kwargs}
         agent_kwargs = _merge_agent_kwargs(built.get("agent_kwargs") or {},

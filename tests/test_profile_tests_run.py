@@ -487,3 +487,43 @@ def test_format_shows_an_error(tmp_path):
     out = report.format()
     assert "the model is down" in out
     assert "ERROR" in out
+
+
+def test_escalated_drift_warning_still_only_reports(tmp_path):
+    """A host that makes SheathDriftWarning an error (pytest's filterwarnings = ["error"])
+    still gets drift reported, never failed: the runner's runs give no warning at all."""
+    import warnings
+
+    from sheath import SheathDriftWarning
+
+    d = _profile(tmp_path, {"hi": _case("say hi", 'answer_contains = "ok"')},
+                 toml=FACTORY_BASE)
+    lock_profile(d)
+    (d / "instructions.md").write_text("Be brief.\nAnd polite.\n", encoding="utf-8")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", SheathDriftWarning)
+        drifted = test_profile(d, root_dir=tmp_path / "ws")
+        overridden = test_profile(d, model="m2", root_dir=tmp_path / "ws2")
+    for report in (drifted, overridden):
+        (case,) = report.cases
+        assert case.error is None, case.error
+        assert case.passed
+        assert case.drift is not None and case.drift.startswith(DRIFT_HEADER)
+        assert report.exit_code == 0
+    assert "prompt" in drifted.cases[0].drift
+    assert "model m1 -> m2" in overridden.cases[0].drift
+
+
+def test_a_plain_profile_run_still_warns(tmp_path):
+    """Only the runner opts out: a Sheath built from the profile as usual still warns."""
+    import warnings
+
+    from sheath import Sheath, SheathDriftWarning
+
+    d = _profile(tmp_path, {}, toml=FACTORY_BASE)
+    lock_profile(d)
+    (d / "instructions.md").write_text("Be brief.\nAnd polite.\n", encoding="utf-8")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", SheathDriftWarning)
+        with pytest.raises(SheathDriftWarning, match="differs from"):
+            Sheath.from_profile(d).solve("go")
