@@ -2,8 +2,8 @@
 
 Runs in the host on tool and MCP data, and in the sandbox (this directory is on sys.path, so
 it is imported as top-level ``_normalize``). Hence: no sheath imports, only the standard
-library at module level, and pandas/NumPy/Pydantic are used only if something else already
-imported them. The input is untrusted: every call into its own methods may raise or lie.
+library at module level, and pandas/NumPy/Pydantic/the agent framework are used only if something else
+already imported them. The input is untrusted: every call into its own methods may raise or lie.
 """
 
 from __future__ import annotations
@@ -37,6 +37,8 @@ _KEY_REFUSED = "it has a dict key that can't be written safely"
 _SUBCLASS_NOTE = "Pydantic models: fields declared only by a subclass are left out"
 _MAX_INT_BITS = 10_000  # beyond this, int -> decimal text raises (in json.dumps too)
 _FRAME_NOTE = "frame stored as JSON; rebuild it with pd.DataFrame(**load(id))"
+# What the agent framework leaves out when it sends a Content to a model: data for the host.
+_HOST_ONLY = ("additional_properties", "raw_representation")
 _UNHANDLED = object()
 _MAPPINGS = (dict, types.MappingProxyType, collections.UserDict, collections.ChainMap)
 _SCALARS = (type(None), int, float, complex, str, bytes, Decimal, uuid.UUID, PurePath,
@@ -122,8 +124,8 @@ class _Walk:
         self.notes: dict[str, None] = {}  # ordered set
         self.top_kind: str | None = None  # set if the top value went to to_dict/.text/str
         self.truncations = 0  # depth markers written, to spot cut-off values
-        # What Pydantic couldn't write, by the token that stands for it in the dump; and the
-        # tokens by id(object).
+        # What Pydantic couldn't write (or a framework object held), by the token that stands for
+        # it in the dump; and the tokens by id(object).
         self.tokens: dict[str, Any] = {}
         self.issued: dict[int, str] = {}
         self.new_token = map(f"<{uuid.uuid4().hex}-{{}}>".format, itertools.count()).__next__
@@ -270,6 +272,11 @@ class _Walk:
             return base64.b64encode(bytes(obj)).decode("ascii")
         if _is_model(obj):
             return self.convert(self.dump(obj), depth + 1)
+        if _is_framework(obj):
+            if depth == 0:
+                self.top_kind = "json"
+            self.count(2)
+            return self.convert(self.framework_dict(obj), depth + 1)
         try:
             shape, data = _expand(obj, self.max_bytes)
         except (TooLarge, Unconvertible):
@@ -410,6 +417,61 @@ class _Walk:
 
         return form(key)
 
+    def token(self, obj: Any) -> str:
+        """Text that stands for ``obj`` until the walk meets it and converts ``obj`` itself."""
+        token = self.issued.get(id(obj))
+        if token is None:
+            token = self.issued[id(obj)] = self.new_token()
+            self.tokens[token] = obj
+        return token
+
+    def framework_dict(self, obj: Any) -> Any:
+        """An agent framework object as its to_dict() writes it, without the host-only fields.
+
+        to_dict(exclude=...) does not reach every object nested inside, so to_dict() runs on a
+        stand-in whose nested objects are tokens; the walk then converts each of those here.
+        """
+        name = _type_name(obj)
+        try:
+            try:
+                data = _framework_dump(self.stand_in(obj))
+            except Exception:  # its to_dict() needs the real parts
+                data = _without_host_only(_framework_dump(obj))
+        except Exception as e:  # not str(obj): it may show what to_dict() would have left out
+            self.notes[f"{name} could not be written as JSON; may be incomplete"] = None
+            return f"[{name} could not be written as JSON: {type(e).__name__}]"
+        self.notes[f"stored as JSON from {name}; may be incomplete"] = None
+        return data
+
+    def stand_in(self, obj: Any) -> Any:
+        swapped: dict[int, Any] = {}  # by id, so a container that holds itself ends
+
+        def swap(value: Any) -> Any:
+            if type(value) in (list, tuple, dict):
+                if id(value) not in swapped:
+                    if type(value) is dict:
+                        new = swapped[id(value)] = {}
+                        new.update((k, swap(v)) for k, v in value.items())
+                    else:
+                        new = swapped[id(value)] = []
+                        new.extend(map(swap, value))
+                return swapped[id(value)]
+            if _is_framework(value) or _is_model(value) or (
+                    dataclasses.is_dataclass(value) and not isinstance(value, type)):
+                return self.token(value)
+            return value
+
+        fields = dict(vars(obj))
+        if "additional_properties" in fields:
+            fields["additional_properties"] = {}  # some to_dict() methods merge it in
+        if "raw_representation" in fields:
+            fields["raw_representation"] = None
+        if "annotations" in fields:  # plain dicts with host-only entries of their own
+            fields["annotations"] = _without_host_only(fields["annotations"])
+        copy = object.__new__(type(obj))
+        vars(copy).update({name: swap(value) for name, value in fields.items()})
+        return copy
+
     def dump(self, obj: Any) -> Any:
         """A model as Pydantic writes it, or a placeholder saying why it can't be.
 
@@ -417,17 +479,10 @@ class _Walk:
         leaves a token. The walk converts the object where it meets the token, so one set of
         limits, active objects and results covers everything.
         """
-        def fallback(unknown: Any) -> str:
-            token = self.issued.get(id(unknown))
-            if token is None:
-                token = self.issued[id(unknown)] = self.new_token()
-                self.tokens[token] = unknown
-            return token
-
         name, read = _type_name(obj), self.read
         try:
             self.scan(obj, 0, set())
-            data = _call_dump(obj, fallback)
+            data = _call_dump(obj, self.token)
         except TooLarge:
             raise
         except Exception as e:  # never the message: it can quote values
@@ -561,6 +616,29 @@ def _is_model(obj: Any) -> bool:
         return True
     return (dataclasses.is_dataclass(obj) and not isinstance(obj, type)
             and hasattr(type(obj), "__pydantic_serializer__"))
+
+
+def _is_framework(obj: Any) -> bool:
+    """An agent framework object (or a subclass of one) that serializes itself."""
+    if "agent_framework" not in sys.modules or not callable(getattr(type(obj), "to_dict", None)):
+        return False
+    return any(str(cls.__module__).startswith("agent_framework") for cls in type(obj).__mro__)
+
+
+def _framework_dump(obj: Any) -> Any:
+    try:
+        return obj.to_dict(exclude=set(_HOST_ONLY))
+    except TypeError:  # some take no options
+        return obj.to_dict()
+
+
+def _without_host_only(data: Any) -> Any:
+    """Serialized data without the host-only fields, by name, at any depth."""
+    if isinstance(data, dict):
+        return {k: _without_host_only(v) for k, v in data.items() if k not in _HOST_ONLY}
+    if isinstance(data, (list, tuple)):
+        return [_without_host_only(item) for item in data]
+    return data
 
 
 def _call_dump(obj: Any, fallback: Any) -> Any:

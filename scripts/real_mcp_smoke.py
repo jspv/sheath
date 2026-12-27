@@ -2,7 +2,7 @@
 
 Connects the sheath, via its normal public API, to a real stdio MCP server
 (the local msgraph-email-calendar-mcp) and runs an agent task that pulls a
-sizeable payload. We instrument sheath.spill._maybe_spill to record exactly
+sizeable payload. We instrument sheath.spill.make_spill_parser to record exactly
 what type/size MAF hands our result_parser for a real MCP return -- the open
 question the gate exists to answer -- and report whether anything spilled.
 """
@@ -10,6 +10,7 @@ question the gate exists to answer -- and report whether anything spilled.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 
@@ -29,32 +30,41 @@ MSGRAPH_DIR = (
 
 # --- instrument the spill decision point to observe real MCP returns ----------
 seen: list[dict] = []
-_orig = spill._maybe_spill
+_orig = spill.make_spill_parser
 
 
-def _spy(session, tool_name, result):
-    import json
+def _spying_parser(session, tool_name):
+    parse = _orig(session, tool_name)
 
-    size = None
+    def spy(result, **kwargs):
+        size = None
+        try:
+            if isinstance(result, (bytes, bytearray, str)):
+                size = len(result)
+            elif isinstance(result, (dict, list)):
+                size = len(json.dumps(result, default=str).encode())
+        except Exception:
+            size = "?"
+        out = parse(result, **kwargs)
+        seen.append({
+            "tool": tool_name,
+            "raw_type": type(result).__name__,
+            "approx_size": size,
+            "spilled": any(_is_handle_summary(session, c.text) for c in out),
+        })
+        return out
+
+    return spy
+
+
+def _is_handle_summary(session, text) -> bool:
     try:
-        if isinstance(result, (bytes, bytearray, str)):
-            size = len(result if isinstance(result, str) else result)
-        elif isinstance(result, (dict, list)):
-            size = len(json.dumps(result, default=str).encode())
-    except Exception:
-        size = "?"
-    out = _orig(session, tool_name, result)
-    spilled = spill._is_handle_summary(out)
-    seen.append({
-        "tool": tool_name,
-        "raw_type": type(result).__name__,
-        "approx_size": size,
-        "spilled": spilled,
-    })
-    return out
+        return json.loads(text) in session.handles.values()
+    except (TypeError, ValueError):
+        return False
 
 
-spill._maybe_spill = _spy
+spill.make_spill_parser = _spying_parser
 
 
 async def main() -> None:

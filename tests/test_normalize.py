@@ -1639,3 +1639,135 @@ def test_an_endless_generator_of_unwritable_models_is_capped(bad):
         shared = [0] * 50_000
         obj = (M(x=[shared, {bad}]) for _ in itertools.count())
     """) == "TooLarge 1000000"
+
+
+# --- framework objects: what the framework hides from the model stays hidden ------------------
+
+SECRET = "s3cr3t-value"
+
+
+def _framework_objects():
+    import agent_framework as af
+
+    hidden = {"additional_properties": {"k": SECRET}, "raw_representation": {"raw": SECRET}}
+    text = af.Content.from_text("visible", **hidden)
+    text.annotations = [{"type": "citation", "title": "cited", **hidden}]
+    nested = af.Content.from_function_result("c1", result=[text], **hidden)
+    outputs = af.Content("code_interpreter_tool_result", outputs=[{"deep": [text]}], **hidden)
+    message = af.Message(role="user", contents=[nested, text], **hidden)
+    return {
+        "content": text,
+        "content_in_content": nested,
+        "content_in_a_dict_in_content": outputs,
+        "message": message,
+        "chat_response": af.ChatResponse(messages=[message], **hidden),
+        "agent_response": af.AgentResponse(messages=[message], **hidden),
+        "update": af.AgentResponseUpdate(contents=[nested], **hidden),
+        "chat_update": af.ChatResponseUpdate(contents=[nested], **hidden),
+    }
+
+
+@dataclasses.dataclass
+class Holding:
+    item: Any
+    pad: str = ""
+
+
+class AnyModel(pydantic.BaseModel):
+    item: Any
+    pad: str = ""
+
+
+FRAMEWORK_WRAPPERS = {
+    "alone": lambda item, pad: Holding(item, pad).item,
+    "dict": lambda item, pad: {"a": {"b": item}, "pad": pad},
+    "mixed_list": lambda item, pad: [1, {"x": item}, [item, Point(1, 2)], pad],
+    "dataclass": lambda item, pad: Holding(item, pad),
+    "model": lambda item, pad: AnyModel(item=item, pad=pad),
+    "model_in_dataclass": lambda item, pad: Holding(AnyModel(item=[item]), pad),
+    "to_dict": lambda item, pad: {"o": Linked([item]), "pad": pad},
+    "frame": lambda item, pad: pd.DataFrame({"c": pd.Series([item, pad], dtype=object)}),
+    "generator": lambda item, pad: (x for x in [item, pad]),
+}
+
+
+@pytest.mark.parametrize("pad", ["", "p" * 20_000], ids=["small", "spilled"])
+@pytest.mark.parametrize("wrap", FRAMEWORK_WRAPPERS.values(), ids=FRAMEWORK_WRAPPERS.keys())
+@pytest.mark.parametrize("name", _framework_objects())
+def test_hidden_framework_fields_reach_neither_the_model_nor_a_handle(tmp_path, name, wrap, pad):
+    from sheath import Session, SheathConfig
+    from sheath.spill import make_spill_parser
+
+    if wrap is FRAMEWORK_WRAPPERS["alone"]:
+        n = normalize(_framework_objects()[name])  # the framework itself sends a lone Content
+        assert "visible" in json.dumps(n.value) and SECRET not in json.dumps(n.value)
+        return
+    sess = Session.create(SheathConfig(root_dir=tmp_path / "r"))
+    out = make_spill_parser(sess, "t")(wrap(_framework_objects()[name], pad))
+    seen = "".join(c.text for c in out)
+    stored = "".join(p.read_text() for p in (sess.root / "handles").iterdir())
+    assert "visible" in seen + stored
+    assert SECRET not in seen + stored
+    assert "additional_properties" not in seen + stored
+    if pad:
+        assert sess.handles
+
+
+def test_a_framework_object_keeps_the_rest_of_its_fields():
+    import agent_framework as af
+
+    call = af.Content.from_function_call(
+        "c1", "f", arguments={"additional_properties": "the caller's own data"})
+    message = af.Message(role="assistant", contents=[call], message_id="m1")
+    n = normalize({"m": message})
+    assert n.value == {"m": {"type": "message", "role": "assistant", "message_id": "m1", "contents": [
+        {"type": "function_call", "call_id": "c1", "name": "f", "hosted": False,
+         "arguments": {"additional_properties": "the caller's own data"}}]}}
+    # The framework's own mask for host-only error detail still applies.
+    failed = af.Content.from_function_result("c1", result="r", exception=SECRET)
+    assert SECRET not in json.dumps(normalize([failed]).value)
+
+
+def test_a_framework_type_whose_to_dict_needs_its_parts():
+    """ToolApprovalState calls to_dict() on its parts itself, so nothing can stand in for them."""
+    import agent_framework as af
+    from agent_framework._harness._tool_approval import ToolApprovalRule, ToolApprovalState
+
+    asked = af.Content.from_text("visible", additional_properties={"k": SECRET})
+    state = ToolApprovalState(rules=[ToolApprovalRule("f")], queued_approval_requests=[asked])
+    written = json.dumps(normalize({"s": state}).value)
+    assert '"tool_name": "f"' in written and "visible" in written and SECRET not in written
+
+
+def test_a_framework_object_that_cannot_be_written_is_a_placeholder():
+    import agent_framework as af
+
+    class Broken(af.Message):
+        def to_dict(self, **kwargs):
+            raise RuntimeError(SECRET)
+
+        def __str__(self):
+            return SECRET
+
+    n = normalize([Broken(role="user", contents=["x"]), "kept"])
+    assert n.value == ["[Broken could not be written as JSON: RuntimeError]", "kept"]
+    assert n.note == "Broken could not be written as JSON; may be incomplete"
+
+
+def test_shared_framework_objects_do_not_run_away():
+    import agent_framework as af
+
+    item = af.Content.from_text("x" * 100)
+    for _ in range(60):
+        item = af.Content("code_interpreter_tool_result", outputs=[item, item])
+    with pytest.raises(TooLarge):
+        normalize([item], max_bytes=100_000)
+
+
+def test_a_framework_cycle_is_marked():
+    import agent_framework as af
+
+    item = af.Content("code_interpreter_tool_result", outputs=[])
+    item.outputs.append(item)
+    n = normalize([item])
+    assert "<circular reference>" in json.dumps(n.value)
