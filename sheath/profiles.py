@@ -98,6 +98,28 @@ class McpSpec:
 
 
 @dataclass(frozen=True)
+class RoleSpec:
+    """One sub-agent role from ``agents/<name>.toml``. It inherits nothing from the top agent:
+    an absent ``[behaviors]`` or override table is ``None``."""
+
+    description: str
+    instructions: str | None = None
+    bundles: tuple[str, ...] | None = None
+    tools: tuple[str, ...] = ()
+    mcp: Mapping[str, McpSpec] = field(default_factory=lambda: MappingProxyType({}))
+    model: str | None = None
+    max_round_trips: int | None = None
+    can_spawn: bool = False
+    message_to: tuple[str, ...] = ()
+    write_to: tuple[str, ...] = ()
+    behaviors: Behaviors | None = None
+    prompt_overrides: PromptOverrides | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "mcp", _frozen_map(self.mcp))
+
+
+@dataclass(frozen=True)
 class Profile:
     """A loaded profile folder. Inspect or adjust it (``dataclasses.replace``) before building."""
 
@@ -112,7 +134,7 @@ class Profile:
     prompt_overrides: PromptOverrides | None
     tools: tuple[str, ...]
     mcp: Mapping[str, McpSpec]
-    subagents: Mapping[str, RoleSpec]    # noqa: F821  (defined with sub-agent roles)
+    subagents: Mapping[str, RoleSpec]
     spawn: SpawnPolicy | None
     notices: tuple[Problem, ...]
 
@@ -204,6 +226,31 @@ PROFILE_DOCUMENT = Table(doc="A sheath profile (sheath.toml).", keys={
                        doc="SpawnPolicy fields: bounds on sub-agents the model creates; omit the "
                            "table for no spawning.",
                        keys=_dataclass_keys(SpawnPolicy))),
+})
+
+_ROLE_NAME = r"[A-Za-z][A-Za-z0-9_-]{0,63}"
+_ROLE_NAME_HINT = "a letter, then up to 63 letters, digits, _ or -"
+_TOP = PROFILE_DOCUMENT.keys
+
+ROLE_DOCUMENT = Table(doc="A sub-agent role (agents/<name>.toml).", keys={
+    "description": Key(str, required=True,
+                       doc="What the role is for; the parent model sees this when choosing."),
+    "prompt": Key(str, doc="The role's prompt: a Markdown file, relative to the profile folder "
+                           "(default agents/<name>.md when it exists)."),
+    "bundles": Key(tuple[Literal[tuple(BUNDLE_TOOL_NAMES)], ...], nonempty=True,
+                   doc="The tool bundles the role gets; omit to use the parent's."),
+    "model": Key(str, doc="The model the role runs on; omit to use the profile's."),
+    "max_round_trips": Key(int, doc="Tool-loop budget per task."),
+    "can_spawn": Key(bool, default=False,
+                     doc="Give the role spawn_subagent (needs a [spawn] table in sheath.toml)."),
+    "message_to": Key(tuple[str, ...], pattern=_ROLE_NAME, pattern_hint=_ROLE_NAME_HINT,
+                      doc="Other roles it may message."),
+    "write_to": Key(tuple[str, ...], doc="Workspace paths it may write besides its folder."),
+    "behaviors": _TOP["behaviors"],
+    "instructions": _TOP["instructions"],
+    "tool_descriptions": _TOP["tool_descriptions"],
+    "tools": _TOP["tools"],
+    "mcp": _TOP["mcp"],
 })
 
 # The top-level tables of sheath.toml, by name (a view of PROFILE_DOCUMENT).
@@ -559,6 +606,27 @@ class _Loader(_Checker):
                          "correct the syntax at that line and column.")
             return None
 
+    def read_toml(self, path: Path, rel: str) -> dict[str, Any] | None:
+        """Parse a TOML file found in the folder; a link out of the folder is never read."""
+        try:
+            resolved = safe_path(self.root, rel)
+        except PathEscapesRootError:
+            self.problem("", "resolves outside the profile folder; it was not read.",
+                         "replace the link with the file itself.", file=rel)
+            return None
+        if not resolved.is_file():
+            self.problem("", "is not a file.", "make it a regular file.", file=rel)
+            return None
+        text = self.read_text(resolved)
+        if text is None:
+            return None
+        try:
+            return tomllib.loads(text)
+        except tomllib.TOMLDecodeError as e:
+            self.problem("", f"is not valid TOML: {_sentence(str(e))}",
+                         "correct the syntax at that line and column.", file=rel)
+            return None
+
     def markdown(self, rel: str, *, key: str, explicit: bool,
                  file: str = PROFILE_FILE) -> str | None:
         """The text of the Markdown file ``rel`` (from the folder), trailing newlines stripped.
@@ -633,6 +701,114 @@ class _Loader(_Checker):
                 text = ""   # an empty replacement blanks the fragment
             found.append((name, rel, Override(append=text) if append else Override(replace=text)))
         return found
+
+    # -- sub-agent roles --
+
+    def scan_roles(self) -> dict[str, tuple[str, Path]]:
+        """The role files in ``agents/``: ``{name: (relative path, path)}``. Anything that is
+        not ``<name>.toml`` (or the ``<name>.md`` of one) is a problem."""
+        folder = self.root / "agents"
+        if folder.exists() and not folder.is_dir():
+            self.problem("", "is not a folder.", "make agents a folder of role files, or "
+                         "remove it.", file="agents")
+            return {}
+        if not folder.is_dir():
+            return {}
+        entries = sorted(folder.iterdir(), key=lambda e: e.name)
+        stems = {e.name[:-len(".toml")] for e in entries if e.name.endswith(".toml")}
+        roles: dict[str, tuple[str, Path]] = {}
+        folded: dict[str, str] = {}
+        for entry in entries:
+            rel = self.rel(entry)
+            if entry.is_dir():
+                self.problem("", "is a folder; agents/ holds only role files.",
+                             "remove it, or move its files up into agents/.", file=rel)
+            elif entry.suffix == ".toml":
+                name = entry.name[:-len(".toml")]
+                if not re.fullmatch(_ROLE_NAME, name):
+                    self.problem("", f"{json.dumps(name)} is not a valid role name.",
+                                 f"rename the file: the name is {_ROLE_NAME_HINT}.", file=rel)
+                elif name.lower() in folded:
+                    self.problem("", f"has the same name as agents/{folded[name.lower()]}.toml "
+                                 "ignoring case.", "rename one of them.", file=rel)
+                else:
+                    folded[name.lower()] = name
+                    roles[name] = (rel, entry)
+            elif entry.suffix == ".md" and entry.name[:-len(".md")] in stems:
+                continue   # the prompt of a role
+            elif entry.suffix == ".md":
+                self.problem("", "is a prompt with no role: there is no agents/"
+                             f"{entry.name[:-len('.md')]}.toml.",
+                             "create the .toml, or remove the file.", file=rel)
+            else:
+                self.problem("", "is not a role file.",
+                             "name roles <name>.toml, with an optional <name>.md prompt, or "
+                             "remove the file.", file=rel)
+        return roles
+
+    def load_role(self, name: str, rel: str, path: Path, names: set[str]
+                  ) -> RoleSpec | None:
+        before = len(self.problems)
+        doc = self.read_toml(path, rel)
+        if doc is None:
+            return None
+        values = self.check_document(doc, ROLE_DOCUMENT, file=rel)
+
+        def problem(key: str, message: str, fix: str) -> None:
+            self.problem(key, message, fix, file=rel)
+
+        instructions = None
+        if "prompt" in values or "prompt" not in doc:
+            instructions = self.markdown(values.get("prompt", f"agents/{name}.md"),
+                                         key="prompt", explicit="prompt" in doc, file=rel)
+        for i, target in enumerate(values.get("message_to", ())):
+            if target == name:
+                problem(f"message_to[{i}]", "is the role itself.", "name another role.")
+            elif target not in names:
+                known = ", ".join(sorted(names - {name})) or "none"
+                problem(f"message_to[{i}]", f"{json.dumps(target)} is not a role of this "
+                        f"profile.", f"name a role defined in agents/ (others here: {known}).")
+        if values.get("can_spawn") and "spawn" not in self.raw:
+            problem("can_spawn", "is true, but sheath.toml has no [spawn] table.",
+                    "add a [spawn] table to sheath.toml, or set can_spawn = false.")
+        if values.get("max_round_trips", 1) < 1:
+            problem("max_round_trips", "must be at least 1.", "set a positive number.")
+
+        ov = values.get("instructions", {}).get("override")
+        overrides, found, notices = parse_overrides(ov, values.get("tool_descriptions"),
+                                                    file=rel)
+        self.problems.extend(found)
+        self.notices.extend(notices)
+        refs, servers, found, notices = parse_tools_and_mcp(
+            values.get("tools"), values.get("mcp"), root=self.root, file=rel)
+        self.problems.extend(found)
+        self.notices.extend(notices)
+
+        behaviors = None
+        if "behaviors" in values and (rel, "behaviors") not in self.bad:
+            try:
+                behaviors = Behaviors(**values["behaviors"])
+            except (TypeError, ValueError) as e:
+                problem("behaviors", _sentence(str(e)), "correct the values in [behaviors].")
+        if len(self.problems) > before or "description" not in values:
+            return None
+        return RoleSpec(
+            description=values["description"], instructions=instructions,
+            bundles=values.get("bundles"), tools=refs, mcp=servers, model=values.get("model"),
+            max_round_trips=values.get("max_round_trips"),
+            can_spawn=values.get("can_spawn", False),
+            message_to=values.get("message_to", ()), write_to=values.get("write_to", ()),
+            behaviors=behaviors, prompt_overrides=overrides)
+
+    def load_roles(self) -> dict[str, RoleSpec]:
+        found = self.scan_roles()
+        names = set(found)
+        roles = {}
+        for name in sorted(found):
+            role = self.load_role(name, *found[name], names)
+            if role is not None:
+                roles[name] = role
+        return roles
 
     # -- rules across keys --
 
@@ -740,6 +916,7 @@ class _Loader(_Checker):
 
         model = self.construct("model", ModelSpec, self.values.get("model", {}))
         behaviors = self.construct("behaviors", Behaviors, self.values.get("behaviors", {}))
+        roles = self.load_roles()
         config = self.build_config(model.name if model is not None else None)
         spawn = self.build_spawn()
         if self.problems:
@@ -757,7 +934,7 @@ class _Loader(_Checker):
             prompt_overrides=overrides,
             tools=refs,
             mcp=MappingProxyType(servers),
-            subagents=MappingProxyType({}),
+            subagents=MappingProxyType(roles),
             spawn=spawn,
             notices=tuple(self.notices),
         )
