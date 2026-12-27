@@ -13,16 +13,19 @@ import subprocess
 import sys
 import textwrap
 import time
+import types
 import uuid
 from collections import namedtuple
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
-from typing import Iterable
+from typing import Annotated, Any, Iterable
 
 import numpy as np
 import pandas as pd
 import pydantic
+import pydantic.dataclasses
 import pytest
+from typing_extensions import TypedDict
 
 from sheath.runtime import _normalize
 from sheath.runtime._normalize import (
@@ -274,11 +277,13 @@ def test_generator_that_raises_is_unconvertible():
         normalize(broken())
 
 
-def test_consumed_generator_never_falls_back_to_its_repr():
+def test_read_generator_shows_its_items_in_the_fallback():
     a: list = []
     a.append(a)
-    with pytest.raises(Unconvertible):
-        normalize(x for x in [1, a])
+    n = normalize(x for x in [1, a, 2])
+    assert (n.kind, n.value) == ("text", "[1, [[...]], 2]")
+    done = normalize([map(str, [1, 2]), a])
+    assert done.value == "[['1', '2'], [[...]]]"
 
 
 def test_broken_objects():
@@ -395,36 +400,28 @@ def test_endless_iterators_are_capped(source):
 
 
 SHARED = {
-    "clique": """
+    "clique": ("text", """
         lists = [[] for _ in range(13)]
         for one in lists:
             one.extend(lists)
         obj = lists[0]
-    """,
-    "doubling": """
+    """),
+    "2^100": ("TooLarge", """
         obj = [0]
-        for _ in range(60):
+        for _ in range(99):
             obj = [obj, obj]
-    """,
-    "deep doubling": """
+    """),
+    "2^150, too deep": ("text", """
         obj = [0]
         for _ in range(150):
             obj = [obj, obj]
-    """,
-    "dict doubling": """
+    """),
+    "dicts, too deep": ("text", """
         obj = {}
         for _ in range(150):
             obj = {"a": obj, "b": obj}
-    """,
-    "doubling key": """
-        key = (0,)
-        for _ in range(60):
-            key = (key, key)
-        class Key(tuple):
-            __hash__ = object.__hash__
-        obj = {Key(key): 1}
-    """,
-    "doubling dataclasses": """
+    """),
+    "dataclasses, too deep": ("text", """
         import dataclasses
         @dataclasses.dataclass
         class Node:
@@ -433,31 +430,125 @@ SHARED = {
         obj = 0
         for _ in range(150):
             obj = Node(obj, obj)
-    """,
-    "big leaf": """
+    """),
+    "doubling key": ("json", """
+        key = (0,)
+        for _ in range(60):
+            key = (key, key)
+        class Key(tuple):
+            __hash__ = object.__hash__
+        obj = {Key(key): 1}
+    """),
+    "big leaf": ("TooLarge", """
         obj = b"x" * 1_000_000
         for _ in range(40):
             obj = [obj, obj]
-    """,
+    """),
+    "pydantic field": ("TooLarge", """
+        import pydantic, typing
+        class M(pydantic.BaseModel):
+            x: typing.Any
+        d = [0]
+        for _ in range(60):
+            d = [d, d]
+        obj = M(x=d)
+    """),
+    "nested pydantic": ("TooLarge", """
+        import pydantic, typing
+        class M(pydantic.BaseModel):
+            a: typing.Any
+            b: typing.Any
+        obj = 0
+        for _ in range(60):
+            obj = M(a=obj, b=obj)
+    """),
 }
 
 
 @pytest.mark.parametrize("name", SHARED)
 def test_shared_expansion_is_bounded(name):
-    assert outcome(SHARED[name]) == "Unconvertible"
-    capped = outcome(textwrap.dedent(SHARED[name]) + "limit = 10_000")
-    assert capped in ("TooLarge 10000", "Unconvertible")
+    expected, body = SHARED[name]
+    body = textwrap.dedent(body)
+    unlimited = outcome(body)
+    assert unlimited == (f"TooLarge {2**30}" if expected == "TooLarge" else expected)
+    capped = outcome(body + "limit = 10_000")
+    assert capped == ("TooLarge 10000" if expected == "TooLarge" else expected)
 
 
-def test_legitimate_large_data_is_not_rejected():
-    row = {f"c{i}": i for i in range(30)}
-    assert len(normalize([row] * 20_000).value) == 20_000
-    rows = [[i] for i in range(100_000)]
-    assert normalize({"a": rows, "b": rows}).value["b"] == rows
+@pytest.mark.parametrize("limit", [None, 100 * 1024 * 1024])
+@pytest.mark.parametrize("make", [
+    lambda: [[0] * 1000] * 1000,
+    lambda: (lambda tags: [{"id": i, "tags": tags} for i in range(2000)])(list(range(1000))),
+    lambda: [{f"c{i}": i for i in range(30)}] * 20_000,
+], ids=["repeated-row", "shared-tags", "wide-row"])
+def test_ordinary_shared_data_converts(make, limit):
+    obj = make()
+    assert json.loads(json.dumps(normalize(obj, max_bytes=limit).value)) == obj
+
+
+def test_repeats_count_towards_max_bytes():
+    row = ["x" * 100]
+    with pytest.raises(TooLarge):
+        normalize([row] * 20, max_bytes=1000)
+
+
+def test_large_cyclic_data_is_rendered_in_full():
     cyclic: list = [[i] for i in range(100_000)]
     cyclic.append(cyclic)
     n = normalize(cyclic)
     assert n.kind == "text" and n.value.endswith("[99999], [...]]")
+
+
+def test_fallback_renders_each_container_once():
+    shared = [1, 2]
+    a: list = [shared, shared, (), ()]
+    a.append(a)
+    assert normalize(a).value == "[[1, 2], <repeated list>, (), (), [...]]"
+
+
+def test_depth_is_counted_through_a_repeat():
+    def wrap(obj, times):
+        for _ in range(times):
+            obj = [obj]
+        return obj
+
+    shared = wrap([], 60)
+    assert normalize([shared, wrap(shared, 30)]).kind == "json"
+    assert normalize([shared, wrap(shared, 50)]).kind == "text"
+
+
+@pytest.mark.parametrize("make", [
+    lambda: iter([1, 2]), lambda: (x for x in [1, 2]), lambda: map(int, "12"),
+])
+def test_iterator_reached_twice_gives_the_same_items(make):
+    it = make()
+    assert normalize([it, {"again": it}]).value == [[1, 2], {"again": [1, 2]}]
+
+
+def test_iterator_shared_between_items_gives_the_same_items():
+    it = iter([1])
+    assert normalize({"x": it} for _ in range(2)).value == [{"x": [1]}, {"x": [1]}]
+
+
+def test_generator_reusing_a_buffer_keeps_each_value():
+    def rows():
+        values = [0]
+        for i in range(3):
+            values[0] = i
+            yield {"v": values}
+
+    assert normalize(rows()).value == [{"v": [0]}, {"v": [1]}, {"v": [2]}]
+
+
+@pytest.mark.parametrize("obj, text", [
+    (types.SimpleNamespace(a=1), "namespace(a=1)"),
+    (collections.UserDict(a=1), "{'a': 1}"),
+    (types.MappingProxyType({"a": 1}), "{'a': 1}"),
+    (ValueError("boom"), "ValueError('boom')"),
+])
+def test_unknown_containers_are_rendered(obj, text):
+    assert normalize(obj).value == text
+    assert normalize([obj]).value == [text]
 
 
 @pytest.mark.parametrize("obj", [
@@ -637,3 +728,222 @@ def test_range_is_not_treated_as_consumed():
     a: list = [range(3)]
     a.append(a)
     assert normalize(a).value == "[range(0, 3), [...]]"
+
+
+class Account(pydantic.BaseModel):
+    name: str
+    password: str = pydantic.Field(exclude=True)
+    key: pydantic.SecretStr
+    conditional: int = pydantic.Field(0, exclude_if=lambda v: v == 0)
+
+    @pydantic.computed_field
+    @property
+    def label(self) -> str:
+        return self.name.upper()
+
+
+@pydantic.dataclasses.dataclass
+class Login:
+    name: str
+    password: str = pydantic.Field(exclude=True)
+
+
+def account():
+    return Account(name="ann", password="hunter2", key="s3cret")
+
+
+def test_excluded_and_secret_fields_stay_hidden():
+    assert normalize(account()).value == {"name": "ann", "key": "**********", "label": "ANN"}
+    assert normalize(Login("ann", "hunter2")).value == {"name": "ann"}
+    cyclic: list = [account(), Login("ann", "hunter2")]
+    cyclic.append(cyclic)
+    n = normalize(cyclic)
+    assert n.kind == "text" and "ann" in n.value
+    assert "hunter2" not in n.value and "s3cret" not in n.value
+
+
+def redact(_):
+    return "[redacted]"
+
+
+class ByField(pydantic.BaseModel):
+    token: str
+
+    @pydantic.field_serializer("token")
+    def hide(self, _):
+        return redact(_)
+
+
+class ByAnnotation(pydantic.BaseModel):
+    token: list[Annotated[str, pydantic.PlainSerializer(redact)]]
+
+
+class ByModel(pydantic.BaseModel):
+    token: str
+
+    @pydantic.model_serializer
+    def hide(self):
+        return {"token": redact(self.token)}
+
+
+@pytest.mark.parametrize("obj, value", [
+    (ByField(token="hunter2"), {"token": "[redacted]"}),
+    (ByAnnotation(token=["hunter2"]), {"token": ["[redacted]"]}),
+    (ByModel(token="hunter2"), {"token": "[redacted]"}),
+], ids=["field", "annotated", "model"])
+def test_custom_serializers_still_apply(obj, value):
+    assert normalize([obj]).value == [value]
+    cyclic: list = [obj]
+    cyclic.append(cyclic)
+    assert "hunter2" not in normalize(cyclic).value
+
+
+def test_root_model():
+    class Numbers(pydantic.RootModel[list[int]]):
+        pass
+
+    assert normalize(Numbers([1, 2])).value == [1, 2]
+
+
+# --- no redacted value may get out --------------------------------------------
+
+Redacted = Annotated[str, pydantic.PlainSerializer(redact)]
+
+
+class Annotated_(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(frozen=True)
+    token: Redacted
+
+
+class Wrapped(pydantic.BaseModel):
+    token: Annotated[str, pydantic.WrapSerializer(lambda value, handler: redact(value))]
+
+
+class JsonOnly(pydantic.BaseModel):
+    token: Annotated[str, pydantic.PlainSerializer(redact, when_used="json")]
+
+
+class InContainers(pydantic.BaseModel):
+    many: list[Redacted]
+    maybe: Redacted | None
+    by_name: dict[str, Redacted]
+
+
+class Record(TypedDict):
+    token: Redacted
+
+
+class InTypedDict(pydantic.BaseModel):
+    record: Record
+
+
+class Inherited(Annotated_):
+    other: int = 0
+
+
+class FieldAround(pydantic.BaseModel):
+    inner: Annotated_
+    n: int = 0
+
+    @pydantic.field_serializer("n")
+    def same(self, value):
+        return value
+
+
+class AnyAround(pydantic.BaseModel):
+    inner: Any
+    n: int = 0
+
+    @pydantic.field_serializer("n")
+    def same(self, value):
+        return value
+
+
+class PlainAround(pydantic.BaseModel):
+    inner: Annotated_
+
+
+class Holder_(enum.Enum):
+    ONE = Annotated_(token="hunter2")
+
+
+def secretive():
+    one = Annotated_(token="hunter2")
+    return {
+        "annotated": one,
+        "wrapped": Wrapped(token="hunter2"),
+        "json-only": JsonOnly(token="hunter2"),
+        "containers": InContainers(many=["hunter2"], maybe="hunter2", by_name={"k": "hunter2"}),
+        "typed-dict": InTypedDict(record={"token": "hunter2"}),
+        "inherited": Inherited(token="hunter2"),
+        "field-around": FieldAround(inner=one),
+        "any-around": AnyAround(inner=one),
+        "plain-around": PlainAround(inner=one),
+        "as-key": {one: 1},
+        "enum": Holder_.ONE,
+        "frame-cell": [pd.DataFrame({"m": [one]})],
+        "series-cell": [pd.Series([one])],
+        "object-array": [np.array([one], dtype=object)],
+        "namespace": types.SimpleNamespace(m=one),
+        "excluded": account_with_secret(),
+    }
+
+
+def account_with_secret():
+    return Account(name="ann", password="hunter2", key="hunter2")
+
+
+def cyclic_with(obj):
+    holder: list = [obj]
+    holder.append(holder)
+    return holder
+
+
+def deep_with(obj):
+    deep: list = []
+    for _ in range(MAX_DEPTH + 5):
+        deep = [deep]
+    return [obj, deep]
+
+
+@pytest.mark.parametrize("name", sorted(secretive()))
+@pytest.mark.parametrize("around", [lambda o: [o], cyclic_with, deep_with],
+                         ids=["value", "cyclic", "too-deep"])
+def test_redacted_values_never_appear(name, around):
+    n = normalize(around(secretive()[name]))
+    assert "hunter2" not in json.dumps(n.value)
+
+
+def test_custom_serializer_models_are_noted():
+    assert "may be incomplete" in normalize(Annotated_(token="x")).note
+    assert "may be incomplete" not in normalize(Base(a=1)).note
+
+
+def test_builtin_serializers_do_not_cost_subclass_fields():
+    class Holder(pydantic.BaseModel):
+        key: pydantic.SecretStr
+        url: pydantic.HttpUrl
+        item: Base
+
+    n = normalize(Holder(key="k", url="http://x.test", item=Derived(a=1, extra="kept")))
+    assert n.value["item"] == {"a": 1, "extra": "kept"}
+
+
+def test_failed_serializer_detection_counts_as_custom():
+    assert _normalize._has_serializer(object) is True
+
+
+@pytest.mark.parametrize("limit", [None, 100 * 1024 * 1024])
+def test_shared_list_yielded_many_times(limit):
+    shared = list(range(100))
+    n = normalize((shared for _ in range(1000)), max_bytes=limit)
+    assert n.value == [shared] * 1000
+
+
+def test_custom_serializer_model_that_json_mode_rejects_is_unconvertible():
+    class Blob(pydantic.BaseModel):
+        data: bytes
+        token: Redacted
+
+    with pytest.raises(Unconvertible):
+        normalize(Blob(data=b"\xff", token="hunter2"))
