@@ -31,9 +31,6 @@ from .status import report_progress
 
 _log = logging.getLogger(__name__)
 
-# Fields of a Content that the framework never shows the model.
-_HIDDEN_FIELDS = {"raw_representation", "additional_properties"}
-
 
 def _is_text(item: Any) -> bool:
     return isinstance(item, Content) and isinstance(item.text, str)
@@ -240,24 +237,24 @@ class _Spiller:
         media_type = (item.media_type or "").split(";")[0].strip().lower()
         if is_data and media_type.startswith("image/"):
             return _Part(item, "other"), 0
-
-        def fields() -> dict[str, Any]:
-            return item.to_dict(exclude=_HIDDEN_FIELDS)
-
-        try:
-            shown = uri if is_data else _json_within(fields(), room)
-        except Exception:  # noqa: BLE001 - fields json cannot write
-            shown = None
-        if shown is not None and len(shown) <= room:
-            return _Part(item, "other"), len(shown)
+        if is_data and len(uri) <= room:
+            return _Part(item, "other"), len(uri)
+        used = 0
 
         def convert() -> _Part:
-            if not is_data:
-                return self.store(normalize(fields(), max_bytes=self.limit))
-            return self.store(normalize(_data_uri_bytes(uri), max_bytes=self.limit),
-                              ext=mimetypes.guess_extension(media_type) or ".bin")
+            nonlocal used
+            if is_data:
+                return self.store(normalize(_data_uri_bytes(uri), max_bytes=self.limit),
+                                  ext=mimetypes.guess_extension(media_type) or ".bin")
+            n = normalize(item, max_bytes=self.limit)  # leaves out what is for the host only
+            shown = _json_within(n.value, room)
+            if shown is None or not isinstance(n.value, dict):  # too long, or not measurable
+                return self.store(n)
+            used = len(shown)
+            return _Part(item, "other")
 
-        return self.guarded(convert, item), 0
+        part = self.guarded(convert, item)
+        return part, used
 
     # --- storing -----------------------------------------------------------------------------
 

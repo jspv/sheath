@@ -425,6 +425,51 @@ def test_long_text_in_another_content_type_is_stored(tmp_path):
     assert len(sess.handles) == 1
 
 
+def test_a_stored_part_keeps_host_only_fields_out(tmp_path):
+    hidden = {"additional_properties": {"k": "s3cr3t"}, "raw_representation": "s3cr3t"}
+    text = Content.from_text("v" * 9000, **hidden)
+    for i, part in enumerate([
+        Content.from_function_result("c", result=[text], **hidden),
+        Content("code_interpreter_tool_result", outputs=[{"deep": [text]}], **hidden),
+        Content("error", message="v" * 9000, **hidden),
+    ]):
+        sess = _session(tmp_path / str(i), spill_threshold_bytes=8192)
+        out = make_spill_parser(sess, "t")([Content.from_text("beside"), part])
+        (summary,) = sess.handles.values()
+        stored = (sess.root / summary["path"]).read_text()
+        assert "v" * 9000 in stored
+        assert "s3cr3t" not in stored + _all_text(out)
+        assert "additional_properties" not in stored
+
+
+def test_nested_shared_parts_do_not_run_away(tmp_path):
+    # The framework's own to_dict() would write this one out 2**40 times.
+    part = Content.from_text("x" * 100)
+    for _ in range(40):
+        part = Content("code_interpreter_tool_result", outputs=[part, part])
+    sess = _session(tmp_path, max_spill_bytes=100_000)
+    assert _all_text(make_spill_parser(sess, "t")([part])) == _limit_message("t", 100_000)
+
+
+def test_ordinary_other_parts_pass_through_unchanged(tmp_path):
+    sess = _session(tmp_path, spill_threshold_bytes=8192)
+    host = {"additional_properties": {"for": "the host"}}
+    parts = [
+        Content.from_uri("https://example.com/a.png", media_type="image/png", **host),
+        Content.from_uri("https://example.com/a.pdf", media_type="application/pdf"),
+        Content.from_data(b"small", "application/pdf", **host),
+        Content.from_data(b"wav", "audio/wav"),
+        Content.from_error(message="went wrong", error_code="E1"),
+        Content.from_hosted_file("file-1"),
+        Content.from_function_result("c", result=[Content.from_text("r", **host)]),
+    ]
+    before = [p.to_dict() for p in parts]
+    out = make_spill_parser(sess, "t")(parts)
+    assert len(out) == len(parts) and all(a is b for a, b in zip(out, parts))
+    assert [p.to_dict() for p in out] == before
+    assert not sess.handles
+
+
 def test_parts_that_are_not_content_are_bounded(tmp_path):
     sess = _session(tmp_path, spill_threshold_bytes=8192)
     image = Content.from_data(b"x", "image/png")
