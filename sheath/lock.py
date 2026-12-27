@@ -277,11 +277,17 @@ def lock_from_toml(text: str) -> Lock:
 
 
 def read_lock(folder: str | Path) -> Lock | None:
-    """Read ``<folder>/sheath.lock``; ``None`` when it does not exist."""
+    """Read ``<folder>/sheath.lock``; ``None`` when it does not exist. A lock that cannot be
+    read (not UTF-8, no permission) or parsed raises ``LockError``."""
     p = Path(folder) / LOCK_FILE
     if not p.is_file():
         return None
-    return lock_from_toml(p.read_text(encoding="utf-8"))
+    try:
+        text = p.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        reason = (e.strerror or str(e)) if isinstance(e, OSError) else str(e)
+        raise LockError(f"{LOCK_FILE} cannot be read: {reason}. {_REGEN}") from e
+    return lock_from_toml(text)
 
 
 def _umask() -> int:
@@ -371,17 +377,26 @@ class DriftReport:
             return "".join(line + "\n" for line in extra)
         quoted = shlex.quote(folder)
         base = folder if folder.endswith("/") else folder + "/"
-        shown = [d for d in self.drifts if d.kind != "version"]
-        ordered = sorted(shown, key=lambda d: (not d.security, _KIND_ORDER.index(d.kind)))
         lines = [f"sheath: this run differs from {base}{LOCK_FILE}"]
-        for d in ordered:
-            mark, label = ("!", "security") if d.security else (d.mark, d.kind)
-            text = d.detail + (f"; see: sheath lock --diff {quoted}" if d.kind == "prompt"
-                               else "")
-            lines.append(f"  {mark} {label}: {_printable(text)}")
+        lines.extend(self.drift_lines(folder))
         lines.extend("  " + line for line in extra)
         lines.append(f"To accept these changes: sheath lock {quoted}")
         return "\n".join(lines) + "\n"
+
+    def drift_lines(self, folder: str, *, hints: bool = True) -> list[str]:
+        """The report's drift lines, in its order (security first, then by kind), each
+        indented two spaces. With ``hints=False`` a prompt drift has no
+        ``; see: sheath lock --diff ...`` (for a report about a lock just written)."""
+        quoted = shlex.quote(folder)
+        shown = [d for d in self.drifts if d.kind != "version"]
+        ordered = sorted(shown, key=lambda d: (not d.security, _KIND_ORDER.index(d.kind)))
+        lines = []
+        for d in ordered:
+            mark, label = ("!", "security") if d.security else (d.mark, d.kind)
+            hint = hints and d.kind == "prompt"
+            text = d.detail + (f"; see: sheath lock --diff {quoted}" if hint else "")
+            lines.append(f"  {mark} {label}: {_printable(text)}")
+        return lines
 
     @staticmethod
     def diff(locked: Lock, current: Lock) -> str:

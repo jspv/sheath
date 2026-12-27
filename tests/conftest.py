@@ -9,7 +9,14 @@ tests do), and a test asserting denial can use a literal IP, which skips resolut
 entirely.
 """
 
+import mcp.client.stdio  # noqa: F401  (imported here on purpose; see below)
 import pytest
+
+# mcp.client.stdio binds an MCP server's stderr to ``sys.stderr`` as it is when the module is
+# first imported (a default argument). Imported here, at collection, that is pytest's
+# session-wide stream. First imported inside a test that captures output (capsys, capfd), it
+# would be that test's stream, closed when the test ends, and every later stdio MCP server
+# would fail to start ("fileno", "I/O operation on closed file").
 
 
 @pytest.fixture(autouse=True)

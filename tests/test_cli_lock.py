@@ -10,7 +10,6 @@ import asyncio
 import sys
 from pathlib import Path
 
-import mcp.client.stdio  # noqa: F401  (see below)
 import pytest
 
 import profile_helpers
@@ -37,10 +36,16 @@ LOCAL_SERVER = f"""\
 command = {str(sys.executable)!r}
 args = ["servers/progress.py"]
 """
-BROKEN_SERVER = "raise SystemExit(1)\n"
-# mcp.client.stdio binds its server's stderr to ``sys.stderr`` as it is when the module is
-# first imported. Imported here, at collection, that is pytest's session-wide stream; first
-# imported inside a capturing test, it would be that test's stream, closed once it ends.
+
+
+def _break_server(d: Path) -> Path:
+    """Make the profile's server exit at once (unreachable, sheath.toml unchanged); return the
+    marker file it writes each time it is started."""
+    marker = d.parent / "server-started"
+    (d / "servers/progress.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n"
+        "raise SystemExit(1)\n")
+    return marker
 
 
 @pytest.fixture(autouse=True)
@@ -114,14 +119,19 @@ def test_relock_reports_against_the_previous_lock(tmp_path, capsys):
     capsys.readouterr()
     assert _lock(d) == 0
     out = capsys.readouterr().out
-    assert f"wrote {d}/{LOCK_FILE}" in out and "  ~ prompt: " in out
+    assert f"wrote {d}/{LOCK_FILE}" in out
+    assert "changes from the previous lock:\n  ~ prompt: " in out
+    assert "differs" not in out and "To accept" not in out and "--diff" not in out
     assert _lock(d, "--check") == 0
+    capsys.readouterr()
+    assert _lock(d) == 0                 # nothing changed: no header
+    assert "changes from" not in capsys.readouterr().out
 
 
 def test_check_static(tmp_path, monkeypatch, capfd):
     d = _with_server(tmp_path, monkeypatch)
     assert _lock(d) == 0
-    (d / "servers/progress.py").write_text(BROKEN_SERVER)   # unreachable; config unchanged
+    _break_server(d)   # unreachable; config unchanged
     capfd.readouterr()
     assert _lock(d, "--check", "--static") == 0
     assert "not checked" not in capfd.readouterr().out
@@ -141,9 +151,10 @@ def test_check_unreachable_mcp(tmp_path, monkeypatch, capfd):
     d = _with_server(tmp_path, monkeypatch)
     assert _lock(d) == 0
     assert any(t.source == "mcp:progress" for a in read_lock(d).agents for t in a.tools)
-    (d / "servers/progress.py").write_text(BROKEN_SERVER)
+    marker = _break_server(d)
     capfd.readouterr()
     assert _lock(d, "--check") == 3
+    assert marker.exists()               # the full check did try to start it
     out = capfd.readouterr().out
     assert 'not checked: MCP server "progress"' in out
     assert "differs" not in out          # its tools are not reported as removed
@@ -159,7 +170,7 @@ def test_check_unreachable_role_mcp(tmp_path, monkeypatch, capfd):
                                   "servers/progress.py": SERVER_COPY})
     monkeypatch.chdir(d)
     assert _lock(d) == 0
-    (d / "servers/progress.py").write_text(BROKEN_SERVER)
+    _break_server(d)
     capfd.readouterr()
     assert _lock(d, "--check") == 3
     assert 'not checked: MCP server "progress"' in capfd.readouterr().out
@@ -190,7 +201,7 @@ def test_lock_unreachable_keeps_the_old_lock(tmp_path, monkeypatch):
     d = _with_server(tmp_path, monkeypatch)
     assert _lock(d) == 0
     locked = (d / LOCK_FILE).read_bytes()
-    (d / "servers/progress.py").write_text(BROKEN_SERVER)
+    _break_server(d)
     assert _lock(d) == 1
     assert (d / LOCK_FILE).read_bytes() == locked
 
@@ -373,14 +384,19 @@ def test_validate_malformed_lock_is_a_notice(tmp_path, capsys):
 
 
 def test_validate_imports_nothing_and_starts_nothing(tmp_path, monkeypatch, capfd):
-    """validate's lock check is static: an unreachable MCP server is not connected."""
+    """validate's lock check is static: no MCP server is started, no profile code imported."""
     d = _with_server(tmp_path, monkeypatch)
     assert _lock(d) == 0
-    (d / "servers/progress.py").write_text(BROKEN_SERVER)
+    marker = _break_server(d)
+    imported = d.parent / "tool-imported"
+    (d / "tools").mkdir()
+    (d / "tools/__init__.py").write_text(
+        f"from pathlib import Path\nPath({str(imported)!r}).write_text('ran')\n")
     capfd.readouterr()
     assert run_cli(["validate", str(d)]) == 0
     out = capfd.readouterr().out
-    assert "security" not in out and "ok:" in out
+    assert "ok:" in out
+    assert not marker.exists() and not imported.exists()
 
 
 # --- Python API -----------------------------------------------------------------------------
@@ -411,7 +427,7 @@ def test_check_profile_without_lock(tmp_path):
 def test_check_profile_lists_unreachable(tmp_path, monkeypatch):
     d = _with_server(tmp_path, monkeypatch)
     lock_profile(d)
-    (d / "servers/progress.py").write_text(BROKEN_SERVER)
+    _break_server(d)
     report = check_profile(d)
     assert report.has_drift is False
     assert report.not_checked == ('MCP server "progress"',)
@@ -458,3 +474,174 @@ def test_check_unreachable_host_mcp_tool_is_an_error(tmp_path, capfd):
     assert _lock(d, "--check") == 1
     out = capfd.readouterr().out
     assert out.startswith("error: ") and "tools.srv:server" in out
+
+
+# --- fix round 1 ----------------------------------------------------------------------------
+
+def _unreadable(d: Path) -> Path:
+    lock = d / LOCK_FILE
+    lock.write_text("lock_format = 1\n")
+    lock.chmod(0)
+    try:
+        lock.read_bytes()
+    except PermissionError:
+        return lock
+    lock.chmod(0o644)
+    pytest.skip("chmod 000 does not stop this user reading the file (root?)")
+
+
+def test_validate_non_utf8_lock_is_a_notice(tmp_path, capsys):
+    d = _profile(tmp_path)
+    (d / LOCK_FILE).write_bytes(b"lock_format = 1\n\xff\xfe\n")
+    assert run_cli(["validate", str(d)]) == 0
+    out = capsys.readouterr().out
+    assert f"notice: {LOCK_FILE} cannot be read: " in out
+    assert "sheath lock" in out and "ok:" in out
+
+
+def test_validate_unreadable_lock_is_a_notice(tmp_path, capsys):
+    d = _profile(tmp_path)
+    lock = _unreadable(d)
+    try:
+        assert run_cli(["validate", str(d)]) == 0
+    finally:
+        lock.chmod(0o644)
+    out = capsys.readouterr().out
+    assert f"{LOCK_FILE} cannot be read: " in out and "ok:" in out
+
+
+def test_check_non_utf8_lock_names_it(tmp_path, capsys):
+    d = _profile(tmp_path)
+    (d / LOCK_FILE).write_bytes(b"\xff\xfe")
+    assert _lock(d, "--check") == 1
+    out = capsys.readouterr().out
+    assert out.startswith(f"error: {LOCK_FILE} cannot be read: ")
+
+
+def test_check_unreadable_lock_names_it(tmp_path, capsys):
+    d = _profile(tmp_path)
+    lock = _unreadable(d)
+    try:
+        assert _lock(d, "--check") == 1
+    finally:
+        lock.chmod(0o644)
+    assert capsys.readouterr().out.startswith(f"error: {LOCK_FILE} cannot be read: ")
+
+
+def test_lock_replaces_a_non_utf8_lock(tmp_path, capsys):
+    d = _profile(tmp_path)
+    (d / LOCK_FILE).write_bytes(b"\xff\xfe")
+    assert _lock(d) == 0
+    out = capsys.readouterr().out
+    assert "notice: " in out and f"wrote {d}/{LOCK_FILE}" in out
+    assert read_lock(d).capture == "full"
+
+
+def test_lock_write_error_is_an_error_line(tmp_path, capsys):
+    d = _profile(tmp_path)
+    d.chmod(0o555)   # the lock's temporary file cannot be created
+    try:
+        if _writable(d):
+            pytest.skip("chmod 555 does not stop this user writing the folder (root?)")
+        assert _lock(d) == 1
+    finally:
+        d.chmod(0o755)
+    out = capsys.readouterr().out
+    last = out.splitlines()[-1]
+    assert last.startswith("error: ") and LOCK_FILE in last   # the OS error names the file
+    assert not (d / LOCK_FILE).exists()
+
+
+def _writable(d: Path) -> bool:
+    try:
+        (d / ".w").write_text("")
+    except PermissionError:
+        return False
+    (d / ".w").unlink()
+    return True
+
+
+def test_relock_carries_snapshots_forward(tmp_path, monkeypatch):
+    d = write_profile(tmp_path, PROBE_MODEL, {"agents/a.toml": 'description = "A."\nmodel = "m2"\n'})
+    assert _lock(d, "--probe") == 0
+    profile_helpers.PROBE_CALLS.clear()
+    assert _lock(d) == 0
+    assert profile_helpers.PROBE_CALLS == []
+    assert read_lock(d).snapshots == {"m1": "m-2026-01-01", "m2": "m-2026-01-01"}
+    assert lock_profile(d).snapshots == {"m1": "m-2026-01-01", "m2": "m-2026-01-01"}
+    # A model no longer configured loses its snapshot.
+    (d / "agents/a.toml").unlink()
+    assert _lock(d) == 0
+    assert read_lock(d).snapshots == {"m1": "m-2026-01-01"}
+    # --probe replaces them.
+    monkeypatch.setattr(profile_helpers, "PROBE_ANSWER", "m-2026-02-02")
+    assert _lock(d, "--probe") == 0
+    assert read_lock(d).snapshots == {"m1": "m-2026-02-02"}
+
+
+def test_relock_over_an_unreadable_lock_carries_nothing(tmp_path):
+    d = write_profile(tmp_path, PROBE_MODEL)
+    assert _lock(d, "--probe") == 0
+    text = (d / LOCK_FILE).read_text()
+    assert "m-2026-01-01" in text
+    (d / LOCK_FILE).write_bytes(text.encode() + b"\xff")
+    assert _lock(d) == 0
+    assert read_lock(d).snapshots == {}
+
+
+def test_probe_covers_spawn_models(tmp_path):
+    d = write_profile(tmp_path, PROBE_MODEL + '[spawn]\nmodels = ["m4", "m1", "m3"]\n',
+                      {"agents/a.toml": 'description = "A."\nmodel = "m3"\n'})
+    assert _lock(d, "--probe") == 0
+    assert sorted(profile_helpers.PROBE_BUILDS) == ["m1", "m3", "m4"]   # once each
+    assert read_lock(d).snapshots == {m: "m-2026-01-01" for m in ("m1", "m3", "m4")}
+
+
+def test_probe_leaves_out_an_empty_or_odd_model_id(tmp_path, monkeypatch):
+    profile = load_profile(write_profile(tmp_path, PROBE_MODEL))
+    for answer in ("", None):
+        monkeypatch.setattr(profile_helpers, "PROBE_ANSWER", answer)
+        assert asyncio.run(probe_models(profile)) == {}
+
+
+def test_probe_closes_its_clients(tmp_path, monkeypatch):
+    from sheath.testing import StubChatClient
+
+    closed: list = []
+
+    async def close(self):
+        closed.append(self)
+
+    monkeypatch.setattr(StubChatClient, "close", close, raising=False)
+    profile = load_profile(write_profile(tmp_path, PROBE_MODEL + '[spawn]\nmodels = ["m1", "m2"]\n'))
+    asyncio.run(probe_models(profile))
+    assert len(closed) == 2
+
+
+def test_lock_prints_no_experimental_warning(tmp_path, monkeypatch, capfd):
+    import warnings
+
+    from agent_framework import _feature_stage
+
+    # The framework warns once per process; forget any earlier warning so this one counts.
+    monkeypatch.setattr(_feature_stage, "_WARNED_FEATURES", set())
+    # verify = true builds the framework's (experimental) agent loop middleware.
+    d = _profile(tmp_path, "[behaviors]\nplan = true\ntodos = true\nverify = true\n")
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        assert _lock(d) == 0
+        assert _lock(d, "--check") == 0
+    assert not [w for w in seen if "experimental" in str(w.message).lower()]
+    assert "ExperimentalWarning" not in capfd.readouterr().err
+
+
+def test_diff_profile(tmp_path):
+    from sheath import diff_profile
+
+    d = _profile(tmp_path, files={"instructions.md": "Domain rules.\n"})
+    with pytest.raises(LockError, match="run sheath lock"):
+        diff_profile(d)
+    lock_profile(d)
+    assert diff_profile(d) == ""
+    (d / "instructions.md").write_text("Other rules.\n")
+    assert "+Other rules." in diff_profile(d).replace("+ ", "+")

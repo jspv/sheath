@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import sys
 from importlib import resources
 from pathlib import Path
 from typing import Callable
 
-from .api import Sheath, check_profile, lock_profile, _missing_lock_error
+from .api import Sheath, check_profile, diff_profile, lock_profile
 from .config import SheathConfig
-from .lock import LOCK_FILE, LockError, compare, diff, read_lock
-from .lock_capture import capture_full, capture_static
+from .lock import LOCK_FILE, LockError, compare, read_lock
+from .lock_capture import capture_static
 from .sandbox import SandboxRuntimeUnavailable
 from .profile_schema import profile_schema, role_schema
 from .profiles import Profile, ProfileError, load_profile
@@ -143,7 +142,8 @@ def _lock_notices(profile: Profile, folder: str) -> list[str]:
             return [f"no {LOCK_FILE}; run sheath lock {folder} to pin this profile"]
         report = compare(locked, capture_static(profile), static=True)
     except LockError as e:
-        return [f"{LOCK_FILE}: {e}"]
+        text = str(e)
+        return [text if text.startswith(LOCK_FILE) else f"the lock check could not run: {text}"]
     lines = report.format(folder).splitlines()
     if report.has_drift:
         lines = lines[1:]   # "this run differs from ...": validate runs nothing
@@ -184,7 +184,10 @@ def _cmd_lock(argv: list[str]) -> int:
         return _lock_write(args.dir, probe=args.probe)
     except ProfileError as e:
         return _print_problems(e)
-    except (ValueError, TypeError) as e:   # LockError among them
+    except LockError as e:
+        print(f"error: {e}")
+        return 1
+    except OSError as e:   # writing the lock, or the capture's temporary workspace
         print(f"error: {e}")
         return 1
 
@@ -203,11 +206,7 @@ def _lock_check(folder: str, *, static: bool) -> int:
 
 
 def _lock_diff(folder: str) -> int:
-    profile = load_profile(folder)
-    locked = read_lock(profile.root)
-    if locked is None:
-        raise _missing_lock_error(folder)
-    print(diff(locked, asyncio.run(capture_full(profile))), end="")
+    print(diff_profile(folder), end="")
     return 0
 
 
@@ -223,7 +222,10 @@ def _lock_write(folder: str, *, probe: bool) -> int:
     lock = lock_profile(profile, probe=probe)
     print(f"wrote {folder if folder.endswith('/') else folder + '/'}{LOCK_FILE}")
     if previous is not None:
-        print(compare(previous, lock).format(folder), end="")
+        lines = compare(previous, lock).drift_lines(folder, hints=False)
+        if lines:
+            print("changes from the previous lock:")
+            print("\n".join(lines))
     return 0
 
 

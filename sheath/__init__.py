@@ -1,7 +1,7 @@
 """Data-integration agent harness."""
 
-from .api import (Sheath, Result, ToolFactory, check_profile, lock_profile, solve,
-                  tool_factory)
+from .api import (Sheath, Result, ToolFactory, check_profile, diff_profile, lock_profile,
+                  solve, tool_factory)
 from .config import FetchConfig, SheathConfig, SandboxConfig
 from .handles import Handle, HandleStore
 from .input_trees import InputTree
@@ -39,7 +39,7 @@ __all__ = [
     "ContainerSandbox",
     "Session", "SubagentSpec", "SpawnPolicy",
     "Behaviors", "PromptOverrides", "Override", "Fragment", "FRAGMENTS",
-    "Profile", "ProfileError", "load_profile", "lock_profile", "check_profile",
+    "Profile", "ProfileError", "load_profile", "lock_profile", "check_profile", "diff_profile",
     "Lock", "LockError", "DriftReport",
     "Conversation", "SessionManager",
     "StatusBus", "StatusEvent", "report_progress",

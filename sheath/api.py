@@ -383,20 +383,29 @@ def lock_profile(path: Profile | str | os.PathLike, *, probe: bool = False) -> L
     ``sheath.lock``; return the lock written. The capture builds the agents with recording
     clients and connects the MCP servers to list their tools; no model is called. With
     ``probe=True``, one minimal call per configured model records the model ids it answers as
-    (``snapshots``): the only path that calls a model.
+    (``snapshots``): the only path that calls a model. Without it, the previous lock's
+    snapshots are kept for each model still configured (none if it cannot be read).
 
     Raises ``ProfileError`` for a profile that cannot be loaded or built, and ``LockError``
     (naming the server) when an MCP server cannot be connected; nothing is written then."""
-    from .lock import write_lock
-    from .lock_capture import capture_full, probe_models
+    from .lock import LockError, read_lock, write_lock
+    from .lock_capture import capture_full, configured_models, probe_models
 
     profile, _ = _load(path)
+    kept: dict[str, str] = {}
+    if not probe:
+        try:
+            previous = read_lock(profile.root)
+        except LockError:
+            previous = None
+        if previous is not None:
+            models = configured_models(profile)
+            kept = {m: s for m, s in previous.snapshots.items() if m in models}
 
     async def capture() -> Lock:
         lock = await capture_full(profile)
-        if probe:
-            lock = dataclasses.replace(lock, snapshots=await probe_models(profile))
-        return lock
+        snapshots = await probe_models(profile) if probe else kept
+        return dataclasses.replace(lock, snapshots=snapshots)
 
     lock = asyncio.run(capture())
     write_lock(profile.root, lock)
@@ -425,6 +434,21 @@ def check_profile(path: Profile | str | os.PathLike, *, static: bool = False) ->
     report = compare(_without_servers(locked, unreachable), current)
     return dataclasses.replace(report,
                                not_checked=tuple(f'MCP server "{n}"' for n in unreachable))
+
+
+def diff_profile(path: Profile | str | os.PathLike) -> str:
+    """A unified diff of the profile folder's ``sheath.lock`` against a fresh full capture
+    (``""`` when they match); writes nothing, calls no model. Raises ``LockError`` when there
+    is no lock, it cannot be read, or an MCP server cannot be connected; ``ProfileError`` for
+    a profile that cannot be loaded or built."""
+    from .lock import diff, read_lock
+    from .lock_capture import capture_full
+
+    profile, folder = _load(path)
+    locked = read_lock(profile.root)
+    if locked is None:
+        raise _missing_lock_error(folder)
+    return diff(locked, asyncio.run(capture_full(profile)))
 
 
 def _without_servers(lock: Lock, names: tuple[str, ...]) -> Lock:

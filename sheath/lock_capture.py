@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import inspect
 import importlib.metadata as md
 import json
 import os
@@ -28,6 +29,7 @@ import re
 import shutil
 import sys
 import tempfile
+import warnings
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -59,6 +61,7 @@ __all__ = [
     "capture_reachable",
     "capture_static",
     "capture_versions",
+    "configured_models",
     "probe_models",
     "static_agents",
 ]
@@ -533,9 +536,23 @@ async def _run_capture(profile: Profile, root: Path) -> _Run:
     return what each first request carried. MCP servers are connected for the run only."""
     guards = _ConnectGuards()
     try:
-        return await _run(profile, root, guards)
+        with warnings.catch_warnings():
+            # The framework flags some of what sheath builds (its agent loop middleware) as
+            # experimental; that is for a run to say, not for a lock command.
+            warnings.simplefilter("ignore", _experimental_warning())
+            return await _run(profile, root, guards)
     finally:
         guards.restore()   # a module-level MCP tool object gets its own connect back
+
+
+def _experimental_warning() -> type[Warning]:
+    """The framework's warning for experimental features (any ``FutureWarning`` if it moved:
+    its staged-feature warnings derive from it)."""
+    try:
+        from agent_framework._feature_stage import ExperimentalWarning
+    except ImportError:
+        return FutureWarning
+    return ExperimentalWarning
 
 
 async def _run(profile: Profile, root: Path, guards: _ConnectGuards) -> _Run:
@@ -708,12 +725,23 @@ def _server(source: str, tool: Any) -> McpLock:
 
 # --- probe ------------------------------------------------------------------------------------
 
+def configured_models(profile: Profile) -> set[str]:
+    """Every model the profile can run on: the top agent's, each role's, and each one
+    ``[spawn]`` allows."""
+    out = set(capture_models(profile).values())
+    if profile.spawn is not None:
+        out.update(profile.spawn.models)
+    return out
+
+
 async def probe_models(profile: Profile) -> dict[str, str]:
-    """``{model name: model id the provider answered as}`` for each distinct model the top
-    agent and its roles are configured with: one minimal call each (``PROBE_PROMPT``, at most
+    """``{model name: model id the provider answered as}`` for each of
+    ``configured_models``: one minimal call each (``PROBE_PROMPT``, at most
     ``PROBE_MAX_TOKENS`` tokens), through the clients the profile's ``[model]`` builds
-    (``client_factory`` for ``provider = "factory"``). A model whose response carries no model
-    id is left out. This is the only part of the lock that calls a model."""
+    (``client_factory`` for ``provider = "factory"``), each closed after its call. A model
+    whose response carries no model id (or not a string) is left out. A response cut short
+    by the token budget still carries the id the provider answered as, and is recorded.
+    This is the only part of the lock that calls a model."""
     from agent_framework import Message
 
     from .api import _default_openai_client
@@ -722,7 +750,7 @@ async def probe_models(profile: Profile) -> dict[str, str]:
 
     factory = _client_factory(profile.root, profile.model)
     out: dict[str, str] = {}
-    for name in sorted(set(capture_models(profile).values())):
+    for name in sorted(configured_models(profile)):
         if factory is not None:
             # A user factory's error becomes a ProfileError naming model.client_factory.
             client = _first_client(factory, dataclasses.replace(profile.model, name=name))
@@ -730,13 +758,25 @@ async def probe_models(profile: Profile) -> dict[str, str]:
         try:
             if factory is None:
                 client = _default_openai_client(name)
-            if not _lacks_store_option(client):
-                options["store"] = profile.model.store   # as a run sends it
-            response = await client.get_response(
-                [Message(role="user", contents=[PROBE_PROMPT])], options=options)
+            try:
+                if not _lacks_store_option(client):
+                    options["store"] = profile.model.store   # as a run sends it
+                response = await client.get_response(
+                    [Message(role="user", contents=[PROBE_PROMPT])], options=options)
+            finally:
+                await _close(client)
         except Exception as e:
             raise LockError(f"the probe of model {name!r} failed: {type(e).__name__}: {e}") from e
         model_id = getattr(response, "model", None)
         if isinstance(model_id, str) and model_id:
             out[name] = model_id
     return out
+
+
+async def _close(client: Any) -> None:
+    """``client.close()``, awaited when it is a coroutine; nothing for a client without it."""
+    close = getattr(client, "close", None)
+    if callable(close):
+        result = close()
+        if inspect.isawaitable(result):
+            await result
