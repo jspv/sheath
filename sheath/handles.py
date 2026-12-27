@@ -26,6 +26,7 @@ _TEXT_END_CHARS = 1000
 _TAIL_READ_BYTES = 4 * _TEXT_END_CHARS  # a UTF-8 character is at most 4 bytes
 _SUMMARY_CHARS = 4000
 _MAX_NOTE_CHARS = 200
+_SUMMARY_STRING_CHARS = 500  # source and note are the first things cut in a long summary
 # Summary fields that may be cut short once the schema and preview have been. ``id``, ``kind``
 # and the counts are never touched.
 _TRIMMABLE = ("source", "note", "description", "content_type", "path", "input_id")
@@ -145,6 +146,11 @@ def _head_tail(handle_id: str, head: str, tail: str, size: int) -> str:
     return f"{head}\n… {omitted} bytes omitted; full content in {handle_id} …\n{tail}"
 
 
+def _clip(text: str, length: int) -> str:
+    """``text`` if it has at most ``length`` characters, else cut to that with a final "…"."""
+    return text if len(text) <= length else text[:length - 1] + "…"
+
+
 def _fit(out: dict[str, Any], n: int, max_chars: int,
          build: Callable[[int], dict[str, Any]]) -> None:
     """Update ``out`` with ``build(k)`` for the largest ``k`` in ``0..n`` that keeps its JSON
@@ -195,7 +201,9 @@ class Handle:
     def summary(self, max_chars: int = _SUMMARY_CHARS) -> dict[str, Any]:
         """Context-facing view, at most ``max_chars`` long as serialized by ``json.dumps``.
 
-        Schema columns are trimmed first, then the preview, then any other long string.
+        A view over the limit is cut in this order, only as far as it needs: ``source`` and
+        ``note`` to 500 characters; schema columns from the end, sparing those that fit in
+        half the limit; the preview; then the remaining columns and any other long string.
         ``id``, ``kind``, ``n_rows`` and ``n_cols`` are always kept, so a limit smaller than
         those need cannot be met.
         """
@@ -208,25 +216,43 @@ class Handle:
         def fits() -> bool:
             return len(json.dumps(out)) <= max_chars
 
-        if not fits() and columns:
-            _fit(out, len(columns), max_chars,
-                 lambda k: {"schema": dict(columns[:k]), "schema_omitted": total - k})
+        def drop_columns(floor: int) -> None:
+            """Drop columns from the end, as needed, but keep at least the first ``floor``."""
+            shown = len(out.get("schema") or {})
+            if not fits() and shown > floor:
+                _fit(out, shown - floor, max_chars,
+                     lambda k: {"schema": dict(columns[:floor + k]),
+                                "schema_omitted": total - floor - k})
+
+        if fits():
+            return out
+        for key in ("source", "note"):
+            if isinstance(out.get(key), str):
+                out[key] = _clip(out[key], _SUMMARY_STRING_CHARS)
+        spared = 0
+        while (spared < len(columns)
+               and len(json.dumps(dict(columns[:spared + 1]))) <= max_chars // 2):
+            spared += 1
+        drop_columns(spared)
         if not fits():
             self._trim_preview(out, max_chars)
+        drop_columns(0)
         for key in sorted((k for k in _TRIMMABLE if isinstance(out.get(k), str)),
                           key=lambda k: len(json.dumps(out[k])), reverse=True):
             if fits():
                 break
             text = out[key]
-            _fit(out, len(text), max_chars, lambda k: {key: text[:k]})
+            _fit(out, max(0, len(text) - 1), max_chars,
+                 lambda k: {key: _clip(text, k + 1)})
         return out
 
     def _trim_preview(self, out: dict[str, Any], max_chars: int) -> None:
         """Shorten ``out["preview"]``. A json or text preview keeps both ends of the file and
-        states the bytes left out; any other keeps its start."""
+        states the bytes left out; any other keeps its start and ends with "…"."""
         preview = self.preview
         if self.kind not in ("json", "text") or self.input_id is not None:
-            _fit(out, len(preview), max_chars, lambda k: {"preview": preview[:k]})
+            _fit(out, max(0, len(preview) - 1), max_chars,
+                 lambda k: {"preview": _clip(preview, k + 1)})
             return
         head, tail = self.ends or (preview, preview)
         longest = len(head) if self.ends else len(preview) // 2

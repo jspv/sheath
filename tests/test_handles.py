@@ -1116,3 +1116,56 @@ def test_put_normalized_propagates_unconvertible(tmp_path, monkeypatch):
     with pytest.raises(Unconvertible):
         store.put_normalized(Normalized("text", "bad \ud800"), "t")
     assert _stored_files(store) == [] and store.manifest() == {}
+
+
+def _cjk_frame():
+    return pd.DataFrame({f"列{i}": ["漢" * 40] * 5 for i in range(10)})
+
+
+def test_cjk_frame_keeps_columns_and_preview(tmp_path):
+    summary = HandleStore(tmp_path).put(_cjk_frame(), source="t").summary()
+    assert _size(summary) <= 4000
+    assert len(summary["schema"]) == 10 and "schema_omitted" not in summary
+    assert "漢" in summary["preview"] and summary["preview"].endswith("…")
+
+
+@pytest.mark.parametrize("field", ["source", "note"])
+def test_long_string_is_shortened_before_schema_and_preview(tmp_path, field):
+    store = HandleStore(tmp_path)
+    kw = {"source": "t", "note": None} | {field: "u" * 5000}
+    h = store.put(pd.DataFrame({f"c{i}": ["v" * 20] * 5 for i in range(10)}), **kw)
+    summary = h.summary()
+    assert summary[field] == "u" * 499 + "…"
+    assert len(summary["schema"]) == 10 and summary["preview"] == h.preview
+    text = store.put("a" * 5000, **kw).summary()
+    assert text[field] == "u" * 499 + "…"
+    assert text["preview"] == "a" * 1000 + "\n… 3000 bytes omitted; full content in h2 …\n" + "a" * 1000
+
+
+def test_long_strings_are_left_alone_under_the_limit(tmp_path):
+    h = HandleStore(tmp_path).put("x", source="u" * 600)
+    assert h.summary()["source"] == "u" * 600
+
+
+def test_schema_keeps_half_the_budget_while_the_preview_shrinks(tmp_path):
+    frame = pd.DataFrame({f"{i:03d}{'列' * 5}": [1] for i in range(200)})
+    summary = HandleStore(tmp_path).put(frame, source="t").summary()
+    assert _size(summary) <= 4000 and summary["preview"]
+    kept = len(json.dumps(summary["schema"]))
+    assert 1800 < kept <= 2000
+    assert summary["schema_omitted"] == 200 - len(summary["schema"])
+
+
+@pytest.mark.parametrize("char", ["u", "漢"])
+def test_everything_long_at_once_stays_within_the_limit(tmp_path, char):
+    store = HandleStore(tmp_path)
+    frame = pd.DataFrame({f"{i:03d}{char * 125}": [char * 500] * 5 for i in range(200)})
+    for obj in (frame, char * 9000):
+        h = store.put(obj, source=char * 5000, note=char * 5000)
+        for limit in (4000, 1000, 400):
+            summary = h.summary(limit)
+            assert _size(summary) <= limit
+            assert {"id", "kind", "path", "source", "note", "preview"} <= set(summary)
+    if char == "u":
+        summary = store.summary("h1")
+        assert summary["schema"] and summary["preview"]
