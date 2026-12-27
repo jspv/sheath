@@ -163,8 +163,10 @@ class Sheath:
         ``agent_kwargs``, which merges over the profile's key by key (``default_options`` one
         level down). ``client_factory=`` without ``client=`` replaces only the factory (used
         for sub-agents); the main client is still built from the profile's ``[model]``,
-        just as ``Sheath`` keeps the two apart. Raises ``ProfileError`` for a profile that
-        cannot be loaded or built.
+        just as ``Sheath`` keeps the two apart. A keyword whose ``Sheath`` default is ``None``
+        (``client=None``, ``client_factory=None``, ``config=None``, ...) counts as not given:
+        ``None`` means "the default", and a profile's default is its own value. Raises
+        ``ProfileError`` for a profile that cannot be loaded or built.
 
         Profile tools are trusted host code: every reference is imported in this process, and
         any callable it names becomes a tool the model can call, running outside the sandbox.
@@ -174,6 +176,8 @@ class Sheath:
         if unknown:
             raise TypeError(f"Sheath.from_profile() got unexpected keyword arguments: "
                             f"{', '.join(unknown)}")
+        kwargs = {k: v for k, v in kwargs.items()
+                  if not (v is None and k in _NONE_DEFAULT_KEYWORDS)}
         from .profile_build import _build
         from .profiles import Profile, load_profile
 
@@ -313,6 +317,10 @@ class Sheath:
 
 
 _INIT_KEYWORDS = frozenset(inspect.signature(Sheath.__init__).parameters) - {"self"}
+# The keywords for which ``Sheath(...)`` reads ``None`` as "use the default".
+_NONE_DEFAULT_KEYWORDS = frozenset(
+    name for name, param in inspect.signature(Sheath.__init__).parameters.items()
+    if name != "self" and param.default is None)
 
 
 def solve(problem: str, *, tools: list | None = None,

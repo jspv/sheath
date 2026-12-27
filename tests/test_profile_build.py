@@ -529,3 +529,54 @@ def test_role_tool_import_error_names_the_role_file(tmp_path):
         build_sheath_kwargs(load_profile(folder))
     file, key, message = _problem(err)
     assert (file, key) == ("agents/calc.toml", "tools.python[0]") and "nope" in message
+
+
+def test_from_profile_client_none_uses_the_profile_endpoint(tmp_path, monkeypatch):
+    """``client=None`` means "build the default", and a profile's default is its [model]."""
+    from profile_helpers import ENDPOINT_MODEL, stub_http
+    seen = stub_http(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-default-openai-key")
+    monkeypatch.setenv("SHEATH_TEST_PROFILE_KEY", "sk-profile-key")
+    folder = write_profile(tmp_path, BASE.replace('[model]\nname = "m1"\n', ENDPOINT_MODEL))
+    for kwargs in ({"client": None}, {"client": None, "client_factory": None}):
+        seen.clear()
+        Sheath.from_profile(folder, root_dir=tmp_path / "r", **kwargs).solve("go")
+        assert seen, kwargs
+        assert {r.url.host for r in seen} == {"models.example.test"}, kwargs
+        assert {r.headers.get("authorization") for r in seen} == {"Bearer sk-profile-key"}
+
+
+def test_from_profile_client_none_calls_the_profile_factory(tmp_path, monkeypatch):
+    from profile_helpers import FACTORY_MODEL, FACTORY_MODULE, stub_http
+    seen = stub_http(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-default-openai-key")
+    folder = write_profile(tmp_path, BASE.replace('[model]\nname = "m1"\n', FACTORY_MODEL),
+                           {"tools/__init__.py": "", "tools/client.py": FACTORY_MODULE})
+    for kwargs in ({"client": None}, {"client_factory": None},
+                   {"client": None, "client_factory": None}):
+        sheath = Sheath.from_profile(folder, root_dir=tmp_path / "r", **kwargs)
+        assert sheath.solve("go").final_text == "from-factory-m1", kwargs
+        assert sheath._client_factory is not None, kwargs
+    assert seen == []
+
+
+def test_from_profile_none_keywords_keep_the_profile_values(tmp_path):
+    """Every keyword whose ``Sheath`` default is ``None`` treats ``None`` as not given."""
+    folder = write_profile(tmp_path, BASE + '[behaviors]\nplan = true\n[spawn]\nmodels = ["m1"]\n'
+                           '[tools]\npython = ["profile_helpers:fake_client_factory"]\n'
+                           '[limits]\ntool_loop_max_iterations = 7\n',
+                           {"instructions.md": "Domain rules."})
+    toml = folder / "sheath.toml"
+    toml.write_text(toml.read_text().replace('name = "t"\n',
+                                             'name = "t"\ninstructions = "instructions.md"\n'))
+    given = Sheath.from_profile(folder)
+    none = Sheath.from_profile(folder, config=None, tools=None, agent_instructions=None,
+                               agent_kwargs=None, subagents=None, spawn=None, behaviors=None,
+                               prompt_overrides=None, on_status=None, on_publish=None,
+                               subagent_middleware=None)
+    assert none.config == given.config
+    assert none._tools == given._tools
+    assert none._agent_instructions == given._agent_instructions == "Domain rules."
+    assert none._behaviors == given._behaviors
+    assert none._spawn == given._spawn
+    assert none._prompt_overrides == given._prompt_overrides

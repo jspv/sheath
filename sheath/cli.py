@@ -141,7 +141,10 @@ def _cmd_run(argv: list[str], client) -> int:
         profile = load_profile(args.dir)
         for notice in profile.notices:
             print(f"notice: {notice}", file=sys.stderr)
-        agent = Sheath.from_profile(profile, root_dir=args.root, client=client)
+        # An injected client (tests) replaces the profile's; otherwise the profile's [model]
+        # builds it.
+        extra = {} if client is None else {"client": client}
+        agent = Sheath.from_profile(profile, root_dir=args.root, **extra)
         # The run itself captures its errors in the result; what escapes solve() is raised
         # while the agent is set up: an unset { env } variable of an MCP server (a
         # ProfileError), or a setting sheath refuses when building the agent.

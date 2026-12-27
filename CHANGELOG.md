@@ -54,7 +54,10 @@ loop ends.
 - **New:** `load_profile(path)` (offline: runs no code, opens no connection) returning a frozen
   `Profile`, or raising `ProfileError` with every problem; `Sheath.from_profile(profile_or_path,
   root_dir=None, **kwargs)`, where any `Sheath(...)` keyword replaces the profile's value
-  (`agent_kwargs` merges). Profile tools are trusted host code: they are imported into the host
+  (`agent_kwargs` merges); a keyword passed as `None` whose `Sheath` default is `None`
+  (`client=None`, `client_factory=None`, `config=None`, ...) counts as not given, so the
+  profile's value (its `[model]` client included) is used. `sheath run` builds the top agent's
+  client from the profile's `[model]` (its endpoint, key variable or factory). Profile tools are trusted host code: they are imported into the host
   process and run outside the sandbox.
 - **New:** a non-default model endpoint (`[model] base_url`, or `provider = "azure_openai"`,
   which also requires `azure_endpoint`) requires `api_key = { env = "NAME" }`, so

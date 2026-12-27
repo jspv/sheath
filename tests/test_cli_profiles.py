@@ -270,3 +270,46 @@ def test_run_build_value_error_is_an_error_line(tmp_path, capsys):
     assert code == 1
     assert "error: " in out and "subagent_max_concurrent" in out
     assert client.requests == []
+
+
+def _with_model(d: Path, model: str) -> None:
+    toml = d / "sheath.toml"
+    body = toml.read_text()
+    assert '[model]\nname = "gpt-6.1-sol"\n' in body
+    toml.write_text(body.replace('[model]\nname = "gpt-6.1-sol"\n', model))
+
+
+def test_run_without_a_client_uses_the_profile_endpoint(tmp_path, capsys, monkeypatch):
+    """No injected client: the top agent's request goes to the profile's base_url with the
+    profile's key, never to the default endpoint with OPENAI_API_KEY."""
+    from profile_helpers import ENDPOINT_MODEL, stub_http
+    seen = stub_http(monkeypatch)
+    work = tmp_path / "cwd"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-default-openai-key")
+    monkeypatch.setenv("SHEATH_TEST_PROFILE_KEY", "sk-profile-key")
+    d = _init(tmp_path)
+    _with_model(d, ENDPOINT_MODEL)
+    run_cli(["run", str(d), "go", "--root", str(tmp_path / "r")])
+    assert seen, "the run sent no model request"
+    assert {r.url.host for r in seen} == {"models.example.test"}
+    assert {r.headers.get("authorization") for r in seen} == {"Bearer sk-profile-key"}
+
+
+def test_run_without_a_client_calls_the_profile_factory(tmp_path, capsys, monkeypatch):
+    from profile_helpers import FACTORY_MODEL, FACTORY_MODULE, stub_http
+    seen = stub_http(monkeypatch)
+    work = tmp_path / "cwd"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-default-openai-key")
+    d = _init(tmp_path)
+    _with_model(d, FACTORY_MODEL)
+    (d / "tools").mkdir()
+    (d / "tools" / "__init__.py").write_text("")
+    (d / "tools" / "client.py").write_text(FACTORY_MODULE)
+    capsys.readouterr()
+    assert run_cli(["run", str(d), "go", "--root", str(tmp_path / "r")]) == 0
+    assert "from-factory-m1" in capsys.readouterr().out
+    assert seen == []
