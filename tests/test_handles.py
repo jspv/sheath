@@ -1,7 +1,10 @@
+import json
+
 import pandas as pd
 import pytest
 
 from sheath.handles import HandleStore
+from sheath.runtime._normalize import Normalized, TooLarge, Unconvertible
 
 
 def test_put_and_get_json_roundtrip(tmp_path):
@@ -205,11 +208,11 @@ def test_describe_text_and_json_bound_the_preview(tmp_path):
     store = HandleStore(tmp_path / "r")
     text_path = store.root / "handles" / "x.txt"
     text_path.write_text("z" * 10_000, encoding="utf-8")
-    assert len(store._describe_textual(text_path)["preview"]) == 800
+    assert len(store._describe_textual(text_path)["preview"]) < 2100
 
     json_path = store.root / "handles" / "x.json"
     json_path.write_text('["' + "z" * 10_000 + '"]', encoding="utf-8")
-    assert len(store._describe_textual(json_path)["preview"]) == 800
+    assert len(store._describe_textual(json_path)["preview"]) < 2100
 
 
 def _write_parquet(store, rel="handles/h9.parquet", rows=3):
@@ -289,7 +292,7 @@ def test_adopt_bounds_preview_of_huge_file(tmp_path):
     p = store.root / "handles" / "big.txt"
     p.write_text("z" * 5_000_000, encoding="utf-8")
     handle = store.adopt(id="h9", kind="text", path="handles/big.txt", source="run_python")
-    assert len(handle.preview) == 800          # context cannot be flooded
+    assert len(handle.preview) < 2100          # context cannot be flooded
     assert handle.bytes == 5_000_000
 
 
@@ -351,8 +354,8 @@ def test_describe_textual_does_not_read_the_whole_file(tmp_path, monkeypatch):
     monkeypatch.setattr(PathlibPath, "open", spy)
     described = store._describe_textual(path)
 
-    assert reads == [800]              # a bounded read, never read() or read(-1)
-    assert len(described["preview"]) == 800
+    assert reads == [2001, 4000]       # bounded reads, never read() or read(-1)
+    assert len(described["preview"]) < 2100
     assert described["bytes"] == 5_000_000
 
 
@@ -907,3 +910,209 @@ def test_legacy_manifest_read_is_capped(tmp_path, monkeypatch):
     store = HandleStore(tmp_path)
     assert "h1" not in store.manifest()          # oversized legacy manifest is not read
     assert "_manifest.json" not in reads          # and never slurped unbounded
+
+
+# --- head-and-tail previews, notes, summary cap, put_normalized ---------------------------
+
+
+def _size(summary):
+    return len(json.dumps(summary))
+
+
+def _wide_frame(n_cols=200):
+    return pd.DataFrame({f"{i:03d}{'c' * 125}": [1] for i in range(n_cols)})
+
+
+def _mixed_frame():
+    return pd.DataFrame({"a": [1, "two"]})
+
+
+def _stored_files(store):
+    return sorted(p.name for p in store.dir.iterdir())
+
+
+def _omitted(preview):
+    head, rest = preview.split("\n… ", 1)
+    count, tail = rest.split(" bytes omitted; full content in ", 1)
+    return head, int(count), tail.split(" …\n", 1)[1]
+
+
+def test_text_preview_whole_at_2000(tmp_path):
+    text = "abcde" * 400
+    assert HandleStore(tmp_path).put(text, source="t").preview == text
+
+
+def test_text_preview_head_and_tail(tmp_path):
+    h = HandleStore(tmp_path).put("A" * 1000 + "B" * 5000 + "C" * 1000, source="t")
+    assert h.preview == (
+        "A" * 1000 + "\n… 5000 bytes omitted; full content in h1 …\n" + "C" * 1000
+    )
+
+
+@pytest.mark.parametrize("text", [
+    "é" * 10_000,
+    "a" + "é" * 10_000,           # the tail window starts inside a character
+    "😀" * 3000 + "a",
+    "x\r\n" * 3000,               # newlines are not translated, so bytes still add up
+])
+def test_preview_tail_multibyte(tmp_path, text):
+    store = HandleStore(tmp_path)
+    h = store.put(text, source="t")
+    head, omitted, tail = _omitted(h.preview)
+    assert "�" not in h.preview
+    assert head == text[:1000]
+    assert text.endswith(tail) and len(tail) >= 999
+    assert omitted == h.bytes - len(head.encode()) - len(tail.encode())
+
+
+def test_wide_frame_summary_is_capped(tmp_path):
+    summary = HandleStore(tmp_path).put(_wide_frame(), source="t").summary()
+    assert _size(summary) <= 4000
+    assert summary["n_cols"] == 200 and summary["n_rows"] == 1
+    assert summary["schema"]
+    assert summary["schema_omitted"] == 200 - len(summary["schema"])
+
+
+def test_summary_counts_columns_the_describer_left_out(tmp_path):
+    h = HandleStore(tmp_path).put(pd.DataFrame({f"c{i}": [1] for i in range(300)}),
+                                  source="t")
+    summary = h.summary(20_000)
+    assert len(summary["schema"]) == 200 and summary["schema_omitted"] == 100
+
+
+def test_small_summary_keeps_its_shape(tmp_path):
+    summary = HandleStore(tmp_path).put(pd.DataFrame({"a": [1]}), source="t").summary()
+    assert set(summary) == {"id", "kind", "path", "source", "bytes", "preview", "schema",
+                            "n_rows", "n_cols"}
+
+
+@pytest.mark.parametrize("char", ["漢", "😀"])
+def test_cjk_summary_is_capped(tmp_path, char):
+    h = HandleStore(tmp_path).put(char * 5000, source="t")
+    summary = h.summary()
+    assert 3900 < _size(summary) <= 4000          # trimmed no further than needed
+    head, omitted, tail = _omitted(summary["preview"])
+    assert head and tail and set(head + tail) == {char}
+    assert omitted == h.bytes - len(head.encode()) - len(tail.encode())
+    assert _omitted(h.preview)[0] == char * 1000  # the handle itself is untouched
+
+
+def test_whole_preview_that_is_trimmed_says_so(tmp_path):
+    h = HandleStore(tmp_path).put("漢" * 1500, source="t")
+    head, omitted, tail = _omitted(h.summary()["preview"])
+    assert omitted == h.bytes - len(head.encode()) - len(tail.encode()) > 0
+
+
+@pytest.mark.parametrize("field", ["source", "note"])
+def test_summary_is_capped_whatever_is_long(tmp_path, field):
+    store = HandleStore(tmp_path)
+    kw = {"source": "t", "note": None} | {field: "漢" * 10_000}
+    for obj in ("hello", _wide_frame(), b"raw"):
+        summary = store.put(obj, **kw).summary()
+        assert _size(summary) <= 4000
+        assert {"id", "kind", "path", field} <= set(summary)
+    assert store.put(_mixed_frame().astype(str), **kw).summary()["n_rows"] == 2
+
+
+def test_summary_is_capped_when_everything_is_long(tmp_path):
+    (tmp_path / "inputs").mkdir()
+    (tmp_path / "inputs" / "a.csv").write_text("漢" * 800, encoding="utf-8")
+    store = HandleStore(tmp_path)
+    h = store.put_input(path="inputs/a.csv", source="s" * 9000, input_id="i" * 9000,
+                        content_type="c" * 9000, description="d" * 9000)
+    assert _size(h.summary()) <= 4000 and h.summary()["id"] == h.id
+
+
+def test_long_strings_survive_rehydration_untrimmed(tmp_path):
+    (tmp_path / "inputs").mkdir()
+    (tmp_path / "inputs" / "a.csv").write_text("x", encoding="utf-8")
+    store = HandleStore(tmp_path)
+    up = store.put_input(path="inputs/a.csv", source="s" * 9000, input_id="i" * 9000)
+    again = HandleStore(tmp_path).manifest_handles()[up.id]
+    assert again.source == "s" * 9000 and again.input_id == "i" * 9000
+
+
+def test_non_string_source_in_a_manifest_is_not_believed(tmp_path):
+    store = HandleStore(tmp_path)
+    h = store.put("x", source="t")
+    record = {"id": h.id, "kind": "text", "path": h.path, "source": ["y" * 100] * 100}
+    assert store.register(record).source == "unknown"
+
+
+def test_put_and_adopt_file_take_a_note(tmp_path):
+    store = HandleStore(tmp_path)
+    assert store.put("x", source="t", note="partial").summary()["note"] == "partial"
+    assert "note" not in store.put("x", source="t").summary()
+    for note, expected in (("n" * 500, "n" * 200), ({"a": 1}, None), ("", None)):
+        src = tmp_path / "payload"
+        src.write_text("x", encoding="utf-8")
+        h = store.adopt_file(id=store._new_id() + "a", kind="text", src=src, source="s",
+                             note=note)
+        assert h.note == expected
+
+
+def test_note_is_dropped_on_rehydration(tmp_path):
+    h = HandleStore(tmp_path).put("x", source="t", note="partial")
+    assert HandleStore(tmp_path).manifest_handles()[h.id].note is None
+
+
+def test_put_normalized_stores_each_kind(tmp_path):
+    store = HandleStore(tmp_path)
+    for value, kind in ((pd.DataFrame({"a": [1]}), "dataframe"), ({"a": 1}, "json"),
+                        ("hi", "text"), (b"hi", "binary"), (7, "json")):
+        h = store.put_normalized(Normalized(kind, value, "n"), "t")
+        assert (h.kind, h.note) == (kind, "n")
+    h = store.put_normalized(Normalized("binary", b"%PDF"), "t", ext=".pdf")
+    assert h.path.endswith(".pdf")
+
+
+def test_unwritable_frame_falls_back(tmp_path):
+    store = HandleStore(tmp_path)
+    h = store.put_normalized(Normalized("dataframe", _mixed_frame(), "from a Series"), "t")
+    assert h.kind == "json" and h.id == "h1"
+    assert h.note.startswith("from a Series; ") and "pd.DataFrame(**load(" in h.note
+    assert store.get(h.id)["data"] == [[1], ["two"]]
+    assert _stored_files(store) == ["h1.json"]
+
+
+def test_frame_that_cannot_be_described_falls_back(tmp_path, monkeypatch):
+    store = HandleStore(tmp_path)
+
+    def boom(path):
+        raise ValueError("no")
+
+    monkeypatch.setattr(store, "_describe_dataframe", boom)
+    h = store.put_normalized(Normalized("dataframe", pd.DataFrame({"a": [1]})), "t")
+    assert h.kind == "json" and _stored_files(store) == ["h1.json"]
+    assert list(store.manifest()) == ["h1"]
+
+
+@pytest.mark.parametrize("kind,value", [
+    ("text", "x" * 100), ("json", ["x" * 100]), ("binary", b"x" * 100),
+    ("dataframe", pd.DataFrame({"a": range(100)})), ("dataframe", _mixed_frame()),
+])
+def test_put_normalized_enforces_max_bytes_on_the_file(tmp_path, kind, value):
+    store = HandleStore(tmp_path)
+    with pytest.raises(TooLarge):
+        store.put_normalized(Normalized(kind, value), "t", max_bytes=10)
+    assert _stored_files(store) == [] and store.manifest() == {}
+    assert HandleStore(tmp_path).manifest() == {}
+
+
+def test_put_normalized_allows_exactly_max_bytes(tmp_path):
+    h = HandleStore(tmp_path).put_normalized(Normalized("text", "abc"), "t", max_bytes=3)
+    assert h.bytes == 3
+
+
+def test_put_normalized_propagates_unconvertible(tmp_path, monkeypatch):
+    store = HandleStore(tmp_path)
+
+    def refuse(df, *, max_bytes=None):
+        raise Unconvertible("nope")
+
+    monkeypatch.setattr("sheath.handles.frame_as_json", refuse)
+    with pytest.raises(Unconvertible):
+        store.put_normalized(Normalized("dataframe", _mixed_frame()), "t")
+    with pytest.raises(Unconvertible):
+        store.put_normalized(Normalized("text", "bad \ud800"), "t")
+    assert _stored_files(store) == [] and store.manifest() == {}

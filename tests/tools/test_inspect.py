@@ -14,7 +14,15 @@ def test_inspect_text_handle_returns_more_preview(tmp_path):
     h = sess.store.put("line\n" * 100, source="s")
     out = inspect_handle(sess, h.id, rows=10)
     assert out["kind"] == "text"
-    assert out["preview"].count("line") == 10  # more than the stored summary preview
+    assert out["preview"].count("line") == 10  # cut to the requested number of lines
+
+
+def test_inspect_shows_more_columns(tmp_path):
+    sess = _session(tmp_path)
+    h = sess.store.put(pd.DataFrame({f"{i:03d}{'c' * 125}": [1] for i in range(200)}),
+                       source="s")
+    out = inspect_handle(sess, h.id)
+    assert len(out["schema"]) > len(h.summary()["schema"])
 
 
 def test_inspect_dataframe_returns_head_rows(tmp_path):

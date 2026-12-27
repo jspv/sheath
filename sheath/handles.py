@@ -17,8 +17,18 @@ from typing import Any
 
 from . import workspace
 from .paths import PathEscapesRootError, safe_path
+from .runtime._normalize import Normalized, TooLarge, Unconvertible, frame_as_json
 
-_PREVIEW_CHARS = 800
+_PREVIEW_CHARS = 800  # dataframe and uploaded-input previews
+# json and text previews: whole up to this many characters, else the head and the tail.
+_TEXT_WHOLE_CHARS = 2000
+_TEXT_END_CHARS = 1000
+_TAIL_READ_BYTES = 4 * _TEXT_END_CHARS  # a UTF-8 character is at most 4 bytes
+_SUMMARY_CHARS = 4000
+_MAX_NOTE_CHARS = 200
+# Summary fields that may be cut short once the schema and preview have been. ``id``, ``kind``
+# and the counts are never touched.
+_TRIMMABLE = ("source", "note", "description", "content_type", "path", "input_id")
 _PREVIEW_ROWS = 5
 _MAX_SCHEMA_COLS = 200
 _MAX_COL_NAME_CHARS = 128
@@ -125,6 +135,30 @@ class HandleIdReuseError(ValueError):
         self.handle_id = handle_id
 
 
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8", errors="surrogatepass"))
+
+
+def _head_tail(handle_id: str, head: str, tail: str, size: int) -> str:
+    """The two ends of a ``size``-byte file around a count of the bytes not shown."""
+    omitted = max(0, size - _utf8_len(head) - _utf8_len(tail))
+    return f"{head}\n… {omitted} bytes omitted; full content in {handle_id} …\n{tail}"
+
+
+def _fit(out: dict[str, Any], n: int, max_chars: int,
+         build: Callable[[int], dict[str, Any]]) -> None:
+    """Update ``out`` with ``build(k)`` for the largest ``k`` in ``0..n`` that keeps its JSON
+    within ``max_chars`` (``build(0)`` if none does). The size must not shrink as ``k`` grows."""
+    lo, hi = 0, n
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(json.dumps(out | build(mid))) <= max_chars:
+            lo = mid
+        else:
+            hi = mid - 1
+    out.update(build(lo))
+
+
 @dataclass
 class Handle:
     id: str
@@ -143,16 +177,67 @@ class Handle:
     # Handle built by hand, or a record predating digests) -- get() then has nothing to
     # compare against and reads anyway.
     digest: str | None = None
+    note: str | None = None           # how the stored data differs from what was returned
+    # The two ends of a json/text file too long to preview whole, kept so that a shorter
+    # preview can still count the omitted bytes exactly. Never shown as a field.
+    ends: tuple[str, str] | None = None
 
-    def summary(self) -> dict[str, Any]:
-        """Context-facing view: drop None fields to keep it compact.
+    def record(self) -> dict[str, Any]:
+        """Every field worth persisting, untrimmed. None fields are dropped.
 
         The digest is dropped too: it is an internal integrity field, 64 hex characters of
         pure noise in model context, and it is re-derived from the file on rehydration
         rather than read back from the manifest.
         """
         return {k: v for k, v in asdict(self).items()
-                if v is not None and k != "digest"}
+                if v is not None and k not in ("digest", "ends")}
+
+    def summary(self, max_chars: int = _SUMMARY_CHARS) -> dict[str, Any]:
+        """Context-facing view, at most ``max_chars`` long as serialized by ``json.dumps``.
+
+        Schema columns are trimmed first, then the preview, then any other long string.
+        ``id``, ``kind``, ``n_rows`` and ``n_cols`` are always kept, so a limit smaller than
+        those need cannot be met.
+        """
+        out = self.record()
+        columns = list((self.schema or {}).items())
+        total = len(columns) if self.n_cols is None else self.n_cols
+        if self.schema is not None and total > len(columns):
+            out["schema_omitted"] = total - len(columns)
+
+        def fits() -> bool:
+            return len(json.dumps(out)) <= max_chars
+
+        if not fits() and columns:
+            _fit(out, len(columns), max_chars,
+                 lambda k: {"schema": dict(columns[:k]), "schema_omitted": total - k})
+        if not fits():
+            self._trim_preview(out, max_chars)
+        for key in sorted((k for k in _TRIMMABLE if isinstance(out.get(k), str)),
+                          key=lambda k: len(json.dumps(out[k])), reverse=True):
+            if fits():
+                break
+            text = out[key]
+            _fit(out, len(text), max_chars, lambda k: {key: text[:k]})
+        return out
+
+    def _trim_preview(self, out: dict[str, Any], max_chars: int) -> None:
+        """Shorten ``out["preview"]``. A json or text preview keeps both ends of the file and
+        states the bytes left out; any other keeps its start."""
+        preview = self.preview
+        if self.kind not in ("json", "text") or self.input_id is not None:
+            _fit(out, len(preview), max_chars, lambda k: {"preview": preview[:k]})
+            return
+        head, tail = self.ends or (preview, preview)
+        longest = len(head) if self.ends else len(preview) // 2
+        stem = Path(self.path).stem
+
+        def build(k: int) -> dict[str, Any]:
+            return {"preview": _head_tail(stem, head[:k], tail[-k:] if k else "", self.bytes)}
+
+        _fit(out, longest, max_chars, build)
+        if len(json.dumps(out)) > max_chars:  # no room even for the marker
+            out["preview"] = ""
 
 
 class HandleStore:
@@ -212,58 +297,108 @@ class HandleStore:
         raise TypeError(f"unsupported handle object type: {type(obj)!r}")
 
     def put(self, obj: Any, source: str, *, id: str | None = None,
-            kind: str | None = None, ext: str | None = None) -> Handle:
+            kind: str | None = None, ext: str | None = None,
+            note: str | None = None) -> Handle:
+        return self._put(obj, source, id=id, kind=kind, ext=ext, note=note)
+
+    def _put(self, obj: Any, source: str, *, id: str | None = None, kind: str | None = None,
+             ext: str | None = None, note: str | None = None,
+             max_bytes: int | None = None) -> Handle:
         kind = kind or self._detect_kind(obj)
         with self._lock:
             hid = id or self._new_id()
             if id is not None:
                 self._advance_counter(hid)  # keep auto-ids from colliding with an explicit id
             if kind == "dataframe":
-                handle = self._write_dataframe(hid, obj, source)
+                handle = self._write_dataframe(hid, obj, source, max_bytes)
             elif kind == "json":
-                handle = self._write_json(hid, obj, source)
+                handle = self._write_json(hid, obj, source, max_bytes)
             elif kind == "text":
-                handle = self._write_text(hid, obj, source)
+                handle = self._write_text(hid, obj, source, max_bytes)
             elif kind == "binary":
-                handle = self._write_binary(hid, obj, source, ext)
+                handle = self._write_binary(hid, obj, source, ext, max_bytes)
             else:
                 raise ValueError(f"unknown handle kind: {kind!r}")
+            handle.note = note
             self._handles[hid] = handle
             self._save_manifest()
             return handle
 
-    def _write_binary(self, hid: str, data: bytes, source: str, ext: str | None) -> Handle:
+    def put_normalized(self, n: Normalized, source: str, *, ext: str | None = None,
+                       max_bytes: int | None = None) -> Handle:
+        """Store ``normalize()`` output. A frame that cannot be written as Parquet is stored
+        as JSON instead, with a note saying how to rebuild it.
+
+        Raises ``TooLarge`` if the stored file would exceed ``max_bytes``, and
+        ``Unconvertible`` if the value cannot be written at all; neither leaves anything
+        behind.
+        """
+        options: dict[str, Any] = {"ext": ext, "max_bytes": max_bytes}
+        with self._lock:
+            if n.kind == "dataframe":
+                counter = self._counter
+                try:
+                    return self._put(n.value, source, kind=n.kind, note=n.note, **options)
+                except (TooLarge, OSError):
+                    raise
+                except Exception:  # noqa: BLE001 - pandas and pyarrow raise many types
+                    self._counter = counter  # nothing was stored under that id
+                fallback = frame_as_json(n.value, max_bytes=max_bytes)
+                note = "; ".join(x for x in (n.note, fallback.note) if x) or None
+                n = Normalized(fallback.kind, fallback.value, note)
+            try:
+                return self._put(n.value, source, kind=n.kind, note=n.note, **options)
+            except UnicodeError:
+                raise Unconvertible("the text is not valid Unicode") from None
+
+    def _store(self, kind: str, rel: str, write: Callable[[Path], Any],
+               max_bytes: int | None) -> dict[str, Any]:
+        """Write a payload to ``rel`` and describe it. Nothing is left behind if the file
+        is larger than ``max_bytes`` or cannot be written or described."""
+        path = self.root / rel
+
+        def checked(tmp: Path) -> None:
+            write(tmp)
+            if max_bytes is not None and tmp.stat().st_size > max_bytes:
+                raise TooLarge(max_bytes)
+
+        self._atomic(path, checked)
+        try:
+            return self._describe(kind, path)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+
+    def _write_binary(self, hid: str, data: bytes, source: str, ext: str | None,
+                      max_bytes: int | None) -> Handle:
         # Store raw bytes intact so the file (xls/pdf/image/...) stays readable by pandas,
         # Docling, etc. The extension is preserved so libraries can infer the format.
         rel = f"handles/{hid}{ext or '.bin'}"
-        path = self.root / rel
-        self._atomic(path, lambda tmp: tmp.write_bytes(bytes(data)))
-        return Handle(id=hid, kind="binary", path=rel, source=source,
-                      **self._describe("binary", path))
+        described = self._store("binary", rel, lambda tmp: tmp.write_bytes(bytes(data)),
+                                max_bytes)
+        return Handle(id=hid, kind="binary", path=rel, source=source, **described)
 
-    def _write_dataframe(self, hid: str, df: Any, source: str) -> Handle:
+    def _write_dataframe(self, hid: str, df: Any, source: str,
+                         max_bytes: int | None) -> Handle:
         rel = f"handles/{hid}.parquet"
-        path = self.root / rel
-        self._atomic(path, lambda tmp: df.to_parquet(tmp))
-        return Handle(id=hid, kind="dataframe", path=rel, source=source,
-                      **self._describe("dataframe", path))
+        described = self._store("dataframe", rel, lambda tmp: df.to_parquet(tmp), max_bytes)
+        return Handle(id=hid, kind="dataframe", path=rel, source=source, **described)
 
-    def _write_json(self, hid: str, obj: Any, source: str) -> Handle:
+    def _write_json(self, hid: str, obj: Any, source: str, max_bytes: int | None) -> Handle:
         # ``default=str`` keeps non-JSON-native types (datetime, Decimal, ...) from
         # crashing serialization, but they round-trip back as strings via get().
         rel = f"handles/{hid}.json"
-        path = self.root / rel
-        self._atomic(path, lambda tmp: tmp.write_text(json.dumps(obj, default=str),
-                                                     encoding="utf-8"))
-        return Handle(id=hid, kind="json", path=rel, source=source,
-                      **self._describe("json", path))
+        described = self._store(
+            "json", rel,
+            lambda tmp: tmp.write_text(json.dumps(obj, default=str), encoding="utf-8"),
+            max_bytes)
+        return Handle(id=hid, kind="json", path=rel, source=source, **described)
 
-    def _write_text(self, hid: str, obj: str, source: str) -> Handle:
+    def _write_text(self, hid: str, obj: str, source: str, max_bytes: int | None) -> Handle:
         rel = f"handles/{hid}.txt"
-        path = self.root / rel
-        self._atomic(path, lambda tmp: tmp.write_text(obj, encoding="utf-8"))
-        return Handle(id=hid, kind="text", path=rel, source=source,
-                      **self._describe("text", path))
+        described = self._store(
+            "text", rel, lambda tmp: tmp.write_text(obj, encoding="utf-8"), max_bytes)
+        return Handle(id=hid, kind="text", path=rel, source=source, **described)
 
     def _describe(self, kind: str, path: Path) -> dict[str, Any]:
         """Derive every described field for ``kind`` from the bytes at ``path``.
@@ -332,15 +467,24 @@ class HandleStore:
         identical, and two copies of this would drift the first time one format needed
         different preview handling.
 
-        Reads only the preview window, never the whole file: ``adopt`` routes
+        Reads only the two ends of the file, never the whole of it: ``adopt`` routes
         sandbox-authored files through here, and the container tier does not cap how large
         a file the child may write. ``f.read(n)`` on a text stream returns n *characters*
-        with multibyte sequences handled, and ``st_size`` is the file's byte length -- which
-        for the UTF-8 files ``put`` writes equals the encoded length of the text.
+        with multibyte sequences handled; ``newline=""`` stops newline translation, so the
+        characters shown account exactly for their bytes in the file.
         """
-        with path.open(encoding="utf-8") as f:
-            preview = f.read(_PREVIEW_CHARS)
-        return {"bytes": path.stat().st_size, "preview": preview}
+        with path.open(encoding="utf-8", newline="") as f:
+            start = f.read(_TEXT_WHOLE_CHARS + 1)
+        size = path.stat().st_size
+        if len(start) <= _TEXT_WHOLE_CHARS:
+            return {"bytes": size, "preview": start}
+        head = start[:_TEXT_END_CHARS]
+        with path.open("rb") as f:
+            f.seek(max(0, size - _TAIL_READ_BYTES))
+            # "ignore" drops the partial character the window may start in.
+            tail = f.read(_TAIL_READ_BYTES).decode("utf-8", errors="ignore")[-_TEXT_END_CHARS:]
+        return {"bytes": size, "preview": _head_tail(path.stem, head, tail, size),
+                "ends": (head, tail)}
 
     def _describe_binary(self, path: Path) -> dict[str, Any]:
         size = path.stat().st_size
@@ -383,6 +527,8 @@ class HandleStore:
         # safe_path already resolved symlinks, so compare the unresolved path to catch them.
         if not resolved.is_file() or (self.root / path).is_symlink():
             raise ValueError(f"handle record path is not a regular file: {record!r}")
+        if not isinstance(source, str):
+            source = "unknown"
         # ``input_id`` is the one record field that cannot be derived from the bytes: it
         # names *which* host upload this file is, and losing it on rehydration would break
         # add_input's idempotency across restarts. It is carried, not believed -- Session
@@ -440,7 +586,8 @@ class HandleStore:
             self._save_manifest()
             return handle
 
-    def adopt_file(self, *, id: str, kind: str, src: Path, source: str) -> Handle:
+    def adopt_file(self, *, id: str, kind: str, src: Path, source: str,
+                   note: str | None = None) -> Handle:
         """Move a payload sandboxed code wrote in its run directory into ``handles/`` and
         register it, deriving every described field here.
 
@@ -476,6 +623,8 @@ class HandleStore:
                 raise ValueError(f"unreadable {kind} handle payload: {e}") from e
             handle = Handle(id=id, kind=kind, path=rel,
                             source=str(source)[:_MAX_SOURCE_CHARS], **described)
+            if isinstance(note, str) and note:  # sandbox-authored: a capped string or nothing
+                handle.note = note[:_MAX_NOTE_CHARS]
             self._handles[id] = handle
             self._advance_counter(id)
             self._save_manifest()
@@ -549,13 +698,13 @@ class HandleStore:
         return self.dir / "_manifest.json"
 
     def _save_manifest(self) -> None:
-        """Persist {id: summary} atomically so a new HandleStore on this root can rehydrate.
+        """Persist {id: record} atomically so a new HandleStore on this root can rehydrate.
 
         Lives under ``.sheath/``, which sandboxed code cannot write in the container tier.
         Rewrites the whole manifest on every mutation -- fine at handle frequency.
         """
         with self._lock:
-            payload = json.dumps(self.manifest())
+            payload = json.dumps({hid: h.record() for hid, h in self._handles.items()})
             self._atomic(self._manifest_file,
                          lambda tmp: tmp.write_text(payload, encoding="utf-8"))
 

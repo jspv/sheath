@@ -48,7 +48,7 @@ def test_a_tool_loaded_mid_run_spills_to_a_handle(tmp_path):
     sources = [rec["source"] for rec in result.handles.values()]
     assert "tool:big" in sources
     transcript = client.messages_seen[-1]
-    assert "row-01999" not in transcript          # the raw page never reached the model
+    assert "row-01000" not in transcript          # the raw page never reached the model
     assert any(hid in transcript for hid in result.handles)   # its handle summary did
 
 
@@ -101,7 +101,7 @@ def test_a_tool_loaded_after_a_reconnect_still_spills(tmp_path):
 
     result = asyncio.run(run())
     assert "tool:big" in [rec["source"] for rec in result.handles.values()]
-    assert "row-01999" not in client.messages_seen[-1]
+    assert "row-01000" not in client.messages_seen[-1]
 
 
 def test_a_tool_the_server_adds_mid_session_spills(tmp_path):
@@ -122,7 +122,7 @@ def test_a_tool_the_server_adds_mid_session_spills(tmp_path):
 
     result = asyncio.run(run())
     assert "tool:extra" in [rec["source"] for rec in result.handles.values()]
-    assert "extra-01999" not in client.messages_seen[-1]
+    assert "extra-01000" not in client.messages_seen[-1]
 
 
 def test_progress_survives_a_reconnect(tmp_path):

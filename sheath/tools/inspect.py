@@ -27,7 +27,7 @@ def inspect_handle(session: Session, handle_id: str, rows: int = 20,
     handle = session.store.manifest_handles()[handle_id]  # raises KeyError if unknown
     path = session.store.verify(handle_id)                # digest check, no load
     rows = max(1, min(int(rows), _MAX_ROWS))
-    out = handle.summary()
+    out = handle.summary(_MAX_INSPECT_CHARS)
     if handle.kind == "dataframe":
         import pyarrow.parquet as pq
 
