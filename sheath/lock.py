@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from sheath.tomlwrite import Inline, dumps
+from sheath.tomlwrite import Multiline, dumps
 
 __all__ = [
     "AgentLock",
@@ -114,7 +114,9 @@ def lock_to_toml(lock: Lock) -> str:
         doc["snapshots"] = _sorted(lock.snapshots)
     agents = []
     for a in sorted(lock.agents, key=lambda x: x.path):
-        entry: dict[str, Any] = {"path": a.path, "fragments": Inline(_sorted(a.fragments))}
+        # A sub-table of multi-line strings: a fragment edit diffs as that fragment's lines.
+        entry: dict[str, Any] = {"path": a.path, "fragments": {
+            k: Multiline(v) for k, v in _sorted(a.fragments).items()}}
         if a.instructions is not None:
             entry["instructions"] = a.instructions
         entry["write_to"] = list(a.write_to)

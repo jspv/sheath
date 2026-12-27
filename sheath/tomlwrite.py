@@ -19,13 +19,18 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-__all__ = ["Inline", "dumps"]
+__all__ = ["Inline", "Multiline", "dumps"]
 
 _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+\Z")
 
 
 class Inline(dict):
     """A dict emitted as an inline table (``{ a = 1 }``) instead of a ``[table]``."""
+
+
+class Multiline(str):
+    """A string always emitted as a multi-line basic string (its text starts on the next
+    line), even when it holds no newline, so an edit to it diffs as its own lines."""
 
 
 def _escape_char(ch: str, newline: bool = True) -> str:
@@ -52,7 +57,7 @@ def _escape_char(ch: str, newline: bool = True) -> str:
 
 
 def _string(s: str) -> str:
-    if "\n" in s:
+    if "\n" in s or isinstance(s, Multiline):
         # A newline right after the opening delimiter is trimmed by the reader,
         # so always emit one: the body then round-trips exactly.
         return '"""\n' + "".join(_escape_char(c) for c in s) + '"""'

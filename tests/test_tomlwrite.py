@@ -96,3 +96,12 @@ def test_unsupported_value_refused():
 def test_key_order_preserved():
     text = dumps({"z": 1, "a": 2})
     assert text.index("z =") < text.index("a =")
+
+
+@pytest.mark.parametrize("s", ["", "one line", 'q"""uote', "a\nb", "trailing\n"])
+def test_multiline_is_always_a_multi_line_string(s):
+    from sheath.tomlwrite import Multiline
+
+    out = dumps({"a": Multiline(s)})
+    assert out.startswith('a = """\n')
+    assert tomllib.loads(out) == {"a": s}

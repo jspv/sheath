@@ -133,6 +133,7 @@ def test_write_lock_leaves_no_temp_file(tmp_path):
     assert [p.name for p in tmp_path.iterdir()] == ["sheath.lock"]
 
 
+@pytest.mark.skipif(not hasattr(__import__("os"), "fchmod"), reason="POSIX file modes")
 @pytest.mark.parametrize("umask", [0o022, 0o077, 0o002])
 def test_write_lock_gets_the_umask_default_mode(tmp_path, umask):
     import os as _os
@@ -218,3 +219,50 @@ def test_write_then_read(tmp_path):
     assert p == tmp_path / "sheath.lock"
     assert read_lock(tmp_path) == lock
     assert p.read_text(encoding="utf-8") == lock_to_toml(lock)
+
+
+def _fragment_lock(core: str) -> Lock:
+    agent = AgentLock("", {"core": core, "bundle.files": "Files.\nSecond.", "input_trees": "T"},
+                      None, (ToolLock("read_file", "builtin", "Read.", None),), ())
+    return Lock("static", {"sheath": "0.5.0"}, {}, {"": "m"}, {}, (agent,), (), ())
+
+
+def test_fragments_are_a_sub_table_of_multi_line_strings():
+    out = lock_to_toml(_fragment_lock("One.\nTwo."))
+    assert "[agent.fragments]" in out
+    assert "fragments = {" not in out
+    assert 'core = """\nOne.\nTwo."""' in out
+    assert 'input_trees = """\nT"""' in out           # one-line fragments are multi-line too
+    lines = out.splitlines()
+    keys = [ln.split(" = ")[0] for ln in lines[lines.index("[agent.fragments]") + 1:]
+            if " = " in ln and not ln.startswith(("name", "source", "description"))]
+    assert keys[:3] == ['"bundle.files"', "core", "input_trees"]   # sorted
+    assert lock_from_toml(out) == _fragment_lock("One.\nTwo.")
+
+
+def test_a_fragment_edit_is_a_small_diff():
+    import difflib
+
+    body = "\n".join(f"Line {i} of the core fragment." for i in range(40))
+    before = lock_to_toml(_fragment_lock(body))
+    after = lock_to_toml(_fragment_lock(body.replace("Line 17 of", "Line 17 (edited) of")))
+    changed = [ln for ln in difflib.unified_diff(before.splitlines(), after.splitlines(),
+                                                 lineterm="", n=0)
+               if ln[:1] in "+-" and not ln.startswith(("+++", "---"))]
+    assert 0 < len(changed) <= 2
+    # A one-line fragment's edit touches its own line only, not its neighbours'.
+    one = Lock("static", {}, {}, {}, {}, (AgentLock("", {"a": "Alpha.", "b": "Beta.",
+                                                        "c": "Gamma."}, None, (), ()),), (), ())
+    two = Lock("static", {}, {}, {}, {}, (AgentLock("", {"a": "Alpha.", "b": "Beta 2.",
+                                                        "c": "Gamma."}, None, (), ()),), (), ())
+    changed = [ln for ln in difflib.unified_diff(lock_to_toml(one).splitlines(),
+                                                 lock_to_toml(two).splitlines(),
+                                                 lineterm="", n=0)
+               if ln[:1] in "+-" and not ln.startswith(("+++", "---"))]
+    assert changed == ['-Beta."""', '+Beta 2."""']
+
+
+def test_an_empty_fragment_table_round_trips():
+    agent = AgentLock("", {}, None, (), ())
+    lock = Lock("static", {}, {}, {}, {}, (agent,), (), ())
+    assert lock_from_toml(lock_to_toml(lock)) == lock
