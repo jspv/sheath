@@ -20,6 +20,7 @@ from .manager import SessionManager
 from .behaviors import Behaviors
 from .prompts import FRAGMENTS, Fragment, Override, PromptOverrides
 from .profiles import Profile, ProfileError, load_profile
+from .profile_tests import CaseResult, ProfileTestReport, atest_profile, test_profile
 from .subagents import SpawnPolicy, SubagentSpec
 from .status import StatusBus, StatusEvent, report_progress
 from .tools.registry import build_tools
@@ -40,6 +41,7 @@ __all__ = [
     "Session", "SubagentSpec", "SpawnPolicy",
     "Behaviors", "PromptOverrides", "Override", "Fragment", "FRAGMENTS",
     "Profile", "ProfileError", "load_profile", "lock_profile", "check_profile", "diff_profile",
+    "test_profile", "atest_profile", "ProfileTestReport", "CaseResult",
     "Lock", "LockError", "DriftReport", "SheathDriftWarning",
     "Conversation", "SessionManager",
     "StatusBus", "StatusEvent", "report_progress",
