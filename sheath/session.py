@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import functools
+import inspect
 import hashlib
 import logging
 import mimetypes
@@ -296,7 +297,12 @@ class Session:
             if t.__name__ not in wanted:
                 continue
             desc = overrides.tool_description(t.__name__) if overrides else None
-            if desc is not None:
+            if desc is None:
+                # The docstring as the model reads it, the same on every Python version.
+                desc = inspect.cleandoc(t.__doc__ or "")
+                if desc != t.__doc__:
+                    t = _described(t, desc)
+            else:
                 t = _described(t, desc)
             out.append(t)
         return out

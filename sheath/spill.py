@@ -10,6 +10,7 @@ tools are NOT given this parser -- they already manage their own output.
 from __future__ import annotations
 
 import copy
+import inspect
 
 import json
 from typing import Any, Callable
@@ -142,7 +143,7 @@ def spill_tool(session: Session, fn: Callable) -> FunctionTool:
     out = FunctionTool(
         func=fn,
         name=name,
-        description=(fn.__doc__ or "").strip(),
+        description=inspect.cleandoc(fn.__doc__ or ""),
         result_parser=make_spill_parser(session, name),
     )
     out.sheath_origin = fn
