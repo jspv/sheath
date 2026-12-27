@@ -266,3 +266,22 @@ def test_an_empty_fragment_table_round_trips():
     agent = AgentLock("", {}, None, (), ())
     lock = Lock("static", {}, {}, {}, {}, (agent,), (), ())
     assert lock_from_toml(lock_to_toml(lock)) == lock
+
+
+def test_write_lock_never_changes_the_process_umask(tmp_path, monkeypatch):
+    """The umask is process-wide: setting it, even briefly, races other threads. The file is
+    created with mode 0666 and the kernel applies the umask."""
+    import os
+
+    from sheath.lock import write_lock
+
+    mask = os.umask(0o027)
+    os.umask(mask)
+
+    def no_umask(*args):
+        raise AssertionError("write_lock set the umask")
+
+    monkeypatch.setattr(os, "umask", no_umask)
+    path = write_lock(tmp_path, _lock())
+    assert path.stat().st_mode & 0o777 == 0o666 & ~mask
+    assert not [p for p in tmp_path.iterdir() if p.name != "sheath.lock"]

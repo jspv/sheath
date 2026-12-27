@@ -645,3 +645,79 @@ def test_diff_profile(tmp_path):
     assert diff_profile(d) == ""
     (d / "instructions.md").write_text("Other rules.\n")
     assert "+Other rules." in diff_profile(d).replace("+ ", "+")
+
+
+# --- final-review fixes -------------------------------------------------------------------------
+
+def test_diff_keeps_the_snapshots_lock_keeps(tmp_path, capsys):
+    """--diff shows what sheath lock would write: the previous snapshots of a model still
+    configured are kept, so they are not shown as dropped."""
+    import dataclasses
+
+    from sheath.lock import write_lock
+
+    d = _profile(tmp_path)
+    lock = lock_profile(d)
+    write_lock(d, dataclasses.replace(lock, snapshots={"m1": "m1-2026", "gone": "g-1"}))
+    assert _lock(d, "--diff") == 0
+    out = capsys.readouterr().out
+    assert "-[snapshots]" not in out
+    assert '-m1 = "m1-2026"' not in out
+    assert '-gone = "g-1"' in out           # a model no longer configured is dropped
+
+
+def test_lock_build_error_is_an_error_line_not_a_crash(tmp_path, capsys):
+    d = _profile(tmp_path, "[limits]\nsubagent_max_concurrent = 0\n",
+                 {"agents/helper.toml": 'description = "Helps"\n'})
+    assert _lock(d) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("error: ")
+    assert "1 error(s)" in out
+    assert not (d / LOCK_FILE).exists()
+
+
+def test_capture_leaves_the_warning_filters_alone(tmp_path, monkeypatch):
+    """The library suppresses no warning (a filter is process-wide); only the lock command
+    hides the framework's experimental-feature notice."""
+    import warnings
+
+    import sheath.lock_capture as lock_capture
+
+    real = lock_capture._run
+    seen: list = []
+
+    async def spy(*args, **kwargs):
+        seen.append(list(warnings.filters))
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(lock_capture, "_run", spy)
+    before = list(warnings.filters)
+    lock_profile(_profile(tmp_path))
+    assert seen == [before]
+
+
+def test_probe_keeps_a_response_whose_client_fails_to_close(tmp_path, monkeypatch):
+    from sheath.testing import StubChatClient
+
+    async def close(self):
+        raise RuntimeError("close failed")
+
+    monkeypatch.setattr(StubChatClient, "close", close, raising=False)
+    profile = load_profile(write_profile(tmp_path, PROBE_MODEL))
+    assert asyncio.run(probe_models(profile)) == {"m1": "m-2026-01-01"}
+
+
+def test_check_names_version_only_differences(tmp_path, capsys):
+    import dataclasses
+
+    from sheath.lock import write_lock
+
+    d = _profile(tmp_path)
+    lock = lock_profile(d)
+    current = lock.versions["sheath"]
+    write_lock(d, dataclasses.replace(lock, versions={**lock.versions, "sheath": "0.0.1"}))
+    capsys.readouterr()
+    assert _lock(d, "--check") == 0
+    out = capsys.readouterr().out
+    assert out == (f"ok: {d} matches its {LOCK_FILE} (versions differ: sheath 0.0.1 -> "
+                   f"{current}; re-lock to record them)\n")

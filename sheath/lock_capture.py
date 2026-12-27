@@ -23,13 +23,13 @@ import hashlib
 import inspect
 import importlib.metadata as md
 import json
+import logging
 import os
 import platform
 import re
 import shutil
 import sys
 import tempfile
-import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -68,6 +68,8 @@ __all__ = [
     "redact_declared",
     "static_agents",
 ]
+
+_log = logging.getLogger(__name__)
 
 WORKSPACE = "<workspace>"   # stands in for the workspace path in any captured text
 CAPTURE_TASK = "sheath lock capture"   # the one task each agent is sent by capture_full
@@ -609,23 +611,9 @@ async def _run_capture(profile: Profile, root: Path) -> _Run:
     return what each first request carried. MCP servers are connected for the run only."""
     guards = _ConnectGuards()
     try:
-        with warnings.catch_warnings():
-            # The framework flags some of what sheath builds (its agent loop middleware) as
-            # experimental; that is for a run to say, not for a lock command.
-            warnings.simplefilter("ignore", _experimental_warning())
-            return await _run(profile, root, guards)
+        return await _run(profile, root, guards)
     finally:
         guards.restore()   # a module-level MCP tool object gets its own connect back
-
-
-def _experimental_warning() -> type[Warning]:
-    """The framework's warning for experimental features (any ``FutureWarning`` if it moved:
-    its staged-feature warnings derive from it)."""
-    try:
-        from agent_framework._feature_stage import ExperimentalWarning
-    except ImportError:
-        return FutureWarning
-    return ExperimentalWarning
 
 
 async def _run(profile: Profile, root: Path, guards: _ConnectGuards) -> _Run:
@@ -863,7 +851,11 @@ async def probe_models(profile: Profile) -> dict[str, str]:
                 response = await client.get_response(
                     [Message(role="user", contents=[PROBE_PROMPT])], options=options)
             finally:
-                await _close(client)
+                try:
+                    await _close(client)
+                except Exception:  # noqa: BLE001 - the answer is in; a close error loses nothing
+                    _log.warning("the probe's client for model %r did not close cleanly", name,
+                                 exc_info=True)
         except Exception as e:
             raise LockError(f"the probe of model {name!r} failed: {type(e).__name__}: {e}") from e
         model_id = getattr(response, "model", None)

@@ -11,8 +11,8 @@ import difflib
 import json
 import os
 import re
+import secrets
 import shlex
-import tempfile
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -308,23 +308,25 @@ def read_lock(folder: str | Path) -> Lock | None:
     return lock_from_toml(text)
 
 
-def _umask() -> int:
-    """The process umask (read by setting it and putting it back)."""
-    mask = os.umask(0o022)
-    os.umask(mask)
-    return mask
-
-
 def write_lock(folder: str | Path, lock: Lock) -> Path:
-    """Write ``lock`` to ``<folder>/sheath.lock`` and return the path."""
+    """Write ``lock`` to ``<folder>/sheath.lock`` (atomically: a temporary file beside it,
+    then a rename) and return the path. The file gets the mode a plain write would, 0666 less
+    the umask, applied by the kernel when it is created."""
     p = Path(folder) / LOCK_FILE
-    fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".sheath.lock.", suffix=".tmp")
+    text = lock_to_toml(lock)
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+    for _ in range(100):
+        tmp = p.parent / f".sheath.lock.{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(tmp, flags, 0o666)
+        except FileExistsError:
+            continue
+        break
+    else:
+        raise FileExistsError(f"could not create a temporary file beside {p}")
     try:
-        # mkstemp creates the file 0600; give it the mode a plain write would (0666 & ~umask).
-        if hasattr(os, "fchmod"):   # POSIX; Windows has no such mode bits to fix
-            os.fchmod(fd, 0o666 & ~_umask())
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            f.write(lock_to_toml(lock))
+            f.write(text)
         os.replace(tmp, p)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)

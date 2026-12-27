@@ -10,6 +10,8 @@ from importlib import resources
 from pathlib import Path
 from typing import Callable
 
+from agent_framework._feature_stage import ExperimentalWarning
+
 from .api import Sheath, check_profile, diff_profile, lock_profile
 from .config import SheathConfig
 from .lock import LOCK_FILE, LockError, SheathDriftWarning, compare, read_lock
@@ -193,11 +195,17 @@ def _cmd_lock(argv: list[str]) -> int:
         print("error: --static applies to --check only. Fix: sheath lock <dir> --check --static.")
         return 1
     try:
-        if args.check:
-            return _lock_check(args.dir, static=args.static)
-        if args.diff:
-            return _lock_diff(args.dir)
-        return _lock_write(args.dir, probe=args.probe)
+        with warnings.catch_warnings():
+            # The framework flags some of what sheath builds (its agent loop middleware) as
+            # experimental; that is for a run to say, not for a lock command. Only here, for
+            # this command: a library call leaves the process's filters alone.
+            warnings.filterwarnings("ignore", category=ExperimentalWarning,
+                                    module=r"sheath(\.|$)")
+            if args.check:
+                return _lock_check(args.dir, static=args.static)
+            if args.diff:
+                return _lock_diff(args.dir)
+            return _lock_write(args.dir, probe=args.probe)
     except ProfileError as e:
         return _print_problems(e)
     except LockError as e:
@@ -205,6 +213,11 @@ def _cmd_lock(argv: list[str]) -> int:
         return 1
     except OSError as e:   # writing the lock, or the capture's temporary workspace
         print(f"error: {e}")
+        return 1
+    except (ValueError, TypeError) as e:
+        # A setting sheath refuses while building the agents, as sheath run reports it.
+        print(f"error: {e}")
+        print("1 error(s)")
         return 1
 
 
@@ -217,7 +230,9 @@ def _lock_check(folder: str, *, static: bool) -> int:
         return 1
     if report.not_checked:
         return 3
-    print(f"ok: {folder} matches its {LOCK_FILE}")
+    versions = (f" (versions differ: {'; '.join(report.context)}; re-lock to record them)"
+                if report.context else "")
+    print(f"ok: {folder} matches its {LOCK_FILE}{versions}")
     return 0
 
 

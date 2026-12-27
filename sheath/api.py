@@ -424,7 +424,7 @@ def lock_profile(path: Profile | str | os.PathLike, *, probe: bool = False) -> L
     Raises ``ProfileError`` for a profile that cannot be loaded or built, and ``LockError``
     (naming the server) when an MCP server cannot be connected; nothing is written then."""
     from .lock import LockError, read_lock, write_lock
-    from .lock_capture import capture_full, configured_models, probe_models
+    from .lock_capture import capture_full, probe_models
 
     profile, _ = _load(path)
     kept: dict[str, str] = {}
@@ -433,9 +433,7 @@ def lock_profile(path: Profile | str | os.PathLike, *, probe: bool = False) -> L
             previous = read_lock(profile.root)
         except LockError:
             previous = None
-        if previous is not None:
-            models = configured_models(profile)
-            kept = {m: s for m, s in previous.snapshots.items() if m in models}
+        kept = _kept_snapshots(profile, previous)
 
     async def capture() -> Lock:
         lock = await capture_full(profile)
@@ -472,10 +470,11 @@ def check_profile(path: Profile | str | os.PathLike, *, static: bool = False) ->
 
 
 def diff_profile(path: Profile | str | os.PathLike) -> str:
-    """A unified diff of the profile folder's ``sheath.lock`` against a fresh full capture
-    (``""`` when they match); writes nothing, calls no model. Raises ``LockError`` when there
-    is no lock, it cannot be read, or an MCP server cannot be connected; ``ProfileError`` for
-    a profile that cannot be loaded or built."""
+    """A unified diff of the profile folder's ``sheath.lock`` against what ``sheath lock``
+    would write now (a fresh full capture, with the snapshots it keeps; ``""`` when they
+    match); writes nothing, calls no model. Raises ``LockError`` when there is no lock, it
+    cannot be read, or an MCP server cannot be connected; ``ProfileError`` for a profile that
+    cannot be loaded or built."""
     from .lock import diff, read_lock
     from .lock_capture import capture_full
 
@@ -483,7 +482,20 @@ def diff_profile(path: Profile | str | os.PathLike) -> str:
     locked = read_lock(profile.root)
     if locked is None:
         raise _missing_lock_error(folder)
-    return diff(locked, asyncio.run(capture_full(profile)))
+    current = asyncio.run(capture_full(profile))
+    current = dataclasses.replace(current, snapshots=_kept_snapshots(profile, locked))
+    return diff(locked, current)
+
+
+def _kept_snapshots(profile: Profile, previous: Lock | None) -> dict[str, str]:
+    """The snapshots a re-lock without ``--probe`` keeps from ``previous``: those of each
+    model the profile still configures."""
+    if previous is None:
+        return {}
+    from .lock_capture import configured_models
+
+    models = configured_models(profile)
+    return {m: s for m, s in previous.snapshots.items() if m in models}
 
 
 def _without_servers(lock: Lock, names: tuple[str, ...]) -> Lock:
