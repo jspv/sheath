@@ -101,7 +101,10 @@ Chosen by the owner: approach 1, TOML + Markdown folder, warn-and-run on drift.
 
 ## Design
 
-Four pieces, built in order. Each piece is independently shippable.
+Four pieces, built in order. Each piece is independently shippable. The customization guide
+(described under piece 4) is written with piece 2 and extended by pieces 3 and 4, so the
+single "adapt sheath to your domain" path exists as soon as the folder does (decided by the
+owner, 2026-12-26).
 
 ### Piece 1: prompt-fragment registry and behaviors
 
@@ -413,6 +416,24 @@ commands it relied on (mapping each to a sheath bundle, a host tool or an MCP se
 instructions that mattered, and the outcome as the first test case. It flags what has no
 sheath equivalent yet (an unsandboxed shell, interactive approval) and says that a session
 transcript is untrusted data that may contain secrets.
+
+The guide also gathers, in one section, the hazards a customizer meets today, each with what to
+do about it:
+- `run_python` is not confined to a sub-agent's folder (the sandbox mounts the whole workspace
+  read-write); withhold the `code` bundle from sub-agents whose writes must be confined.
+- An exception raised by a host tool reaches the model as an opaque failure; return an
+  `Error: ...` string instead, naming only what the model passed in.
+- Host tools run in the host process, outside the sandbox: validate their arguments, and use
+  `safe_path` for any path.
+- MCP servers make their own network calls, which the egress guard does not filter.
+- `read_document` parses files with Docling in the host process; read untrusted uploads inside
+  `run_python` when isolation matters.
+- `skills_provider` passed through `agent_kwargs` is a raw passthrough: skill scripts are not
+  sandboxed by sheath.
+- There is no tool-approval step: a side-effecting tool runs when the model calls it, unless the
+  host adds middleware to gate it.
+- Behavior limits from piece 1: the verify gate's bounds, todo lists living in memory, and
+  overrides of protective fragments.
 
 ## Left to the builder
 
