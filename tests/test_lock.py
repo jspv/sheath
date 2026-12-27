@@ -133,6 +133,19 @@ def test_write_lock_leaves_no_temp_file(tmp_path):
     assert [p.name for p in tmp_path.iterdir()] == ["sheath.lock"]
 
 
+@pytest.mark.parametrize("umask", [0o022, 0o077, 0o002])
+def test_write_lock_gets_the_umask_default_mode(tmp_path, umask):
+    import os as _os
+    import stat
+
+    old = _os.umask(umask)
+    try:
+        p = write_lock(tmp_path, _lock())
+    finally:
+        _os.umask(old)
+    assert stat.S_IMODE(p.stat().st_mode) == 0o666 & ~umask
+
+
 def test_write_lock_failure_keeps_old_file(tmp_path, monkeypatch):
     write_lock(tmp_path, _lock())
     before = (tmp_path / "sheath.lock").read_text(encoding="utf-8")

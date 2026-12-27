@@ -272,11 +272,21 @@ def read_lock(folder: str | Path) -> Lock | None:
     return lock_from_toml(p.read_text(encoding="utf-8"))
 
 
+def _umask() -> int:
+    """The process umask (read by setting it and putting it back)."""
+    mask = os.umask(0o022)
+    os.umask(mask)
+    return mask
+
+
 def write_lock(folder: str | Path, lock: Lock) -> Path:
     """Write ``lock`` to ``<folder>/sheath.lock`` and return the path."""
     p = Path(folder) / LOCK_FILE
     fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".sheath.lock.", suffix=".tmp")
     try:
+        # mkstemp creates the file 0600; give it the mode a plain write would (0666 & ~umask).
+        if hasattr(os, "fchmod"):   # POSIX; Windows has no such mode bits to fix
+            os.fchmod(fd, 0o666 & ~_umask())
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(lock_to_toml(lock))
         os.replace(tmp, p)
