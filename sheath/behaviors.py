@@ -7,7 +7,9 @@ the workspace.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from agent_framework import AgentSession, TodoItem, TodoStore
 
@@ -43,6 +45,31 @@ def open_todos(lists: dict, key: str | None) -> list[TodoItem]:
     if key is None or key not in lists:
         return []
     return [i for i in lists[key][0] if not i.is_complete]
+
+
+def todos_open(lists: dict, path: str) -> Callable[..., bool]:
+    """``should_continue`` for the verify gate: True while the agent at ``path`` has open todos
+    on the loop's ``session``."""
+
+    def _should_continue(**kwargs: Any) -> bool:
+        return bool(open_todos(lists, todo_key(path, kwargs.get("session"))))
+
+    return _should_continue
+
+
+def todos_open_message(lists: dict, path: str) -> Callable[..., str | None]:
+    """``next_message`` for the verify gate: the agent's open todos and how to close them."""
+
+    def _next_message(**kwargs: Any) -> str | None:
+        items = open_todos(lists, todo_key(path, kwargs.get("session")))
+        if not items:
+            return None
+        lines = "\n".join(f"- {item.id}: {item.title}" for item in items)
+        return (f"You still have {len(items)} open todo(s):\n{lines}\n\nFinish and check each "
+                "one, then mark it complete with todos_complete, or remove it with todos_remove "
+                "if it no longer applies. Only then give your final answer.")
+
+    return _next_message
 
 
 class WorkspaceTodoStore(TodoStore):

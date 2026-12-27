@@ -25,7 +25,13 @@ from . import input_trees as _input_trees
 from .config import SheathConfig, SandboxConfig
 from .handles import Handle, HandleStore
 from .paths import safe_filename, safe_path, validate_segment
-from .behaviors import TODO_SOURCE_ID, Behaviors, WorkspaceTodoStore
+from .behaviors import (
+    TODO_SOURCE_ID,
+    Behaviors,
+    WorkspaceTodoStore,
+    todos_open,
+    todos_open_message,
+)
 from .prompts import PromptOverrides, render
 from .publish import OnPublish, PublishError, validate_publication
 from .sandbox import (
@@ -530,7 +536,10 @@ class Session:
         and built-in tool descriptions this agent is given; sub-agents are unaffected.
 
         ``behaviors`` (a ``Behaviors``) turns on opt-in plan, todos and verify instructions; todos
-        also gives the agent the todo tools, kept on this session.
+        also gives the agent the todo tools, kept on this session. With verify and todos both on,
+        the agent is re-run rather than allowed to finish while it has open todos (bounded by
+        ``loop_max_iterations``; a caller's ``loop_should_continue`` turns this off, with a
+        warning).
 
         ``subagent_middleware`` is called with each sub-agent's path (declared and spawned, at
         every depth) and returns that sub-agent's own middleware; the caller's ``middleware``
@@ -609,10 +618,20 @@ class Session:
                 self._set_spawn_policy(spawn, client_factory)
                 top.can_spawn = True
             providers.append(self._delegation_provider(top, wait_timeout))
-            _add_parent_loop(maf_kwargs, top)
         elif _node is not None:
             providers.append(self._delegation_provider(_node, wait_timeout))
-            _add_parent_loop(maf_kwargs, _node)
+        loop_conditions: list[tuple[Callable[..., bool], Callable[..., str | None]]] = []
+        delegating = top if top is not None else _node
+        if delegating is not None:
+            from .delegation import tasks_running, tasks_running_message
+            loop_conditions.append((tasks_running(delegating),
+                                    tasks_running_message(delegating)))
+        gated = behaviors.verify and behaviors.todos
+        if gated:
+            loop_conditions.append((todos_open(self.todo_lists, _agent_path),
+                                    todos_open_message(self.todo_lists, _agent_path)))
+        _add_loop(maf_kwargs, loop_conditions,
+                  replaced_warning=_GATE_REPLACED_WARNING if gated else None)
         message_node = top if top is not None else (_node or _message_node)
         if message_node is not None:
             from .delegation import MessagingProvider
@@ -1066,28 +1085,49 @@ def _default_compaction(maf_kwargs: dict[str, Any], keep_last_tool_call_groups: 
             maf_kwargs[phase] = strategy
 
 
-def _add_parent_loop(maf_kwargs: dict[str, Any], node: Any) -> None:
-    """Re-run a delegating agent while a task it started is still running, in place.
+_GATE_REPLACED_WARNING = (
+    "loop_should_continue replaces sheath's loop, so behaviors=Behaviors(verify=True) no longer "
+    "stops the agent finishing with open todos")
+
+
+def _add_loop(maf_kwargs: dict[str, Any],
+              conditions: list[tuple[Callable[..., bool], Callable[..., str | None]]], *,
+              replaced_warning: str | None = None) -> None:
+    """Re-run the agent, in place, while any of ``conditions`` holds.
+
+    Each condition is a ``(should_continue, next_message)`` pair: a delegating agent's running
+    tasks (the parent-wait loop), the verify gate's open todos. One loop serves them all: it
+    continues while any is true, and its nudge joins the messages of those that are.
 
     Built here rather than through ``loop_should_continue``, which returns every pass joined
     together: ``return_final_only`` keeps only the final answer. A caller who passed
-    ``loop_should_continue`` has taken over that decision, so nothing is added. The loop goes
-    first in ``middleware``, ahead of the caller's own, preceded only by ``_DropLoopNudges``,
-    which keeps the loop's nudges out of a streamed reply. ``node`` is the delegating agent's
-    ``AgentNode``: the loop reads its tasks.
+    ``loop_should_continue`` has taken over that decision, so nothing is added, and
+    ``replaced_warning``, when given, says what that turns off. The loop goes first in
+    ``middleware``, ahead of the caller's own, preceded only by ``_DropLoopNudges``, which keeps
+    the loop's nudges out of a streamed reply. No conditions: nothing is added.
     """
+    if not conditions:
+        return
     if "loop_should_continue" in maf_kwargs:
+        if replaced_warning is not None:
+            warnings.warn(replaced_warning, UserWarning, stacklevel=3)
         return
     from agent_framework import AgentLoopMiddleware
 
-    from .delegation import tasks_running, tasks_running_message
     from .subagents import _DropLoopNudges
+
+    def should_continue(**kwargs: Any) -> bool:
+        return any(cond(**kwargs) for cond, _ in conditions)
+
+    def next_message(**kwargs: Any) -> str | None:
+        parts = [msg(**kwargs) for cond, msg in conditions if cond(**kwargs)]
+        return "\n\n".join(p for p in parts if p) or None
 
     loop_kw: dict[str, Any] = {}
     max_iterations = maf_kwargs.pop("loop_max_iterations", None)
     if max_iterations is not None:
         loop_kw["max_iterations"] = max_iterations   # else MAF's default cap
-    loop = AgentLoopMiddleware(tasks_running(node), next_message=tasks_running_message(node),
+    loop = AgentLoopMiddleware(should_continue, next_message=next_message,
                                return_final_only=True, inject_progress=False, **loop_kw)
     # The nudge filter sits outside the loop, so it sees every pass's updates.
     maf_kwargs["middleware"] = [_DropLoopNudges(), loop, *(maf_kwargs.get("middleware") or [])]
