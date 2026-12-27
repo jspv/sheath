@@ -1397,17 +1397,11 @@ def test_cell_pyarrow_cannot_follow_is_stored_as_json(tmp_path, value):
     "[pd.DataFrame({'c': one(cyclic())})]",
 ])
 def test_cell_holding_a_frame_or_series_does_not_crash(tmp_path, value):
-    # pyarrow refuses these without looking inside, so put() raises, as for any such frame.
+    # pyarrow refuses these without looking inside, so they take the ordinary way to JSON.
     _run_apart(tmp_path, f"df = pd.DataFrame({{'a': one({value})}})" + """
 store = HandleStore(os.getcwd())
-try:
-    store.put(df, source="t")
-except Exception as e:
-    assert "Could not convert" in str(e), e
-else:
-    raise SystemExit("stored")
-h = store.put_normalized(normalize(df), "t")
-assert h.kind == "json" and "may be incomplete" in h.note, h.note
+for h in (store.put(df, source="t"), store.put_normalized(normalize(df), "t")):
+    assert h.kind == "json" and "may be incomplete" in h.note, h.note
 """)
 
 
@@ -1530,7 +1524,7 @@ assert os.listdir("handles") == []
 """)
 
 
-def test_parquet_column_that_contradicts_the_schema_is_refused(tmp_path):
+def test_column_chunk_whose_type_contradicts_the_schema_is_refused(tmp_path):
     # One changed byte: reading that column's statistics aborts the process.
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -1593,3 +1587,115 @@ def test_footer_reader_accepts_what_pyarrow_writes(tmp_path, options):
     except TypeError:
         pytest.skip("this pyarrow has no such option")
     _check_parquet_footer(tmp_path / "p")
+
+
+# --- column statistics --------------------------------------------------------------------------
+
+def _patched(tmp_path, table, old, new, **options):
+    """A Parquet file with ``old`` replaced by ``new`` in its footer, and the length put right."""
+    import pyarrow.parquet as pq
+
+    pq.write_table(table, tmp_path / "p", store_schema=False, **options)
+    data = (tmp_path / "p").read_bytes()
+    split = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
+    footer = data[split:-8]
+    assert old in footer
+    at = footer.rindex(old)
+    footer = footer[:at] + new + footer[at + len(old):]
+    (tmp_path / "p").write_bytes(data[:split] + footer + len(footer).to_bytes(4, "little")
+                                 + b"PAR1")
+
+
+_ADOPT_AND_INSPECT = """
+from pathlib import Path
+from sheath import Session, SheathConfig
+from sheath.tools.inspect import inspect_handle
+session = Session.create(SheathConfig(root_dir=os.getcwd()))
+try:
+    session.store.adopt_file(id="x", kind="dataframe", src=Path("p"), source="s")
+except ValueError as e:
+    print("refused", e)
+else:
+    print("adopted", json.dumps(inspect_handle(session, "x", stats=True)["stats"]))
+    try:
+        session.store.get("x")
+    except OSError:
+        pass
+"""
+
+
+@pytest.mark.parametrize("groups", [1, 2])
+@pytest.mark.parametrize("kind, low, high, raw", [
+    ("bool", False, True, b"\x01"),
+    ("int32", 1, 2, b"\x02\0\0\0"),
+    ("int64", 1, 2, b"\x02" + b"\0" * 7),
+    ("float", 1.0, 2.0, b"\0\0\0\x40"),
+    ("double", 1.0, 2.0, b"\0" * 7 + b"\x40"),
+    ("binary4", b"abcd", b"abce", b"abce"),
+])
+def test_statistics_shorter_than_their_type_are_refused(tmp_path, kind, low, high, raw, groups):
+    import pyarrow as pa
+
+    types = {"bool": pa.bool_(), "int32": pa.int32(), "int64": pa.int64(), "float": pa.float32(),
+             "double": pa.float64(), "binary4": pa.binary(4)}
+    field = b"\x28" + bytes([len(raw)]) + raw                    # max_value, after null_count
+    _patched(tmp_path, pa.table({"a": pa.array([low, high] * groups, types[kind])}),
+             field, b"\x28" + bytes([len(raw) - 1]) + raw[1:], row_group_size=2)
+    out = _run_apart(tmp_path, _ADOPT_AND_INSPECT)
+    assert out.startswith("refused") and "malformed statistics" in out
+
+
+def test_size_statistics_are_never_given_to_pyarrow(tmp_path):
+    # A histogram of the wrong length aborts the process as soon as the column's metadata is
+    # looked at. The host reads the footer's statistics itself instead.
+    import pyarrow as pa
+
+    # In the second row group, which no preview reads: a histogram of definition levels.
+    _patched(tmp_path, pa.table({"a": [1, 2, None] * 20}), b"\x19\x26\x14\x28",
+             b"\x19\x16\x14", row_group_size=30)
+    out = _run_apart(tmp_path, _ADOPT_AND_INSPECT)
+    assert out == 'adopted {"a": {"min": 1, "max": 2, "null_count": 20}}\n'
+
+
+def test_too_many_parquet_columns_are_refused_before_pyarrow_opens_the_file(tmp_path,
+                                                                             monkeypatch):
+    import pyarrow.parquet as pq
+
+    n = 100_001
+    meta = (_VERSION + b"\x19\xfc" + _varint(n + 1) + _schema_element(b"s", n)
+            + _schema_element(b"v", leaf=True) * n + _NO_ROWS)
+    (tmp_path / "p").write_bytes(_parquet(meta))
+
+    def boom(*args, **kwargs):
+        raise AssertionError("opened")
+
+    monkeypatch.setattr(pq, "ParquetFile", boom)
+    with pytest.raises(ValueError, match="more than 100000 columns"):
+        HandleStore(tmp_path).adopt_file(id="x", kind="dataframe", src=tmp_path / "p", source="s")
+
+
+@pytest.mark.parametrize("limit", ["PARQUET_MAX_FOOTER_BYTES", "PARQUET_MAX_COLUMNS"])
+def test_frame_too_wide_for_a_parquet_handle_is_stored_as_json(tmp_path, monkeypatch, limit):
+    from sheath.runtime import _normalize
+
+    monkeypatch.setattr(_normalize, limit, 50)
+    store = HandleStore(tmp_path)
+    df = pd.DataFrame([[1] * 60], columns=[f"c{i}" for i in range(60)])
+    for h in (store.put(df, source="t", note="mine"), store.put_normalized(normalize(df), "t")):
+        assert h.kind == "json" and h.note.startswith("frame stored as JSON; rebuild it")
+        pd.testing.assert_frame_equal(pd.DataFrame(**store.get(h.id)), df)
+    assert _stored_files(store) == ["h1.json", "h2.json"]
+
+
+def test_put_stores_a_frame_parquet_rejects_as_json(tmp_path):
+    store = HandleStore(tmp_path)
+    h = store.put(_mixed_frame(), source="t", id="mixed", note="mine")
+    assert h.id == "mixed" and h.kind == "json"
+    assert h.note == "frame stored as JSON; rebuild it with pd.DataFrame(**load(id)); mine"
+    assert _stored_files(store) == ["mixed.json"]
+
+
+def test_missing_payload_message_shows_no_host_path(tmp_path):
+    with pytest.raises(ValueError) as e:
+        HandleStore(tmp_path).adopt_file(id="x", kind="text", src=tmp_path / "gone", source="s")
+    assert str(e.value) == "handle payload is missing"

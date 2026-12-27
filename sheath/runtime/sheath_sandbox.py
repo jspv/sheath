@@ -195,6 +195,29 @@ def _write(path: Path, write: Callable[[Path], Any]) -> None:
         raise
 
 
+def _write_parquet(frame: Any, path: Path) -> None:
+    frame.to_parquet(path)
+    if not _normalize.parquet_fits(path):
+        raise ValueError("too wide for a Parquet handle")  # the parent would refuse it
+
+
+def _add_record(record: dict[str, Any]) -> None:
+    """Append one line to the control file, whole or not at all."""
+    line = json.dumps(record).encode() + b"\n"
+    with _NEW.open("a+b", buffering=0) as f:
+        size = f.seek(0, os.SEEK_END)
+        if size:
+            f.seek(size - 1)
+            if f.read(1) != b"\n":  # a process was killed while it wrote the last record
+                line = b"\n" + line
+        try:
+            while line:
+                line = line[f.write(line):]
+        except BaseException:
+            f.truncate(size)  # or the next record would continue this one's line
+            raise
+
+
 def _store(handle_id: str, kind: str, data: Any, note: str | None, source: str = "run_python",
            as_json: Any = None) -> None:
     """Write the payload and its record. ``as_json`` is what ``frame_as_json()`` already gave
@@ -205,7 +228,7 @@ def _store(handle_id: str, kind: str, data: Any, note: str | None, source: str =
         try:
             if not _normalize.parquet_can_hold(data):
                 raise ValueError("nested too deeply for Parquet")
-            _write(path, data.to_parquet)
+            _write(path, lambda p: _write_parquet(data, p))
         except (OSError, MemoryError):
             raise
         except Exception:  # pandas and pyarrow raise many types
@@ -223,8 +246,7 @@ def _store(handle_id: str, kind: str, data: Any, note: str | None, source: str =
               "source": source[:_MAX_FIELD_CHARS]}
     if note:
         record["note"] = note[:_MAX_FIELD_CHARS]
-    with _NEW.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(record) + "\n")
+    _write(path, lambda _: _add_record(record))  # without a record the payload is no use
     _SAVED_THIS_RUN.add(handle_id)
 
 

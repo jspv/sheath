@@ -15,6 +15,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -31,12 +32,20 @@ _RUNNER = _RUNTIME_DIR / "_runner.py"
 _SCRIPTS_DIR = ".scripts"
 _MAX_REPORTED_IDS = 5   # distinct rejected ids named in an error message
 _MAX_REPORTED_ID_LEN = 64
+_MAX_REASON_LEN = 90
+_MAX_INGEST_S = 30.0    # checking one run's records may take this long, plus the last of them
 # Bounds on the child -> parent publish channel; requests are untrusted input.
 _MAX_PUBLISH_CONTROL_BYTES = 1024 * 1024
 _MAX_PUBLISH_REQUESTS = 64
 
 # publisher(path, *, name, description, source) -> result record (see Session.publish)
 Publisher = Callable[..., dict]
+
+
+def _printable(text: str, limit: int) -> str:
+    """Sandbox-authored text for an error message: one line, cut to ``limit``."""
+    shown = "".join(c if c.isprintable() else "?" for c in text[:limit])
+    return shown if len(text) <= limit else shown[:-1] + "…"
 
 
 class NoSandboxIsolationWarning(UserWarning):
@@ -226,8 +235,9 @@ class _OrchestratedSandbox:
         Records are untrusted: the parent validates the id, picks the destination, moves the
         payload out of the run directory and derives all metadata itself
         (``HandleStore.adopt_file``). Tolerant by design -- a rejected record is counted and
-        reported, not fatal. The control file is read only up to ``max_control_bytes`` and at
-        most ``max_new_handles`` records are adopted.
+        reported, not fatal. The control file is read only up to ``max_control_bytes``, at most
+        ``max_new_handles`` records are tried (a refused one costs work too), and no record is
+        started after ``_MAX_INGEST_S`` seconds.
         """
         ids: list[str] = []
         try:
@@ -240,15 +250,25 @@ class _OrchestratedSandbox:
         reused: dict[str, None] = {}   # distinct rejected ids, insertion-ordered
         reused_count = 0
         rejected = 0
+        reasons: list[str] = []        # for the first few rejected records that have an id
+        unnamed = 0                    # rejected records without one
+        attempts = 0
+        started = time.monotonic()
         cap_error: str | None = None
         for line in raw.decode("utf-8", errors="replace").splitlines():
             line = line.strip()
             if not line:
                 continue
-            if len(ids) >= self.limits.max_new_handles:
+            if attempts >= self.limits.max_new_handles:
                 cap_error = (f"sheath: too many new handles (cap "
                              f"{self.limits.max_new_handles}); later records dropped")
                 break
+            if time.monotonic() - started > _MAX_INGEST_S:
+                cap_error = (f"sheath: checking new handles took more than {_MAX_INGEST_S:g} s; "
+                             "later records dropped")
+                break
+            attempts += 1
+            rec: Any = None
             try:
                 rec = json.loads(line)
                 name = validate_segment(rec["file"], what="handle payload name")
@@ -262,8 +282,14 @@ class _OrchestratedSandbox:
                 if len(reused) <= _MAX_REPORTED_IDS:  # stop tracking once past the display cap
                     reused[str(e.handle_id)[:_MAX_REPORTED_ID_LEN]] = None
             except (ValueError, KeyError, TypeError, AttributeError, OSError,
-                    RecursionError):   # JSONDecodeError is a ValueError
+                    RecursionError) as e:   # JSONDecodeError is a ValueError
                 rejected += 1
+                hid = rec.get("id") if isinstance(rec, dict) else None
+                if not isinstance(hid, str):
+                    unnamed += 1
+                elif len(reasons) < _MAX_REPORTED_IDS:
+                    reasons.append(f"{_printable(hid, _MAX_REPORTED_ID_LEN)} "
+                                   f"({_printable(self._reason(e), _MAX_REASON_LEN)})")
         parts = []
         if reused_count:
             shown = list(reused)[:_MAX_REPORTED_IDS]
@@ -273,11 +299,21 @@ class _OrchestratedSandbox:
                          f"already exists and handles are immutable; ids: "
                          f"{', '.join(shown)}{more}")
         if rejected:
+            more = ", ..." if rejected - unnamed > len(reasons) else ""
+            detail = f": {', '.join(reasons)}{more}" if reasons else ""
             parts.append(f"sheath: {rejected} handle record(s) rejected (invalid id or kind, "
-                         f"or the saved file was missing or unreadable)")
+                         f"or the saved file was missing or unreadable){detail}")
         if cap_error:
             parts.append(cap_error)
         return ids, "\n".join(parts) or None
+
+    def _reason(self, error: Exception) -> str:
+        """Why a record was rejected, without paths on the host."""
+        if isinstance(error, KeyError):
+            return f"the record has no {error}"
+        if isinstance(error, ValueError):
+            return str(error).replace(str(self.root), "")
+        return "the file could not be stored" if isinstance(error, OSError) else "malformed record"
 
     def _process_publications(self, run_dir: Path,
                               exit_code: int) -> tuple[list[dict], str | None]:

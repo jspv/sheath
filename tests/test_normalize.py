@@ -1942,3 +1942,26 @@ def test_parquet_guard_does_not_scan_typed_columns(monkeypatch):
 def test_parquet_guard_allows_ordinary_sharing():
     row = [0.5] * 100
     assert parquet_can_hold(pd.DataFrame({"a": [row] * 10_000}))
+
+
+@pytest.mark.parametrize("make", [
+    "v = []; v += [v, v]", "v = {}; v['a'] = v; v['b'] = v",
+    "v = [1]\nfor _ in range(60): v = [v, v]", "v = []; v += [v] * 1000",
+])
+def test_parquet_guard_refuses_multiplying_values_quickly(make):
+    scope: dict = {}
+    exec(make, scope)
+    start = time.perf_counter()
+    assert not parquet_can_hold(_cell(scope["v"]))
+    assert time.perf_counter() - start < 1
+
+
+def test_parquet_guard_allows_shared_and_nested_sharing():
+    leaf = [0.5] * 50
+    pair = [leaf, leaf, {"k": leaf}]
+    assert parquet_can_hold(pd.DataFrame({"a": [pair] * 100_000}))
+
+
+def test_parquet_guard_counts_shared_items_below_the_first_level():
+    leaf = [0.5] * 1000
+    assert not parquet_can_hold(pd.DataFrame({"a": [[leaf] * 100] * 1000}))

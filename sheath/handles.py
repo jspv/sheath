@@ -13,10 +13,11 @@ import threading
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from . import workspace
 from .paths import PathEscapesRootError, safe_path
+from .runtime import _normalize
 from .runtime._normalize import (
     MAX_DEPTH,
     Normalized,
@@ -116,18 +117,34 @@ def first_group_too_large(pf: Any) -> int | None:
 
 # A Parquet schema may nest this many groups; a list takes two.
 _MAX_SCHEMA_DEPTH = 2 * MAX_DEPTH + 10
-# The footer is walked in Python, so its size bounds the time that takes.
-_MAX_FOOTER_BYTES = 16 * 1024 * 1024
 
 
-def _check_parquet_footer(path: Path) -> None:
-    """Raise ``ValueError`` for a Parquet file that would kill this process when opened.
+class ColumnStatistics(NamedTuple):
+    """One column chunk's statistics, as the raw bytes in the footer."""
+    min: Any
+    max: Any
+    null_count: int | None
+    legacy: bool = False  # from the old min and max fields, whose order is right for signed numbers
+
+
+# A row group's rows, and the statistics of its first columns.
+RowGroupStatistics = tuple[int, list[ColumnStatistics | None]]
+
+
+def parquet_statistics(path: Path, max_columns: int) -> list[RowGroupStatistics]:
+    """The statistics in a Parquet footer, one entry per row group. pyarrow must not be asked for
+    them, not even for a column chunk's metadata: some malformed ones make it abort."""
+    return _check_parquet_footer(path, max_columns)
+
+
+def _check_parquet_footer(path: Path, max_columns: int = 0) -> list[RowGroupStatistics]:
+    """Raise ``ValueError`` for a Parquet file that would kill this process when opened, or take
+    it too long. Returns the statistics of the first ``max_columns`` columns.
 
     pyarrow builds and converts schemas recursively, so a few kilobytes written by sandboxed
-    code can overflow the C stack; and it aborts when the statistics of a column whose type
-    contradicts the schema are read. So the footer (a Thrift struct in the compact encoding) is
-    read here first. Anything out of the ordinary is refused, so that pyarrow can't understand
-    the bytes differently.
+    code can overflow the C stack; and it aborts on a column chunk that contradicts the schema.
+    So the footer (a Thrift struct in the compact encoding) is read here first. Anything out of
+    the ordinary is refused, so that pyarrow can't understand the bytes differently.
     """
     with path.open("rb") as f:
         size = f.seek(0, os.SEEK_END)
@@ -136,14 +153,18 @@ def _check_parquet_footer(path: Path) -> None:
         length = int.from_bytes(tail[:4], "little")
         if tail[4:] != b"PAR1" or length > size - 8:
             raise ValueError("not a Parquet file")
-        if length > _MAX_FOOTER_BYTES:
+        if length > _normalize.PARQUET_MAX_FOOTER_BYTES:
             raise ValueError("the Parquet footer is too large")
         f.seek(size - 8 - length)
         footer = f.read(length)
     try:
-        _FooterReader(footer).check()
+        return _FooterReader(footer).check(max_columns)
     except IndexError:
         raise ValueError("the Parquet footer is cut short") from None
+
+
+# Bytes in one value of a physical type: BOOLEAN, INT32, INT64, INT96, FLOAT, DOUBLE.
+_TYPE_WIDTHS = {0: 1, 1: 4, 2: 8, 3: 12, 4: 4, 5: 8}
 
 
 class _FooterReader:
@@ -170,9 +191,13 @@ class _FooterReader:
 
     def small(self) -> int:
         """A zigzag integer that must fit in 32 bits, as pyarrow would cut it to that."""
-        value = self.varint()
-        if value >> 32:
+        value = self.integer()
+        if not -1 << 31 <= value < 1 << 31:
             raise ValueError("malformed Parquet footer")
+        return value
+
+    def integer(self) -> int:
+        value = self.varint()
         return (value >> 1) ^ -(value & 1)
 
     def fields(self) -> Iterator[tuple[int, int]]:
@@ -233,30 +258,33 @@ class _FooterReader:
         for _ in range(count):
             yield
 
-    def check(self) -> None:
-        columns: list[int] | None = None
+    def check(self, max_columns: int) -> list[RowGroupStatistics]:
+        groups = []
+        columns: list[tuple[int, int | None]] | None = None
         for field in self.fields():
             if field == (2, 9):
                 columns = self.schema()
             elif field == (4, 9):
                 for _ in self.structs():
-                    if self.row_group() != columns:
-                        raise ValueError("the Parquet columns do not match the schema")
+                    groups.append(self.row_group(columns or [], max_columns))
             else:
                 self.skip(field[1])
         if columns is None:
             raise ValueError("the Parquet footer has no schema")
+        return groups
 
-    def schema(self) -> list[int]:
-        """The physical type of each column."""
+    def schema(self) -> list[tuple[int, int | None]]:
+        """(physical type, bytes per value or None if that varies) of each column."""
         columns = []
         # The tree is flattened depth first; each entry says how many children follow it.
         waiting: list[int] = []
         for _ in self.structs():
-            kind, children = None, 0
+            kind, width, children = None, None, 0
             for field in self.fields():
                 if field == (1, 5):
                     kind = self.small()
+                elif field == (2, 5):
+                    width = self.small()
                 elif field == (5, 5):
                     children = self.small()
                 else:
@@ -271,33 +299,67 @@ class _FooterReader:
                     raise ValueError(
                         f"the Parquet schema is nested more than {_MAX_SCHEMA_DEPTH} levels")
             elif kind is not None:
-                columns.append(kind)
+                columns.append((kind, width if kind == 7 else _TYPE_WIDTHS.get(kind)))
+                if len(columns) > _normalize.PARQUET_MAX_COLUMNS:
+                    raise ValueError("the Parquet file has more than "
+                                     f"{_normalize.PARQUET_MAX_COLUMNS} columns")
         return columns
 
-    def row_group(self) -> list[int | None]:
-        """The physical type each column chunk claims."""
-        columns = []
+    def row_group(self, columns: list[tuple[int, int | None]],
+                  max_columns: int) -> RowGroupStatistics:
+        """Check that a row group holds these columns, and read its statistics."""
+        rows, found, seen = 0, [], 0
         for field in self.fields():
-            if field != (1, 9):
+            if field == (3, 6):
+                rows = self.integer()
+            elif field == (1, 9):
+                for _ in self.structs():
+                    expected, width = columns[seen] if seen < len(columns) else (None, None)
+                    kind, statistics = self.column_chunk(width)
+                    if kind != expected:
+                        raise ValueError("the Parquet columns do not match the schema")
+                    if seen < max_columns:
+                        found.append(statistics)
+                    seen += 1
+            else:
                 self.skip(field[1])
+        if seen != len(columns):
+            raise ValueError("the Parquet columns do not match the schema")
+        return rows, found
+
+    def column_chunk(self, width: int | None) -> tuple[int, ColumnStatistics | None]:
+        """The physical type a column chunk claims, or -1, and its statistics."""
+        kind, statistics = -1, None
+        for chunk in self.fields():
+            if chunk != (3, 12):
+                self.skip(chunk[1])
                 continue
-            for _ in self.structs():
-                kind = None
-                for part in self.fields():
-                    if part != (3, 12):
-                        self.skip(part[1])
-                        continue
-                    for detail in self.fields():
-                        if detail == (1, 5):
-                            kind = self.small()
-                        else:
-                            self.skip(detail[1])
-                columns.append(kind)
-        return columns
+            for field in self.fields():
+                if field == (1, 5):
+                    kind = self.small()
+                elif field == (12, 12):
+                    statistics = self.statistics(width)
+                else:
+                    self.skip(field[1])
+        return kind, statistics
 
-
-class _NestedTooDeeply(ValueError):
-    """A frame that pyarrow must not be given."""
+    def statistics(self, width: int | None) -> ColumnStatistics:
+        """A Statistics struct. ``width`` is the length of a min or max, if the type fixes it."""
+        nulls, ends = None, {}
+        for field in self.fields():
+            if field == (3, 6):
+                nulls = self.integer()
+            elif field[0] in (1, 2, 5, 6) and field[1] == 8:
+                length = self.varint()
+                if width is not None and length != width:
+                    raise ValueError("a Parquet column has malformed statistics")
+                ends[field[0]] = self.data[self.pos:self.pos + length]
+                self.pos += length
+            else:
+                self.skip(field[1])
+        if 5 in ends or 6 in ends:
+            return ColumnStatistics(ends.get(6), ends.get(5), nulls)
+        return ColumnStatistics(ends.get(2), ends.get(1), nulls, legacy=True)
 
 
 def _joined(*notes: str | None) -> str | None:
@@ -528,16 +590,28 @@ class HandleStore:
     def put(self, obj: Any, source: str, *, id: str | None = None,
             kind: str | None = None, ext: str | None = None,
             note: str | None = None) -> Handle:
-        """Store ``obj``. A frame nested so deeply that pyarrow would crash on it is stored as
-        JSON, with a note saying how to rebuild it."""
+        """Store ``obj``. A frame that cannot be kept as Parquet is stored as JSON instead, with
+        a note saying how to rebuild it."""
+        import pandas as pd
+
+        if isinstance(obj, pd.DataFrame) and kind in (None, "dataframe"):
+            return self._put_frame(obj, source, id=id, note=note)
+        return self._put(obj, source, id=id, kind=kind, ext=ext, note=note)
+
+    def _put_frame(self, df: Any, source: str, *, id: str | None = None,
+                   note: str | None = None, max_bytes: int | None = None) -> Handle:
         with self._lock:
             counter = self._counter
             try:
-                return self._put(obj, source, id=id, kind=kind, ext=ext, note=note)
-            except _NestedTooDeeply:
+                return self._put(df, source, id=id, kind="dataframe", note=note,
+                                 max_bytes=max_bytes)
+            except (TooLarge, OSError, MemoryError):
+                raise
+            except Exception:  # noqa: BLE001 - pandas and pyarrow raise many types
                 self._counter = counter  # nothing was stored under that id
-            n = frame_as_json(obj)
-            return self._put(n.value, source, id=id, kind=n.kind, note=_joined(n.note, note))
+            n = frame_as_json(df, max_bytes=max_bytes)
+            return self._put(n.value, source, id=id, kind=n.kind, note=_joined(n.note, note),
+                             max_bytes=max_bytes)
 
     def _put(self, obj: Any, source: str, *, id: str | None = None, kind: str | None = None,
              ext: str | None = None, note: str | None = None,
@@ -589,20 +663,12 @@ class HandleStore:
         ``Unconvertible`` if the value cannot be written at all; neither leaves anything
         behind.
         """
-        options: dict[str, Any] = {"ext": ext, "max_bytes": max_bytes}
         with self._lock:
             if n.kind == "dataframe":
-                counter = self._counter
-                try:
-                    return self._put(n.value, source, kind=n.kind, note=n.note, **options)
-                except (TooLarge, OSError):
-                    raise
-                except Exception:  # noqa: BLE001 - pandas and pyarrow raise many types
-                    self._counter = counter  # nothing was stored under that id
-                fallback = frame_as_json(n.value, max_bytes=max_bytes)
-                n = Normalized(fallback.kind, fallback.value, _joined(fallback.note, n.note))
+                return self._put_frame(n.value, source, note=n.note, max_bytes=max_bytes)
             try:
-                return self._put(n.value, source, kind=n.kind, note=n.note, **options)
+                return self._put(n.value, source, kind=n.kind, note=n.note, ext=ext,
+                                 max_bytes=max_bytes)
             except UnicodeError:
                 raise Unconvertible("the text is not valid Unicode") from None
 
@@ -638,7 +704,7 @@ class HandleStore:
     def _write_dataframe(self, hid: str, df: Any, source: str,
                          max_bytes: int | None) -> Handle:
         if not parquet_can_hold(df):
-            raise _NestedTooDeeply("the frame is nested too deeply for Parquet")
+            raise ValueError("the frame is nested too deeply for Parquet")
         rel = f"handles/{hid}.parquet"
         described = self._store("dataframe", rel, lambda tmp: df.to_parquet(tmp), max_bytes)
         return Handle(id=hid, kind="dataframe", path=rel, source=source, **described)
@@ -685,9 +751,10 @@ class HandleStore:
 
         Bounded: the preview text, the schema listing, and (via the footer-size guard
         ``first_group_too_large``) the memory spent on the preview -- a first row group over
-        ``_MAX_PREVIEW_GROUP_BYTES`` is not decoded at all. Not bounded: footer parsing
-        itself, and the footer's own claims -- sizes are sandbox-authored, so a footer that
-        understates its row group defeats the guard (a disclosed residual).
+        ``_MAX_PREVIEW_GROUP_BYTES`` is not decoded at all. The footer is checked before pyarrow
+        sees it, with limits on its size, columns and nesting. Not bounded: the footer's own
+        claims -- sizes are sandbox-authored, so a footer that understates its row group
+        defeats the guard (a disclosed residual).
         """
         import pyarrow.parquet as pq
 
@@ -871,7 +938,7 @@ class HandleStore:
             try:
                 st = os.lstat(src)
             except OSError as e:
-                raise ValueError(f"handle payload is missing: {e}") from e
+                raise ValueError("handle payload is missing") from e
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError("handle payload is not a regular file")
             os.rename(src, dst)

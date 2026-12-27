@@ -455,7 +455,8 @@ def test_id_reuse_reporting_is_bounded(tmp_path):
         "    f.write(rec + '\\n')\n"
         "f.close()\n")
     assert res.new_handles == []
-    assert "5000" in (res.error or "")        # the count is reported
+    # Every attempt counts toward max_new_handles, so the rest are never looked at.
+    assert "256 record(s)" in (res.error or "") and "later records dropped" in res.error
     assert len(res.error) < 1000              # but the message stays small
 
 
@@ -988,3 +989,117 @@ def test_other_frames_pyarrow_cannot_follow_end_cleanly(tmp_path, value):
         assert "save('f'): value is larger than" in res.error
     else:
         assert res.error is None and res.new_handles == ["f"]
+
+
+# --- the control file stays usable, and costs the host a bounded amount of work -------------
+
+def test_failed_record_write_does_not_lose_the_next_save(tmp_path):
+    sb, store = _sandbox(tmp_path)
+    res = sb.run_code(
+        "import os, resource\n"
+        "import sheath_sandbox as h\n"
+        "save('a', [1])\n"
+        "soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)\n"
+        # Like a disk that fills up part of the way through the record.
+        "resource.setrlimit(resource.RLIMIT_FSIZE, (h._NEW.stat().st_size + 20, hard))\n"
+        "try:\n    save('b', 'x')\n"
+        "except OSError as e:\n    failed = type(e).__name__\n"
+        "resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))\n"
+        "left = sorted(os.listdir(h._RUN))\n"
+        "save('b', 'y')\n"
+        "emit([failed, left])\n")
+    assert res.error is None, res.error
+    assert res.result == ["OSError", ["new_handles.jsonl", "registry.json", "save_1.json"]]
+    assert res.new_handles == ["a", "b"] and store.get("b") == "y"
+
+
+def test_record_after_an_unfinished_line_is_kept(tmp_path):
+    # A process killed while writing leaves a fragment without a newline.
+    sb, _ = _sandbox(tmp_path)
+    res = sb.run_code("import sheath_sandbox as h\n"
+                      "h._NEW.write_text('{\"id\": \"lost')\n"
+                      "save('a', 1)\n")
+    assert res.new_handles == ["a"] and "1 handle record(s) rejected" in res.error
+
+
+def test_every_attempted_record_counts_toward_the_cap(tmp_path):
+    sb, store = _tiny_limits_sandbox(tmp_path, max_control_bytes=1024 * 1024)
+    res = sb.run_code(_forge("for i in range(3):\n    f.write('{\"id\": \"bad\"}\\n')\nrec('ok')\n"))
+    assert res.new_handles == []
+    assert "2 handle record(s) rejected" in res.error
+    assert "too many new handles (cap 2); later records dropped" in res.error
+
+
+def test_ingesting_stops_when_its_time_is_up(tmp_path, monkeypatch):
+    from sheath import sandbox
+
+    sb, store = _sandbox(tmp_path)
+    adopt, clock = store.adopt_file, [0.0]
+    monkeypatch.setattr(sandbox.time, "monotonic", lambda: clock[0])
+
+    def slow(**kwargs):
+        clock[0] += 20
+        return adopt(**kwargs)
+
+    monkeypatch.setattr(store, "adopt_file", slow)
+    res = sb.run_code(_forge("for i in range(5):\n    rec(f'r{i}')\n"))
+    assert res.new_handles == ["r0", "r1"]
+    assert "more than 30 s" in res.error and "later records dropped" in res.error
+
+
+def test_rejected_records_are_named_with_a_reason(tmp_path):
+    sb, _ = _sandbox(tmp_path)
+    res = sb.run_code(_forge(
+        "rec('fine')\n"
+        "rec('bad-kind', kind='exe')\n"
+        "rec('gone', file='nothing')\n"
+        "rec('no-table', kind='dataframe')\n"
+        "f.write(json.dumps({'id': 'x\\n\\x1b[31m' + 'y' * 5000, 'kind': 'text', 'file': 'a'}) + '\\n')\n"
+        "f.write(json.dumps({'id': 'no-file', 'kind': 'text'}) + '\\n')\n"
+        "f.write(json.dumps({'id': 'sixth', 'kind': 'text'}) + '\\n')\n"))
+    assert res.new_handles == ["fine"]
+    error = res.error
+    assert error.startswith("sheath: 6 handle record(s) rejected")
+    assert "bad-kind (unknown handle kind: 'exe')" in error
+    assert "gone (handle payload is missing)" in error
+    assert "no-table (unreadable dataframe handle payload: not a Parquet file)" in error
+    assert "no-file (the record has no 'file')" in error
+    assert "sixth" not in error and error.endswith("...")
+    assert str(tmp_path) not in error and "\n" not in error and "\x1b" not in error
+    assert len(error) < 1500
+
+
+@pytest.mark.parametrize("last", ["save('w', df)", "df"])
+def test_wide_frame_is_saved_as_json_not_lost(tmp_path, last):
+    # Its Parquet footer would be over 16 MiB, which the host refuses.
+    sb, store = _sandbox(tmp_path)
+    res = sb.run_code(
+        "import numpy as np, pandas as pd\n"
+        "df = pd.DataFrame(np.arange(120_000.0).reshape(3, 40_000),\n"
+        "                  columns=[f'gene_{i:06d}' for i in range(40_000)])\n" + last + "\n")
+    assert res.error is None, res.error
+    (hid,) = res.new_handles
+    if last == "df":
+        assert res.result == {"handle": hid, "n_rows": 3, "n_cols": 40_000}
+    assert store.summary(hid)["kind"] == "json"
+    assert "pd.DataFrame(**load(id))" in store.summary(hid)["note"]
+    assert store.get(hid)["data"][2][-1] == 119_999.0
+
+
+def test_many_hostile_footers_cannot_stall_the_host(tmp_path, monkeypatch):
+    import time
+
+    from sheath import sandbox
+
+    monkeypatch.setattr(sandbox, "_MAX_INGEST_S", 1.0)
+    sb, _ = _sandbox(tmp_path)
+    code = _forge(
+        "body = b'\\x19\\xfc' + b'\\x80\\x80\\x20' + b'\\0' * 2**19 + b'\\x1d'\n"
+        "open(run + '/a', 'wb').write(b'PAR1' + body + len(body).to_bytes(4, 'little') + b'PAR1')\n"
+        "for i in range(2000):\n"
+        "    os.link(run + '/a', run + f'/f{i}')\n"
+        "    f.write(json.dumps({'id': f'x{i}', 'kind': 'dataframe', 'file': f'f{i}'}) + '\\n')\n")
+    start = time.monotonic()
+    res = sb.run_code(code)
+    assert time.monotonic() - start < 10
+    assert res.new_handles == [] and "took more than 1 s; later records dropped" in res.error

@@ -30,7 +30,12 @@ ITER_MAX_BYTES = 100 * 1024 * 1024  # generator cap when the caller sets no max_
 # Shared data is converted once, but serializing writes it out every time. This is how much
 # those repeats may add when max_bytes doesn't stop them first; distinct data is not limited.
 _REPEAT_BYTES = 1 << 30
+# Limits on a Parquet handle, which the host checks before pyarrow opens the file: its footer is
+# read in Python first, and each column takes time and memory. save() must keep to them too.
+PARQUET_MAX_FOOTER_BYTES = 16 * 1024 * 1024
+PARQUET_MAX_COLUMNS = 100_000
 _MAX_REPEATS = 1 << 25  # list items that shared cells may add before Parquet is refused
+_MANY = 1 << 20  # items on one level before parquet_can_hold() looks for repeated values
 _LONG = 1024  # longer strings count as repeats when the same object comes round again
 _KEY_LIMIT = 10_000  # the most text a non-string dict key may become
 _KEY_DATA = 10_000_000  # about the longest text str() of a dataclass key may build on the way
@@ -125,21 +130,52 @@ def parquet_can_hold(df: Any) -> bool:
     level += [_objects(df.iloc[:, i]) for i, dtype in enumerate(df.dtypes) if dtype.kind == "O"]
     level += [list(df.index.names), list(df.columns.names)]
     kinds: dict[type, bool] = {}
-    for _ in range(MAX_DEPTH + 1):
-        items = itertools.chain.from_iterable
-        for cls in set(map(type, items(level))) - kinds.keys():
+
+    def nested(items: Any) -> list:
+        """The values in ``items`` (a function giving a new iterator) that hold others."""
+        for cls in set(map(type, items())) - kinds.keys():
             kinds[cls] = issubclass(cls, _FOLLOWED + (np.ndarray, np.void))
-        nested = list(itertools.compress(items(level),
-                                         map(kinds.__getitem__, map(type, items(level)))))
-        if not nested:
+        return list(itertools.compress(items(), map(kinds.__getitem__, map(type, items()))))
+
+    weights = None  # how often each item list in level occurs; None: once
+    for _ in range(MAX_DEPTH + 1):
+        if weights is None:
+            found = nested(lambda: itertools.chain.from_iterable(level))
+            counts = None
+        else:
+            found, counts = [], []
+            for items, weight in zip(level, weights):
+                inner = nested(lambda: iter(items))
+                found += inner
+                counts += [weight] * len(inner)
+        if not found:
             return True
-        level = list(map(_items, nested))
-        total = sum(map(len, level))
-        if total > _MAX_REPEATS:
-            distinct = {id(source): len(found) for source, found in zip(nested, level)}
-            if total - sum(distinct.values()) > _MAX_REPEATS:
+        lists = list(map(_items, found))
+        total = sum(map(len, lists))
+        if counts is not None or (total > _MANY and len(set(map(id, found))) < len(found)):
+            # Look at each distinct value once, however often it occurs.
+            times: dict[int, int] = collections.Counter()
+            distinct = dict(zip(map(id, found), lists))
+            for key, count in zip(map(id, found), counts or [1] * len(found)):
+                times[key] += count
+            level, weights = list(distinct.values()), [times[key] for key in distinct]
+            repeats = sum((n - 1) * len(items) for n, items in zip(weights, level))
+            if repeats > _MAX_REPEATS:
                 return False
+        else:
+            level = lists
     return False
+
+
+def parquet_fits(path: Path) -> bool:
+    """Whether the Parquet file just written keeps to the limits on a handle."""
+    import pyarrow.parquet as pq
+
+    with path.open("rb") as f:
+        f.seek(-8, io.SEEK_END)
+        footer = int.from_bytes(f.read(4), "little")
+    return (footer <= PARQUET_MAX_FOOTER_BYTES
+            and pq.read_metadata(path).num_columns <= PARQUET_MAX_COLUMNS)
 
 
 def _objects(values: Any) -> Any:
