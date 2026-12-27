@@ -53,6 +53,15 @@ _UNSANDBOXED_KWARGS = frozenset({"shell_executor", "file_access_store", "backgro
 
 _log = logging.getLogger(__name__)
 
+_MAX_LABEL_CHARS = 100
+
+
+def printable_label(name: Any) -> str:
+    """A tool or type name fit for a message or a log line. An MCP server chooses its tools'
+    names, so they are cut to 100 characters and control characters are replaced."""
+    text = str(name)[:_MAX_LABEL_CHARS]
+    return "".join(c if c.isprintable() else "?" for c in text)
+
 
 def _remove_root_locked(root: Path, lock: Any,
                         check_quarantine: Callable[[], None] | None = None) -> None:
@@ -162,6 +171,9 @@ class Session:
     _file_seen: dict = field(default_factory=dict, init=False, repr=False)
     # Todo lists (sheath.behaviors), by todo_key: key -> (items, next id).
     todo_lists: dict = field(default_factory=dict, init=False, repr=False)
+    # Problems with tool results in the current turn, for the host (Result.warnings). One list
+    # for the agent and its sub-agents; Conversation clears it when a turn starts.
+    result_warnings: list[str] = field(default_factory=list, init=False, repr=False)
     # The agent tree and its tasks (sheath.delegation), created on first use.
     _delegation: Any = field(default=None, init=False, repr=False)
     # The subagent_max_concurrent semaphore, created lazily inside the running loop.
@@ -236,6 +248,15 @@ class Session:
     def subscribe(self, callback: Callable[[StatusEvent], None]) -> Callable[[], None]:
         """Register a status subscriber; returns a zero-arg unsubscribe handle."""
         return self.status_bus.subscribe(callback)
+
+    def warn_result(self, tool: str, message: str) -> None:
+        """Tell the host about a problem with ``tool``'s result: an entry in
+        ``result_warnings``, a log warning and a status event. ``message`` must not quote the
+        result. Safe to call from any thread."""
+        tool = printable_label(tool)
+        self.result_warnings.append(f"{tool}: {message}")
+        _log.warning("%s: %s", tool, message)
+        self.status_bus.emit(StatusEvent(tool=tool, message=f"warning: {message}"))
 
     @property
     def delegation(self) -> "Delegation":

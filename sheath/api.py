@@ -7,7 +7,7 @@ import dataclasses
 import inspect
 import os
 from contextlib import aclosing, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable
@@ -34,6 +34,9 @@ class Result:
     files: list[str]
     session_dir: Path
     error: str | None = None
+    # Tool results rejected during this turn, sub-agents' included. The run may still have
+    # succeeded: the model was told and could try again.
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

@@ -1,29 +1,51 @@
-"""Spill: turn oversized/structured tool results into handles via MAF result_parser.
+"""Spill: turn large tool results into handles via MAF result_parser.
 
-A plugged-in capability (a plain tool function or an MCP server tool) returns its raw
-Python value; MAF calls our ``result_parser`` on it *before serialization*. We write an
-oversized/structured value to the handle store and return the lightweight handle summary
-the model sees; small values defer to MAF's default parsing. The sheath's own built-in
-tools are NOT given this parser -- they already manage their own output.
+A plugged-in capability (a plain tool function, an MCP server tool or a sub-agent) returns any
+Python value; MAF calls our ``result_parser`` on it *before serialization*. The text the model
+gets back is at most ``spill_threshold_bytes`` of UTF-8, or the summary of a handle holding the
+value, or a readable error. The sheath's own built-in tools are NOT given this parser -- they
+already manage their own output.
 """
 
 from __future__ import annotations
 
+import base64
 import copy
+import enum
 import inspect
-
 import json
-from typing import Any, Callable
+import logging
+import mimetypes
+import sys
+from collections.abc import Iterator
+from typing import Any, Callable, NamedTuple
+from urllib.parse import unquote_to_bytes
 
 from agent_framework import FunctionTool
 from agent_framework._types import Content
 
-from .session import Session
+from .handles import _SUMMARY_CHARS
+from .runtime._normalize import Normalized, TooLarge, Unconvertible, normalize
+from .session import Session, printable_label
 from .status import report_progress
 
+_log = logging.getLogger(__name__)
 
-def _is_handle_summary(obj: Any) -> bool:
-    return isinstance(obj, dict) and {"id", "kind", "path"} <= obj.keys()
+# Fields of a Content that the framework never shows the model.
+_HIDDEN_FIELDS = {"raw_representation", "additional_properties"}
+
+
+def _is_text(item: Any) -> bool:
+    return isinstance(item, Content) and isinstance(item.text, str)
+
+
+def _payload(text: str) -> Any:
+    """The dict or list that ``text`` holds as JSON, else ``text`` itself."""
+    try:
+        parsed = json.loads(text)
+    except (ValueError, RecursionError):
+        return text
+    return parsed if isinstance(parsed, (dict, list)) else text
 
 
 def normalize_mcp_result(result: Any) -> Any:
@@ -36,105 +58,292 @@ def normalize_mcp_result(result: Any) -> Any:
     ``json`` handle), and otherwise return the raw string.
 
     Any non-text Content (image/data/resource has ``text is None``) means a plain join
-    would silently drop bytes, so such a result is returned unchanged for passthrough.
+    would silently drop bytes, so such a result is returned unchanged.
     """
-    if not (isinstance(result, list) and result):
+    if not (isinstance(result, list) and result and all(map(_is_text, result))):
         return result
-    if not all(isinstance(c, Content) and getattr(c, "text", None) for c in result):
-        return result
-    text = "".join(c.text for c in result)
+    return _payload("".join(c.text for c in result))
+
+
+def _size(text: str) -> float:
+    """UTF-8 bytes of ``text``; infinite if it is not valid Unicode, so it never fits."""
     try:
-        parsed = json.loads(text)
-    except (ValueError, TypeError):
-        return text
-    return parsed if isinstance(parsed, (dict, list)) else text
+        return len(text.encode())
+    except UnicodeEncodeError:
+        return float("inf")
 
 
-class SpillLimitExceeded(RuntimeError):
-    """A tool returned more than ``config.max_spill_bytes`` -- rejected, not stored.
-
-    The upper edge of the spill-over zone: spilling is lossless, so we never truncate,
-    but we also won't silently absorb an unbounded dump from a possibly-untrusted tool
-    or MCP server. Failing loudly keeps the disk/cost surface bounded and points the
-    developer at the fix (paginate/filter, or raise the cap).
-    """
-
-    def __init__(self, tool_name: str, size: int, limit: int) -> None:
-        self.tool_name = tool_name
-        self.size = size
-        self.limit = limit
-        super().__init__(
-            f"tool {tool_name!r} returned {size} bytes, over the {limit}-byte spill cap "
-            f"(config.max_spill_bytes). Have the source paginate or filter its results, "
-            f"or raise max_spill_bytes if this volume is expected."
-        )
-
-
-def _is_dataframe(result: Any) -> bool:
-    try:
-        import pandas as pd
-        return isinstance(result, pd.DataFrame)
-    except ImportError:
-        return False
-
-
-def _spill_size_bytes(result: Any) -> int | None:
-    """Bytes a result would occupy as a handle, or ``None`` if it isn't a spillable kind.
-
-    A handle summary returns ``None`` so it never re-spills. The same measurement drives
-    both edges of the zone (threshold and cap), so the two decisions can't drift apart.
-    """
-    if _is_dataframe(result):
-        return int(result.memory_usage(deep=True).sum())
-    if isinstance(result, (bytes, bytearray)):
-        return len(result)
-    if isinstance(result, str):
-        return len(result.encode())
-    if isinstance(result, (dict, list)):
-        if _is_handle_summary(result):
+def _json_within(value: Any, limit: int) -> str | None:
+    """``json.dumps(value)``, or ``None`` once it is longer than ``limit``. Written piece by
+    piece, so a huge value (or one that repeats itself endlessly) costs no more than that."""
+    pieces, size = [], 0
+    for piece in json.JSONEncoder().iterencode(value):
+        pieces.append(piece)
+        size += len(piece)  # ASCII
+        if size > limit:
             return None
-        return len(json.dumps(result, default=str).encode())
-    return None
+    return "".join(pieces)
 
 
-def _should_spill(result: Any, threshold_bytes: int) -> bool:
-    # DataFrames always become handles (they exist to be analyzed in the sandbox);
-    # other kinds spill only once they cross the lower threshold.
-    if _is_dataframe(result):
-        return True
-    size = _spill_size_bytes(result)
-    return size is not None and size > threshold_bytes
+def _wire_text(obj: Any, limit: int) -> str | None:
+    """What the framework itself sends for a value that is already plain JSON, if that fits.
+    Never reads an iterator: ``json`` refuses one unread."""
+    try:
+        if obj is not None and _json_within(obj, limit) is None:
+            return None
+        (content,) = FunctionTool.parse_result(obj)
+        text = str.__str__(content.text)
+    except Exception:  # noqa: BLE001 - not plain JSON; the object's own code may raise anything
+        return None
+    return text if _size(text) <= limit else None
 
 
-def _maybe_spill(session: Session, tool_name: str, result: Any, *,
-                 source: str | None = None) -> Any:
-    """Spill ``result`` to a handle when it crosses the threshold; reject it past the cap.
+class _Part(NamedTuple):
+    content: Content
+    # "text": the result's own text. "notice": a handle summary or an error, in place of data.
+    # "other": not text.
+    role: str
 
-    ``source`` is recorded on the handle; it defaults to ``tool:<tool_name>``.
-    """
-    result = normalize_mcp_result(result)
-    if not _should_spill(result, session.config.spill_threshold_bytes):
-        return result
-    size = _spill_size_bytes(result) or 0
-    if size > session.config.max_spill_bytes:
-        raise SpillLimitExceeded(tool_name, size, session.config.max_spill_bytes)
-    handle = session.store.put(result, source=source or f"tool:{tool_name}")
-    report_progress(f"stored {size} bytes as {handle.id}", tool=tool_name)
-    return handle.summary()
+
+def _total(parts: list[_Part]) -> float:
+    """UTF-8 bytes of the text in ``parts``, which the framework joins with newlines."""
+    return sum(_size(p.content.text) + 1 for p in parts if p.role != "other") - 1
+
+
+class _Spiller:
+    """Turns the results of one tool into what the model sees."""
+
+    def __init__(self, session: Session, name: str, source: str | None = None) -> None:
+        self.session = session
+        self.name = printable_label(name)
+        self.source = source or f"tool:{self.name}"
+        self.threshold = session.config.spill_threshold_bytes
+        self.limit = session.config.max_spill_bytes
+
+    def parse(self, result: Any, *, parsed: bool = False) -> list[Content]:
+        """``parsed``: the tool's own parser made ``result``, so what fits is left as it is."""
+        if isinstance(result, Content):
+            return [p.content for p in self.parts([result])]
+        if not (isinstance(result, (list, tuple))
+                and any(isinstance(item, Content) for item in result)):
+            return [self.value(result).content]
+        if not parsed and isinstance(result, list) and all(map(_is_text, result)):
+            return [self.joined("".join(c.text for c in result)).content]
+        return [p.content for p in self.parts(list(result))]
+
+    # --- one value ---------------------------------------------------------------------------
+
+    def value(self, obj: Any, *, raw: str | None = None) -> _Part:
+        """One text part for any value. ``raw`` is the text ``obj`` was parsed from, if any."""
+        summary = self.own_summary(obj)
+        if summary is not None:
+            return _notice(json.dumps(summary))
+        if not isinstance(obj, str) or isinstance(obj, enum.Enum):
+            text = _wire_text(obj, self.threshold)
+            if text is not None:
+                return _Part(Content.from_text(text), "text")
+        # From here on ``obj`` itself must not be read again: normalize() uses up iterators.
+        def convert() -> _Part:
+            n = normalize(obj, max_bytes=self.limit)
+            if raw is not None and n.note:  # not kept whole as JSON, e.g. nested too deeply
+                return self.stored_text(raw)
+            text, n = self.shown(obj, n)
+            return self.store(n) if text is None else _Part(Content.from_text(text), "text")
+
+        def convert_or_keep() -> _Part:
+            try:
+                return convert()
+            except TooLarge:  # JSON can take more room than the text it came from
+                if raw is None:
+                    raise
+                return self.stored_text(raw)
+
+        return self.guarded(convert_or_keep, obj)
+
+    def joined(self, text: str) -> _Part:
+        """One text part for the text of several, read as JSON when it is."""
+        if len(text) > self.limit:  # before spending memory on parsing it
+            return self.too_large()
+        return self.value(_payload(text), raw=text)
+
+    def own_summary(self, obj: Any) -> dict[str, Any] | None:
+        """This session's summary of the handle ``obj`` describes, if ``obj`` is exactly that.
+        Ours is returned, never ``obj``: a lookalike must not carry anything into context."""
+        if type(obj) is not dict or not isinstance(obj.get("id"), str):
+            return None
+        try:
+            summary = self.session.store.summary(obj["id"])
+            return summary if obj == summary else None
+        except Exception:  # noqa: BLE001 - no such handle, or values that cannot be compared
+            return None
+
+    def shown(self, obj: Any, n: Normalized) -> tuple[str | None, Normalized]:
+        """``(text, n)``: the converted value as text for the model, with its note, or ``None``
+        if it has to be stored. ``n`` changes only when showing the value used it up."""
+        note = n.note
+        if n.kind == "dataframe":
+            if n.value is obj:
+                return None, n  # a DataFrame always becomes a handle: it exists to be analyzed
+            if max(n.value.size, len(n.value)) > self.threshold:
+                return None, n  # each value takes at least a byte
+            one_shot = any(isinstance(cell, Iterator) for i in range(n.value.shape[1])
+                           for cell in n.value.iloc[:, i])
+            cells = normalize([n.value], max_bytes=self.limit)
+            note = cells.note
+            text = _json_within(_as_array(obj, cells.value[0]), self.threshold)
+            if one_shot:
+                n = Normalized("json", cells.value[0], note)
+        elif n.kind == "json":
+            text = _json_within(n.value, self.threshold)
+        elif n.kind == "binary":
+            text = (FunctionTool.parse_result(n.value)[0].text
+                    if len(n.value) <= self.threshold else None)
+        else:
+            text = n.value
+        if text is not None and note:
+            text = f"{text}\n[note: {note}]"
+        return (text if text is not None and _size(text) <= self.threshold else None), n
+
+    # --- several parts -----------------------------------------------------------------------
+
+    def parts(self, items: list) -> list[_Part]:
+        """The parts of a result, in order. What fits is unchanged; otherwise all the text goes
+        into one handle, whose summary stands where the first text was."""
+        out, room = [], self.threshold
+        for item in items:
+            if _is_text(item):
+                out.append(_Part(item, "text"))
+            elif isinstance(item, Content):
+                part, used = self.other(item, room)
+                room -= used
+                out.append(part)
+            else:
+                out.append(self.value(item))
+        # Content items are pieces of one text; values converted here are not.
+        glue = "" if all(isinstance(item, Content) for item in items) else "\n"
+        if _total([p for p in out if p.role == "text"]) > self.threshold:
+            out = _merge(out, {"text"}, glue, self.joined)
+        if _total(out) > self.threshold:  # with the summaries of other parts
+            out = _merge(out, {"text"}, glue, self.stored_text)
+        # Only summaries and errors are left. One may be this long whatever the threshold is.
+        if _total(out) > max(self.threshold, _SUMMARY_CHARS):
+            out = _merge(out, {"notice"}, "\n", self.stored_text)
+        if len(items) == 1:  # a lone Content may carry data for the host, e.g. AG-UI state
+            out[0].content.additional_properties = items[0].additional_properties
+        return out
+
+    def other(self, item: Content, room: int) -> tuple[_Part, int]:
+        """A part that is not text, and how much of ``room`` it takes. Images always pass: the
+        framework hands them to the model as images, never as text."""
+        uri = item.uri if isinstance(item.uri, str) else ""
+        is_data = uri.startswith("data:")
+        media_type = (item.media_type or "").split(";")[0].strip().lower()
+        if is_data and media_type.startswith("image/"):
+            return _Part(item, "other"), 0
+
+        def fields() -> dict[str, Any]:
+            return item.to_dict(exclude=_HIDDEN_FIELDS)
+
+        try:
+            shown = uri if is_data else _json_within(fields(), room)
+        except Exception:  # noqa: BLE001 - fields json cannot write
+            shown = None
+        if shown is not None and len(shown) <= room:
+            return _Part(item, "other"), len(shown)
+
+        def convert() -> _Part:
+            if not is_data:
+                return self.store(normalize(fields(), max_bytes=self.limit))
+            return self.store(normalize(_data_uri_bytes(uri), max_bytes=self.limit),
+                              ext=mimetypes.guess_extension(media_type) or ".bin")
+
+        return self.guarded(convert, item), 0
+
+    # --- storing -----------------------------------------------------------------------------
+
+    def stored_text(self, text: str) -> _Part:
+        return self.guarded(lambda: self.store(normalize(text, max_bytes=self.limit)), text)
+
+    def store(self, n: Normalized, *, ext: str | None = None) -> _Part:
+        handle = self.session.store.put_normalized(n, self.source, ext=ext, max_bytes=self.limit)
+        report_progress(f"stored {handle.bytes} bytes as {handle.id}", tool=self.name)
+        return _notice(json.dumps(handle.summary()))
+
+    def guarded(self, convert: Callable[[], _Part], obj: Any) -> _Part:
+        """``convert()``, or an error the model can act on. Neither the error nor the log says
+        why: an exception's text can quote the data."""
+        try:
+            return convert()
+        except TooLarge:
+            return self.too_large()
+        except Unconvertible:
+            kind = printable_label(type(obj).__name__)
+            _log.warning("%s returned a %s that could not be read", self.name, kind)
+            return _notice(f"Error: {self.name} returned a {kind} that could not be read.")
+
+    def too_large(self) -> _Part:
+        what = f"returned more than the {self.limit}-byte limit (max_spill_bytes)"
+        self.session.warn_result(self.name, f"{what}; the result was not stored")
+        return _notice(f"Error: {self.name} {what}. "
+                       "Ask for a smaller page or add a filter, then call it again.")
+
+
+def _merge(parts: list[_Part], roles: set[str], glue: str,
+           make: Callable[[str], _Part]) -> list[_Part]:
+    """``parts`` with those in ``roles`` replaced, where the first one stood, by one part made
+    from their joined text."""
+    chosen = [i for i, p in enumerate(parts) if p.role in roles]
+    if not chosen:
+        return parts
+    made = make(glue.join(parts[i].content.text for i in chosen))
+    return [made if i == chosen[0] else p for i, p in enumerate(parts)
+            if i == chosen[0] or p.role not in roles]
+
+
+def _notice(text: str) -> _Part:
+    return _Part(Content.from_text(text), "notice")
+
+
+def _as_array(obj: Any, split: dict[str, Any]) -> Any:
+    """``{"columns", "index", "data"}`` of a small array or Series as the model should see it:
+    an array's columns and row numbers were made up for the frame, so they are left out."""
+    pd, np = sys.modules["pandas"], sys.modules.get("numpy")
+    if isinstance(obj, pd.Series):
+        return split
+    if split["columns"] == ["value"]:
+        return [row[0] for row in split["data"]]
+    if np is not None and isinstance(obj, np.ndarray) and not obj.dtype.names:
+        return split["data"]
+    return split
+
+
+def _data_uri_bytes(uri: str) -> bytes:
+    head, _, body = uri.partition(",")
+    if not head.lower().endswith(";base64"):
+        return unquote_to_bytes(body)
+    try:
+        return base64.b64decode("".join(body.split()), validate=True)
+    except ValueError:
+        raise Unconvertible("invalid base64") from None
 
 
 def make_spill_parser(session: Session, tool_name: str) -> Callable[[Any], list[Content]]:
-    """A MAF ``result_parser``: spill oversized returns, else default-parse."""
-    def parse(result: Any) -> list[Content]:
-        return FunctionTool.parse_result(_maybe_spill(session, tool_name, result))
-    return parse
+    """A MAF ``result_parser``: large returns become handles, the rest is sent as text."""
+    return _Spiller(session, tool_name).parse
+
+
+def spill_text(session: Session, name: str, text: str, *, source: str) -> str:
+    """``text`` for the model: as it is, or the summary of a handle holding it when it is over
+    the threshold, or an error when it is over ``max_spill_bytes``. ``source`` is recorded on
+    the handle."""
+    return _Spiller(session, name, source).value(text).content.text
 
 
 def spill_tool(session: Session, fn: Callable) -> FunctionTool:
     """A FunctionTool whose return is spilled. A plain callable is wrapped under its own name
     and docstring. An agent-framework ``FunctionTool`` is copied with its name, description,
     schema and function kept; the copy's parser spills (after the tool's own parser, when it
-    has one, turns the return into text). The original is left untouched. Either way the
+    has one). The original is left untouched. Either way the
     result's ``sheath_origin`` names what it was made from (the callable, or the original
     tool), so a tool a caller supplied can be told apart from a built-in one."""
     if isinstance(fn, FunctionTool):
@@ -155,10 +364,8 @@ def _spilling_copy(session: Session, tool: FunctionTool) -> FunctionTool:
     own = tool.result_parser
     parser: Any = spill
     if callable(own):
-        def parser(result: Any) -> Any:
-            parsed = own(result)
-            # Text is spilled like any return; content items are passed on as they are.
-            return spill(parsed) if isinstance(parsed, str) else parsed
+        def parser(result: Any) -> list[Content]:
+            return spill(own(result), parsed=True)
     elif own is not None:     # SKIP_PARSING: the tool asked for its raw return
         parser = own
     out = copy.copy(tool)

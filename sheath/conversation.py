@@ -141,6 +141,7 @@ class Conversation:
             # Raised from the turn that deferred it, or never: a turn cut short (cancelled,
             # or raised by the top agent's drift) leaves nothing for the next one.
             self._deferred_errors.clear()
+            self.session.result_warnings.clear()
             answer, error = "", None
             try:
                 response = await self.agent.run(question, session=self.agent_session)
@@ -157,7 +158,8 @@ class Conversation:
             self.last_activity = time.monotonic()
             self._raise_deferred()
             return Result(final_text=answer, handles=dict(self.session.handles),
-                          files=self.session.artifacts, session_dir=self.session.root, error=error)
+                          files=self.session.artifacts, session_dir=self.session.root, error=error,
+                          warnings=list(self.session.result_warnings))
 
     def _raise_deferred(self) -> None:
         if self._deferred_errors:
@@ -183,6 +185,7 @@ class Conversation:
             if self._closed:
                 raise RuntimeError(_CLOSED)
             self._deferred_errors.clear()   # as in aask: only this turn's are raised
+            self.session.result_warnings.clear()
             self.last_activity = time.monotonic()
             try:
                 async with aclosing(agui.agui_event_stream(

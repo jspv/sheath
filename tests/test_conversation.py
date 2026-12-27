@@ -315,3 +315,62 @@ def test_aclose_wait_is_bounded(tmp_path, monkeypatch):
         await turn
 
     asyncio.run(run())
+
+
+def greedy() -> str:
+    """Return far too much."""
+    return "x" * 5000
+
+
+_SMALL = {"spill_threshold_bytes": 64, "max_spill_bytes": 1000}
+
+
+def test_a_rejected_result_is_a_warning_of_its_own_turn_only(tmp_path):
+    client = StubChatClient([tool_call("greedy"), text("one"), text("two")])
+
+    async def run():
+        conv = await Conversation.acreate(
+            id="w", config=SheathConfig(root_dir=tmp_path / "w", **_SMALL), client=client,
+            tools=[greedy], bundles=())
+        first, second = await conv.aask("go"), await conv.aask("again")
+        await conv.aclose()
+        return first, second
+
+    first, second = asyncio.run(run())
+    assert len(first.warnings) == 1 and "greedy" in first.warnings[0]
+    assert first.error is None and first.final_text == "one"
+    assert second.warnings == []
+
+
+def test_a_subagents_rejected_result_is_in_the_parents_warnings(tmp_path):
+    """Two warnings, one from before the sub-agent starts: starting it clears nothing."""
+    from sheath import Sheath, SubagentSpec
+
+    sub = StubChatClient([tool_call("greedy"), text("report")])
+    parent = StubChatClient([
+        tool_call("greedy", call_id="c1"),
+        tool_call("background_agents_start_task",
+                  {"agent_name": "a", "input": "go", "description": "d"}, call_id="c2"),
+        tool_call("background_agents_wait_for_first_completion", {"task_ids": [1]},
+                  call_id="c3"),
+        text("done")])
+    result = Sheath(SheathConfig(root_dir=tmp_path / "s", **_SMALL), client=parent,
+                    tools=[greedy], bundles=("files",),
+                    subagents={"a": SubagentSpec(description="d", client=sub,
+                                                 tools=(greedy,))}).solve("go")
+    assert result.error is None and result.final_text == "done"
+    assert len(result.warnings) == 2
+
+
+def test_an_agui_turn_starts_with_no_warnings(tmp_path, monkeypatch):
+    monkeypatch.setattr("sheath.agui.agui_event_stream", _fake_stream(["e"]))
+
+    async def run():
+        conv = await _conv(tmp_path)()
+        conv.session.warn_result("t", "from an earlier turn")
+        [_ async for _ in conv.astream_agui({})]
+        left = list(conv.session.result_warnings)
+        await conv.aclose()
+        return left
+
+    assert asyncio.run(run()) == []
