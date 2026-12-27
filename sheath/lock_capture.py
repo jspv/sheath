@@ -41,7 +41,7 @@ from .config import SheathConfig
 from .handles import HandleStore
 from .lock import AgentLock, CodeLock, Lock, LockError, McpLock, ToolLock, lock_to_toml
 from .paths import PathEscapesRootError, safe_path
-from .profile_tools import _name_is_credential
+from .profile_tools import McpSpec, _credential_args, _name_is_credential
 from .profiles import Profile
 from .prompts import PromptOverrides, render
 from .session import Session
@@ -76,6 +76,7 @@ REVIEWED_CONFIG_KEYS = ("model.api_key", "limits.max_output_tokens",
                         "limits.max_context_window_tokens")
 _SECRETISH = re.compile(r"key|token|secret|password", re.IGNORECASE)
 _ROLE_PREFIX = re.compile(r"^role\.[^.]+\.")
+_MCP_PREFIX = re.compile(r"^(role\.<name>\.)?mcp\.[^.]+\.")
 
 
 def capture_static(profile: Profile) -> Lock:
@@ -175,8 +176,12 @@ def capture_config(profile: Profile) -> dict[str, Any]:
             value = _redact_url(value)
         out[f"model.{key}"] = _value(value)
     out["model.api_key"] = "none" if model.api_key is None else f"env:{model.api_key.name}"
+    for server in profile.mcp.values():
+        out.update(_mcp_config("mcp", server))
     for name, role in profile.subagents.items():
         p = f"role.{name}"
+        for server in role.mcp.values():
+            out.update(_mcp_config(f"{p}.mcp", server))
         out[f"{p}.bundles"] = _value(role.bundles or profile.bundles)
         out[f"{p}.model"] = role.model or model.name
         out[f"{p}.max_round_trips"] = _value(role.max_round_trips)
@@ -188,9 +193,31 @@ def capture_config(profile: Profile) -> dict[str, Any]:
     return out
 
 
+def _mcp_config(prefix: str, server: McpSpec) -> dict[str, Any]:
+    """An MCP server's declaration: how it is started or reached. The values of ``env`` and
+    ``headers`` are never recorded (only their names), nor the user info or a credential
+    query value of ``url``, nor an ``args`` item the loader flags as a credential."""
+    p = f"{prefix}.{server.name}"
+    return {
+        f"{p}.transport": server.transport,
+        f"{p}.command": _value(server.command),
+        f"{p}.args": _redact_args(server.args),
+        f"{p}.url": "none" if server.url is None else _redact_url(server.url),
+        f"{p}.env": sorted(server.env),
+        f"{p}.headers": sorted(server.headers),
+    }
+
+
+def _redact_args(args: tuple[str, ...] | list[str]) -> list[str]:
+    """``args`` with each item the loader's credential notice flags replaced by ``***``."""
+    flagged = set(_credential_args(list(args)))
+    return ["***" if i in flagged else a for i, a in enumerate(args)]
+
+
 def _refuse_secretish(config: Mapping[str, Any]) -> None:
     for key in config:
-        named = _ROLE_PREFIX.sub("role.<name>.", key)
+        # A role's and an MCP server's own names are not checked: only the keys under them.
+        named = _MCP_PREFIX.sub("mcp.<name>.", _ROLE_PREFIX.sub("role.<name>.", key))
         if _SECRETISH.search(named) and key not in REVIEWED_CONFIG_KEYS:
             raise LockError(f"config key {key!r} looks like it holds a secret and has not been "
                             "reviewed for the lock; record it by reference (as model.api_key "

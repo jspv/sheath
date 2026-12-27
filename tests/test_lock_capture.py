@@ -185,6 +185,54 @@ def test_static_config_roles(tmp_path):
     assert _agent(lock).write_to == ()
 
 
+MCP_DECLS = """\
+[mcp.sales]
+command = "sales-server"
+args = ["--port", "8080", "--api-key", "plainvalue123", "--token=abc", "sk-literalsecret"]
+env = { SALES_KEY = { env = "SALES_KEY" }, MODE = "literal-env-value" }
+[mcp.remote]
+url = "https://user:hunter2@mcp.example/api?api_key=qsecret&x=1"
+headers = { Authorization = { env = "REMOTE_TOKEN" }, X-Static = "literal-header-value" }
+[mcp.token_srv]
+command = "t"
+"""
+
+
+def test_static_config_mcp_declarations(tmp_path, monkeypatch):
+    monkeypatch.setenv("SALES_KEY", "env-secret-value")
+    monkeypatch.setenv("REMOTE_TOKEN", "env-secret-token")
+    lock = _capture(tmp_path, MCP_DECLS, files={
+        "agents/r.toml": 'description = "R."\n[mcp.sales]\ncommand = "role-sales"\n'})
+    c = lock.config
+    assert c["mcp.sales.transport"] == "stdio"
+    assert c["mcp.sales.command"] == "sales-server"
+    assert c["mcp.sales.args"] == ["--port", "8080", "--api-key", "***", "***", "***"]
+    assert c["mcp.sales.url"] == "none"
+    assert c["mcp.sales.env"] == ["MODE", "SALES_KEY"]
+    assert c["mcp.sales.headers"] == []
+    assert c["mcp.remote.transport"] == "http"
+    assert c["mcp.remote.command"] == "none" and c["mcp.remote.args"] == []
+    assert c["mcp.remote.url"] == "https://***@mcp.example/api?api_key=***&x=1"
+    assert c["mcp.remote.headers"] == ["Authorization", "X-Static"]
+    assert c["mcp.token_srv.command"] == "t"      # a server's own name is not a secret's
+    assert c["role.r.mcp.sales.command"] == "role-sales"
+    assert c["role.r.mcp.sales.env"] == []
+    text = lock_to_toml(lock)
+    for secret in ("hunter2", "qsecret", "plainvalue123", "abc", "sk-literalsecret",
+                   "literal-env-value", "literal-header-value", "env-secret"):
+        assert secret not in text, secret
+
+
+def test_mcp_args_redaction_is_the_loaders_check():
+    from sheath.lock_capture import _redact_args
+    from sheath.profile_tools import _credential_args
+
+    args = ["--x", "ghp_abc", "-p", "1", "--password", "pw", "AKIAXYZ"]
+    flagged = set(_credential_args(args))
+    assert flagged
+    assert _redact_args(args) == ["***" if i in flagged else a for i, a in enumerate(args)]
+
+
 def test_no_secret_values(tmp_path, monkeypatch):
     monkeypatch.setenv("TAVILY_API_KEY", "tv-secret")
     monkeypatch.setenv("EXAMPLE_KEY", "sk-secret")
