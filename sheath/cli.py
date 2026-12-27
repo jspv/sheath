@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import sys
 from importlib import resources
 from pathlib import Path
 from typing import Callable
 
-from .api import Sheath
+from .api import Sheath, check_profile, lock_profile, _missing_lock_error
 from .config import SheathConfig
+from .lock import LOCK_FILE, LockError, compare, diff, read_lock
+from .lock_capture import capture_full, capture_static
 from .sandbox import SandboxRuntimeUnavailable
 from .profile_schema import profile_schema, role_schema
-from .profiles import ProfileError, load_profile
+from .profiles import Profile, ProfileError, load_profile
 from .prompts import FRAGMENTS
 from .status import StatusEvent
 
-SUBCOMMANDS = ("init", "validate", "run", "schema")
+SUBCOMMANDS = ("init", "validate", "run", "schema", "lock")
 
 _EPILOG = """\
 profile commands (a folder holding sheath.toml):
@@ -25,6 +28,7 @@ profile commands (a folder holding sheath.toml):
   sheath validate <dir>                                     check a profile offline
   sheath run <dir> "<task>" [-v] [--root R]                 run a task with a profile
   sheath schema [--role]                                    print the JSON Schema
+  sheath lock <dir> [--check [--static]|--diff|--probe]     pin a profile in sheath.lock
 """
 
 
@@ -124,7 +128,102 @@ def _cmd_validate(argv: list[str]) -> int:
         return _print_problems(e)
     for notice in profile.notices:
         print(f"notice: {notice}")
+    for notice in _lock_notices(profile, args.dir):
+        print(f"notice: {notice}")
     print(f"ok: {args.dir}")
+    return 0
+
+
+def _lock_notices(profile: Profile, folder: str) -> list[str]:
+    """The static lock check as notices: each line of the drift report (its header aside),
+    a lock that cannot be read, or the hint to create one."""
+    try:
+        locked = read_lock(profile.root)
+        if locked is None:
+            return [f"no {LOCK_FILE}; run sheath lock {folder} to pin this profile"]
+        report = compare(locked, capture_static(profile), static=True)
+    except LockError as e:
+        return [f"{LOCK_FILE}: {e}"]
+    lines = report.format(folder).splitlines()
+    if report.has_drift:
+        lines = lines[1:]   # "this run differs from ...": validate runs nothing
+    return [line.strip() for line in lines]
+
+
+_PROBE_LINE = ("probe: calling each configured model once (one minimal request) to record "
+               "the model id it answers as")
+
+
+def _cmd_lock(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(
+        prog="sheath lock",
+        description=f"Write {LOCK_FILE}, a record of what a profile folder turns into, or "
+                    "compare the folder with it. No model is called, except with --probe.")
+    p.add_argument("dir")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true",
+                      help=f"Compare with {LOCK_FILE}; write nothing. Exit 0 if it matches, "
+                           "1 on drift, 3 if an MCP server could not be reached.")
+    mode.add_argument("--diff", action="store_true",
+                      help=f"Print a unified diff of {LOCK_FILE} against a fresh capture.")
+    mode.add_argument("--probe", action="store_true",
+                      help="Also record each configured model's snapshot: one minimal model "
+                           "call per model (the only option that calls a model).")
+    p.add_argument("--static", action="store_true",
+                   help="With --check: compare only what the files say (no imports, no MCP "
+                        "servers, no secrets needed).")
+    args = p.parse_args(argv)
+    if args.static and not args.check:
+        print("error: --static applies to --check only. Fix: sheath lock <dir> --check --static.")
+        return 1
+    try:
+        if args.check:
+            return _lock_check(args.dir, static=args.static)
+        if args.diff:
+            return _lock_diff(args.dir)
+        return _lock_write(args.dir, probe=args.probe)
+    except ProfileError as e:
+        return _print_problems(e)
+    except (ValueError, TypeError) as e:   # LockError among them
+        print(f"error: {e}")
+        return 1
+
+
+def _lock_check(folder: str, *, static: bool) -> int:
+    report = check_profile(folder, static=static)
+    text = report.format(folder)
+    if text:
+        print(text, end="")
+    if report.has_drift:
+        return 1
+    if report.not_checked:
+        return 3
+    print(f"ok: {folder} matches its {LOCK_FILE}")
+    return 0
+
+
+def _lock_diff(folder: str) -> int:
+    profile = load_profile(folder)
+    locked = read_lock(profile.root)
+    if locked is None:
+        raise _missing_lock_error(folder)
+    print(diff(locked, asyncio.run(capture_full(profile))), end="")
+    return 0
+
+
+def _lock_write(folder: str, *, probe: bool) -> int:
+    profile = load_profile(folder)
+    try:
+        previous = read_lock(profile.root)
+    except LockError as e:
+        print(f"notice: the previous {LOCK_FILE} cannot be read, so it is replaced: {e}")
+        previous = None
+    if probe:
+        print(_PROBE_LINE)
+    lock = lock_profile(profile, probe=probe)
+    print(f"wrote {folder if folder.endswith('/') else folder + '/'}{LOCK_FILE}")
+    if previous is not None:
+        print(compare(previous, lock).format(folder), end="")
     return 0
 
 
@@ -176,6 +275,8 @@ def run_cli(argv: list[str] | None = None, client=None) -> int:
             return _cmd_validate(rest)
         if command == "run":
             return _cmd_run(rest, client)
+        if command == "lock":
+            return _cmd_lock(rest)
         return _cmd_schema(rest)
     args = build_parser().parse_args(argv)
     on_status = make_status_printer() if args.verbose else None

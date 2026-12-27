@@ -354,3 +354,86 @@ def solve(problem: str, *, tools: list | None = None,
                   subagents=subagents, spawn=spawn, behaviors=behaviors,
                   prompt_overrides=prompt_overrides, client_factory=client_factory,
                   subagent_middleware=subagent_middleware).solve(problem, keep=keep)
+
+
+# --- the profile lock -------------------------------------------------------------------------
+
+if TYPE_CHECKING:
+    from .lock import DriftReport, Lock, LockError
+
+
+def _load(path: Profile | str | os.PathLike) -> tuple[Profile, str]:
+    """The profile at ``path`` (or ``path`` itself, loaded) and the folder as messages name it."""
+    from .profiles import Profile, load_profile
+
+    if isinstance(path, Profile):
+        return path, str(path.root)
+    return load_profile(path), os.fspath(path)
+
+
+def _missing_lock_error(folder: str) -> LockError:
+    """The ``LockError`` for a profile folder with no ``sheath.lock``."""
+    from .lock import LOCK_FILE, LockError
+
+    return LockError(f"no {LOCK_FILE} in {folder}; run sheath lock {folder} to create it")
+
+
+def lock_profile(path: Profile | str | os.PathLike, *, probe: bool = False) -> Lock:
+    """Capture the profile folder at ``path`` (or a loaded ``Profile``) in full and write its
+    ``sheath.lock``; return the lock written. The capture builds the agents with recording
+    clients and connects the MCP servers to list their tools; no model is called. With
+    ``probe=True``, one minimal call per configured model records the model ids it answers as
+    (``snapshots``): the only path that calls a model.
+
+    Raises ``ProfileError`` for a profile that cannot be loaded or built, and ``LockError``
+    (naming the server) when an MCP server cannot be connected; nothing is written then."""
+    from .lock import write_lock
+    from .lock_capture import capture_full, probe_models
+
+    profile, _ = _load(path)
+
+    async def capture() -> Lock:
+        lock = await capture_full(profile)
+        if probe:
+            lock = dataclasses.replace(lock, snapshots=await probe_models(profile))
+        return lock
+
+    lock = asyncio.run(capture())
+    write_lock(profile.root, lock)
+    return lock
+
+
+def check_profile(path: Profile | str | os.PathLike, *, static: bool = False) -> DriftReport:
+    """Compare the profile folder at ``path`` (or a loaded ``Profile``) with its
+    ``sheath.lock``, writing nothing. The full check builds the agents as ``lock_profile``
+    does (no model call); an MCP server that cannot be connected is left out of both sides
+    and listed in ``not_checked`` (its declaration is still compared). With ``static=True``
+    only what the files say is compared: nothing is imported, started or connected.
+
+    Raises ``LockError`` when there is no lock, or it cannot be read; ``ProfileError`` for a
+    profile that cannot be loaded or built."""
+    from .lock import compare, read_lock
+    from .lock_capture import capture_reachable, capture_static
+
+    profile, folder = _load(path)
+    locked = read_lock(profile.root)
+    if locked is None:
+        raise _missing_lock_error(folder)
+    if static:
+        return compare(locked, capture_static(profile), static=True)
+    current, unreachable = asyncio.run(capture_reachable(profile))
+    report = compare(_without_servers(locked, unreachable), current)
+    return dataclasses.replace(report,
+                               not_checked=tuple(f'MCP server "{n}"' for n in unreachable))
+
+
+def _without_servers(lock: Lock, names: tuple[str, ...]) -> Lock:
+    """``lock`` without the tools and ``[[mcp]]`` entries of the MCP servers ``names``."""
+    if not names:
+        return lock
+    sources = {f"mcp:{n}" for n in names}
+    agents = tuple(dataclasses.replace(a, tools=tuple(t for t in a.tools
+                                                      if t.source not in sources))
+                   for a in lock.agents)
+    return dataclasses.replace(lock, agents=agents,
+                               mcp=tuple(m for m in lock.mcp if m.name not in names))

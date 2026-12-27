@@ -71,3 +71,31 @@ from sheath.testing import StubChatClient, text
 def make(model):
     return StubChatClient([text(f"from-factory-{model}")])
 """
+
+
+PROBE_ANSWER: str | None = "m-2026-01-01"   # the model id the probe client's responses carry
+PROBE_CALLS: list[dict] = []                 # one entry per probe call: model, text, options
+PROBE_BUILDS: list[str] = []                 # the model of each client the factory built
+
+
+def probe_client_factory(model: str):
+    """A ``client_factory`` for the probe tests: a chat client whose responses carry the model
+    id ``PROBE_ANSWER`` (none when it is ``None``), recording each call in ``PROBE_CALLS``."""
+    from agent_framework import ChatResponse, Message
+
+    from sheath.testing import StubChatClient, text
+
+    PROBE_BUILDS.append(model)
+
+    class ProbeClient(StubChatClient):
+        def _inner_get_response(self, *, messages, stream, options, **kwargs):
+            PROBE_CALLS.append({"model": model, "text": "".join(m.text for m in messages),
+                                "options": dict(options or {})})
+
+            async def respond() -> ChatResponse:
+                return ChatResponse(messages=Message(role="assistant", contents=["OK"]),
+                                    model=PROBE_ANSWER)
+
+            return respond()
+
+    return ProbeClient([text("OK")])

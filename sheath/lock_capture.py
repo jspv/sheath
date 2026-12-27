@@ -48,19 +48,27 @@ from .session import Session
 
 __all__ = [
     "CAPTURE_TASK",
+    "PROBE_MAX_TOKENS",
+    "PROBE_PROMPT",
     "REVIEWED_CONFIG_KEYS",
     "WORKSPACE",
     "capture_code",
     "capture_config",
     "capture_full",
     "capture_models",
+    "capture_reachable",
     "capture_static",
     "capture_versions",
+    "probe_models",
     "static_agents",
 ]
 
 WORKSPACE = "<workspace>"   # stands in for the workspace path in any captured text
 CAPTURE_TASK = "sheath lock capture"   # the one task each agent is sent by capture_full
+PROBE_PROMPT = "Reply with OK."        # the one message probe_models sends each model
+# The smallest output budget the OpenAI Responses API accepts (its max_output_tokens floor);
+# the probe needs only the response's model id, not its text.
+PROBE_MAX_TOKENS = 16
 
 # SheathConfig fields that are not limits: per-run or not locked, or a table of their own.
 _NOT_LIMITS = ("model", "root_dir", "cleanup", "sandbox", "fetch", "search", "documents")
@@ -439,11 +447,61 @@ async def capture_full(profile: Profile) -> Lock:
     """The full lock of ``profile``: ``capture_static``'s parts, plus each agent's instructions
     and tools as its first request carries them, and each MCP server's reported name and
     version. Raises ``LockError`` naming a server that cannot be connected."""
+    try:
+        return await _capture_full(profile, profile)
+    except _Unreachable as e:
+        raise e.error from e.__cause__
+
+
+async def capture_reachable(profile: Profile) -> tuple[Lock, tuple[str, ...]]:
+    """``capture_full``, leaving out each declared MCP server (top agent's or a role's) that
+    cannot be connected, and the names left out, sorted. A server left out is left out of
+    every agent that declares one of that name: its tools and its ``[[mcp]]`` entries are
+    missing from the lock returned, while its declaration (``mcp.<name>.*`` in ``config``,
+    which needs no connection) is captured as usual. Any other failure raises, as
+    ``capture_full`` does."""
+    declared = set(profile.mcp).union(*(r.mcp for r in profile.subagents.values()))
+    unreachable: list[str] = []
+    run_profile = profile
+    while True:
+        try:
+            lock = await _capture_full(profile, run_profile)
+        except _Unreachable as e:
+            if e.name not in declared or e.name in unreachable:
+                raise e.error from e.__cause__
+            unreachable.append(e.name)
+            run_profile = _without_mcp(profile, set(unreachable))
+            continue
+        return lock, tuple(sorted(unreachable))
+
+
+class _Unreachable(Exception):
+    """An MCP server (or a host tool's MCP object, by its reference) failed to connect;
+    ``error`` is the ``LockError`` ``capture_full`` raises for it, ``__cause__`` the
+    framework's error."""
+
+    def __init__(self, name: str, error: LockError) -> None:
+        super().__init__(name)
+        self.name, self.error = name, error
+
+
+def _without_mcp(profile: Profile, names: set[str]) -> Profile:
+    """``profile`` with no MCP server named in ``names``, in the top agent or any role."""
+    def keep(servers: Mapping[str, McpSpec]) -> dict[str, McpSpec]:
+        return {n: s for n, s in servers.items() if n not in names}
+
+    roles = {n: dataclasses.replace(r, mcp=keep(r.mcp)) for n, r in profile.subagents.items()}
+    return dataclasses.replace(profile, mcp=keep(profile.mcp), subagents=roles)
+
+
+async def _capture_full(profile: Profile, run_profile: Profile) -> Lock:
+    """The full lock: the static parts from ``profile``, what was sent from a run of
+    ``run_profile`` (``profile``, or it with unreachable servers left out)."""
     static = capture_static(profile)
     root = Path(tempfile.mkdtemp(prefix="sheath-lock-"))
     try:
         roots = _roots(root)
-        run = await _run_capture(profile, root.resolve())
+        run = await _run_capture(run_profile, root.resolve())
     finally:
         shutil.rmtree(root, ignore_errors=True)
     agents = []
@@ -510,7 +568,8 @@ async def _run(profile: Profile, root: Path, guards: _ConnectGuards) -> _Run:
         if failed:
             # The framework's own error, not sheath's wrapper (which names the tool object).
             cause = e.__cause__ or e
-            raise LockError(f"MCP server {failed[0]!r} could not be connected: {cause}") from e
+            error = LockError(f"MCP server {failed[0]!r} could not be connected: {cause}")
+            raise _Unreachable(failed[0], error) from e
         raise
     try:
         result = await conv.aask(CAPTURE_TASK)
@@ -645,3 +704,39 @@ def _server(source: str, tool: Any) -> McpLock:
     return McpLock(name=source.partition(":")[2],
                    server=name if isinstance(name, str) and name else None,
                    version=version if isinstance(version, str) and version else None)
+
+
+# --- probe ------------------------------------------------------------------------------------
+
+async def probe_models(profile: Profile) -> dict[str, str]:
+    """``{model name: model id the provider answered as}`` for each distinct model the top
+    agent and its roles are configured with: one minimal call each (``PROBE_PROMPT``, at most
+    ``PROBE_MAX_TOKENS`` tokens), through the clients the profile's ``[model]`` builds
+    (``client_factory`` for ``provider = "factory"``). A model whose response carries no model
+    id is left out. This is the only part of the lock that calls a model."""
+    from agent_framework import Message
+
+    from .api import _default_openai_client
+    from .profile_build import _client_factory, _first_client
+    from .session import _lacks_store_option
+
+    factory = _client_factory(profile.root, profile.model)
+    out: dict[str, str] = {}
+    for name in sorted(set(capture_models(profile).values())):
+        if factory is not None:
+            # A user factory's error becomes a ProfileError naming model.client_factory.
+            client = _first_client(factory, dataclasses.replace(profile.model, name=name))
+        options: dict[str, Any] = {"max_tokens": PROBE_MAX_TOKENS}
+        try:
+            if factory is None:
+                client = _default_openai_client(name)
+            if not _lacks_store_option(client):
+                options["store"] = profile.model.store   # as a run sends it
+            response = await client.get_response(
+                [Message(role="user", contents=[PROBE_PROMPT])], options=options)
+        except Exception as e:
+            raise LockError(f"the probe of model {name!r} failed: {type(e).__name__}: {e}") from e
+        model_id = getattr(response, "model", None)
+        if isinstance(model_id, str) and model_id:
+            out[name] = model_id
+    return out
