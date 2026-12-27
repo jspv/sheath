@@ -4,7 +4,7 @@
 
 **Goal:** Successful results from user and MCP tools never put more than `spill_threshold_bytes` of text into context, whatever their Python type. Known types keep their structure, and unknown types degrade to text.
 
-**Architecture:** A converter with no sheath imports (`sheath/runtime/_normalize.py`) turns any value into a frame, JSON, text or bytes. The host's spill parser and the sandbox's `save()`/`emit()` both use it. `spill.py` then stores large values and checks the final serialized size as a backstop. Three related fixes follow: full script output in handles, digest checks on file reads, and incomplete runs reported as errors.
+**Architecture:** A converter with no sheath imports (`sheath/runtime/_normalize.py`) turns any value into a frame, JSON, text or bytes. The host's spill parser and the sandbox's `save()`/`emit()` both use it. `spill.py` then stores large values and checks the final serialized size as a backstop. Related work follows: full script output in handles, digest checks on file reads, incomplete runs reported as errors, and a session transcript that is on by default.
 
 **Tech Stack:** Python 3.12+, Microsoft Agent Framework 1.29, pandas/pyarrow, pytest. No new dependencies.
 
@@ -31,6 +31,18 @@
 - **Summaries:** at most 4,000 characters as serialized JSON. Trim schema columns first (adding `schema_omitted: <count>`), then the preview. `inspect_handle` allows 20,000.
 - **Script output:** `max_output_bytes` rises from 8,192 to 10,000 per stream.
 - **`spill_threshold_bytes` stays at 8,192.**
+
+**Session transcript** (added 2026-12-27)
+- An append-only audit log that explains how an answer was produced. It is not a resume file.
+- **On by default:** `SheathConfig.transcript: Literal["full", "metadata", "off"] = "full"`; in a profile, `[agent] transcript = "…"`.
+- **Location and life:** `.sheath/transcript.jsonl`, mode 0600, kept or deleted with the workspace. `read_file` refuses everything under `.sheath/`, as `search` already does. The container sees it read-only.
+- **Format:** one JSON object per line, flushed as it happens. Each has `v` (1), `ts` (UTC ISO 8601), `event` and `agent` (`null` for the top agent).
+- **Events:** `session` (sheath version, model, digests of the instructions and tool list), `turn_start` (task), `model` (text, token use), `tool_call` (id, name, arguments), `tool_result` (id, name, result as the model saw it, seconds, ok), `handle`, `turn_end` (answer, or the exception), and `result` (`Result.error` and `Result.warnings`).
+- **Every handle is described.** A `handle` event is written when any handle is created, including by `run_python`, a sub-agent or an upload. It holds the full summary (kind, source, bytes, rows, schema, preview, note) and `created_by` (`"<call id> <tool>"`, or `"host"`). A `tool_call` or `tool_result` that mentions a known handle also carries `handles`, a list of labels such as `h3 (dataframe, 48,210 rows, from run_python)`.
+- **Long text fields** keep the first and last 5,000 characters with a marker.
+- **Redaction is best effort.** It covers declared MCP secrets, `search.api_key`, environment values of 8 or more characters whose names end in `_API_KEY`, `_TOKEN`, `_SECRET` or `_PASSWORD`, and a host's `Sheath(transcript_redact=...)`. It runs on each string before serialization. If a redactor raises, the field becomes `[redaction failed]`.
+- **`metadata` mode** leaves out the task, model text, arguments, results, answers, error text, previews, notes and column names. It keeps names, ids, sizes, rows, timings and sources with any URL cut to its host.
+- **A write failure never fails a run.** It adds one `Result.warnings` entry and stops the log.
 
 **Findings that changed the outline**
 - MCP error text is not trimmed. The framework already replaces it with `Error: Function failed.` unless the host sets `include_detailed_errors`; that opt-in stays outside this plan's guarantee.
@@ -274,7 +286,66 @@ def test_no_large_result_reaches_context(tmp_path, make):   # generator, unknown
 - [ ] **Step 4: Run** `uv run --frozen pytest tests/test_conversation.py tests/test_tool_loop_limits.py tests/test_cli.py tests/test_verify_gate.py tests/test_profile_tests_run.py -q`. Expected: all pass.
 - [ ] **Step 5: Commit** `fix: report loop-limit and empty answers as incomplete runs`.
 
-### Task 8: Documentation and final verification
+### Task 8: Transcript writer and handle descriptions
+
+**Files:**
+- Create: `sheath/transcript.py`, `tests/test_transcript.py`
+- Modify: `sheath/handles.py`, `sheath/tools/files.py`, `sheath/config.py`
+
+**Interfaces:**
+- Consumes: `Handle.summary()` (Task 2)
+- Produces:
+  - `SheathConfig.transcript: Literal["full", "metadata", "off"] = "full"`
+  - `Transcript(root: Path, mode: str, *, on_failure: Callable[[str], None])` with `write(event: str, *, agent: str | None = None, **fields) -> None`, `add_redactor(fn: Callable[[str], str]) -> None` and `handle_created(handle: Handle) -> None`
+  - `handle_label(handle: Handle) -> str` and `labels_for(value: Any, store: HandleStore) -> list[str]`
+  - `CURRENT_CALL: ContextVar[tuple[str, str] | None]`, the running call's `(call id, tool name)`
+  - `HandleStore.on_create: Callable[[Handle], None] | None`, called after every `put`, `adopt`, `adopt_file`, `adopt_output` and new `put_input`, and never on rehydration
+
+- [ ] **Step 1: Write failing tests:**
+  - `test_events_are_json_lines`: two writes give two parseable lines with `v`, `ts`, `event` and `agent`, readable before the writer closes; the file mode is 0600.
+  - `test_every_creation_path_is_described`: each store method above produces one `handle` event with kind, source, bytes and preview; reopening the store produces none.
+  - `test_created_by`: with `CURRENT_CALL` set to `("call_7", "run_python")`, `created_by` is `call_7 run_python`; unset, it is `host`.
+  - `test_labels`: `{"code": 'load("h3")'}` gives exactly `h3 (dataframe, 48,210 rows, from run_python)`; `{"code": "h30"}` gives none.
+  - `test_long_fields_are_cut`: 100,000 characters become head, marker and tail.
+  - `test_redaction`: a secret containing a quote and a newline is absent from the raw file, in nested arguments too; a raising redactor gives `[redaction failed]`.
+  - `test_metadata_mode_has_no_content`: write every event with the marker `SENSITIVE` in each content field, in a column name and in a URL's query; it appears nowhere in the file.
+  - `test_write_failure_warns_once`: a symlink planted at the path is not followed, `on_failure` is called once, and later writes do nothing.
+  - `test_concurrent_writes_stay_whole`: 8 threads of 200 writes give 1,600 parseable lines.
+  - `test_read_file_refuses_state_dir` (in `tests/tools/test_files.py`): `.sheath/transcript.jsonl` raises `ValueError`.
+- [ ] **Step 2: Run them.** Expected: import error for `sheath.transcript`.
+- [ ] **Step 3: Implement.** Open with `O_APPEND | O_CREAT | O_NOFOLLOW`, and write each line with one locked call. `labels_for` matches ids only inside quotes, walking the value's strings before they are serialized. A failing `on_create` never fails the store.
+- [ ] **Step 4: Run** `uv run --frozen pytest tests/test_transcript.py tests/test_handles.py tests/tools/test_files.py -q`. Expected: all pass.
+- [ ] **Step 5: Commit** `feat(transcript): event log that describes every handle`.
+
+### Task 9: Record every agent's run
+
+**Files:**
+- Modify: `sheath/transcript.py`, `sheath/session.py`, `sheath/conversation.py`, `sheath/api.py`, `sheath/profile_tables.py`, `sheath/profile_build.py`, `sheath/lock_capture.py`, `examples/profiles/csv-analyst/sheath.lock`
+- Test: `tests/test_transcript_runs.py`, `tests/test_agui.py`, `tests/test_profile_build.py`, `tests/test_profile_schema.py`
+
+**Interfaces:**
+- Consumes: Task 8, `Session.warn_result` (Task 3), `status.current_agent()`
+- Produces: `Session.transcript: Transcript | None`; `transcript_middleware(session: Session) -> list`; `Sheath(..., transcript_redact: Callable[[str], str] | None = None)`
+
+- [ ] **Step 1: Write failing tests** with stub clients:
+  - `test_run_is_explained`: a tool returning 50,000 rows, then `run_python` saving a frame, then an answer. The events run in order from `session` to `result`, both handles have `handle` events before the `tool_result` that names them, and that result carries both labels where it mentions them.
+  - `test_failed_tool_and_failed_run`: a raising tool gives `ok: false`; a raising client gives a `turn_end` with the exception and a `result` with the error.
+  - `test_incomplete_and_warnings_are_recorded`: the loop-limit error and an oversized-result warning appear in `result`.
+  - `test_subagents_are_tagged`: declared and spawned sub-agents' events carry their path in `agent`.
+  - `test_agui_turn_is_recorded`: a streamed AG-UI turn records the last user message, the model text and the answer, and not the replayed history.
+  - `test_streaming_is_recorded`: `agent.run(..., stream=True)` records model text and token use once.
+  - `test_second_turn_appends`: a kept workspace that is reopened appends and keeps earlier lines.
+  - `test_off_writes_nothing`, and `test_what_the_model_sees_is_unchanged`: requests are identical with the transcript on and off.
+  - `test_declared_mcp_secret_is_redacted` and `test_host_redactor_applies`.
+  - `test_kept_and_deleted_with_the_workspace`: present after `solve(keep=True)`, gone after `solve()`.
+  - Profile: `[agent] transcript = "metadata"` reaches the config and the lock; `"loud"` is a load error naming the key.
+- [ ] **Step 2: Run them.** Expected: no transcript file.
+- [ ] **Step 3: Implement.** Add the middleware once, inside `Session.create_agent`, which also builds declared and spawned sub-agents. Use agent middleware for turns, chat middleware for model text, and function middleware for tool calls; the last sets `CURRENT_CALL`. For streams, use the framework's stream result hooks and never consume the stream. `Conversation.aask` writes `result`.
+- [ ] **Step 4: Refresh the example lock.** The diff must show only the new `transcript` setting.
+- [ ] **Step 5: Run** the new tests with `tests/test_conversation.py tests/test_subagents.py tests/test_spawn.py tests/test_agui.py tests/test_lock_examples.py tests/test_lock_runtime.py`. Expected: all pass.
+- [ ] **Step 6: Commit** `feat(transcript): record every agent's run by default`.
+
+### Task 10: Documentation and final verification
 
 **Files:**
 - Modify: `README.md`, `docs/customizing.md`, `docs/ROADMAP.md`, `CHANGELOG.md`
@@ -282,10 +353,10 @@ def test_no_large_result_reaches_context(tmp_path, make):   # generator, unknown
 - [ ] **Step 1: Update the README and `docs/customizing.md`** for supported types, fallbacks, previews, saved script output, `Result.warnings` and incomplete runs. Update the README's `max_spill_bytes` and `max_output_bytes` rows, and correct four claims:
   - "~200 tokens" is typical, with a 4,000-character cap.
   - "Non-root" means the invoking user.
-  - `session_dir` holds scripts and handles, not a transcript.
+  - `session_dir` holds scripts, handles and the transcript. Add a Session transcript section: modes, events, retention, and what redaction can't catch (a password in a fetched page, personal data in a result).
   - MCP `env` and `headers` accept literal secrets, with a notice.
-- [ ] **Step 2: Update the CHANGELOG** under Unreleased. Mark as **Breaking**: `SpillLimitExceeded` removed. Mark as **Behavior change**: longer previews, incomplete runs as errors, type round-trips, and `max_output_bytes`.
-- [ ] **Step 3: Add to the roadmap:** graded evals, the session transcript, stricter MCP secrets and per-tool thresholds.
+- [ ] **Step 2: Update the CHANGELOG** under Unreleased. Mark as **Breaking**: `SpillLimitExceeded` removed. Mark as **Behavior change**: longer previews, incomplete runs as errors, type round-trips, `max_output_bytes`, the transcript written by default, and `read_file` refusing `.sheath/`.
+- [ ] **Step 3: Add to the roadmap:** graded evals, stricter MCP secrets and per-tool thresholds.
 - [ ] **Step 4: Verify.** Run the four-shard suite, `uv run --frozen ruff check .`, and `uv run --frozen sheath lock examples/profiles/csv-analyst --check`. Expected: every command exits 0.
 - [ ] **Step 5: Check the tree.** `git diff main --name-only` lists only files this plan names, `uv.lock` is unchanged, no `.bak` or `.orig` files exist, and added lines contain no vendor coding-agent names.
 - [ ] **Step 6: Commit** `docs: spilling, previews and incomplete runs`.
@@ -293,6 +364,6 @@ def test_no_large_result_reaches_context(tmp_path, make):   # generator, unknown
 ## Not in this plan
 
 - **Graded evals** on real integration tasks: the most valuable next piece, because they show whether answers are right.
-- **Session transcript:** needs decisions on format, redaction and retention.
+- **Resuming a conversation from the transcript**, and a viewer for it.
 - **Literal MCP secrets as errors:** would break existing profiles; a policy choice.
 - **Per-tool spill thresholds:** wait until a real tool needs one.
