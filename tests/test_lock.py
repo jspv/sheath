@@ -108,11 +108,75 @@ def test_snapshots_table_absent_when_empty():
     assert "[[mcp]]" not in text and "[[code]]" not in text
 
 
-def test_role_named_snapshots_refused():
-    lock = _lock()
-    lock = Lock("static", lock.versions, lock.config, {"": "m", "snapshots": "m"}, {}, (), (), ())
-    with pytest.raises(LockError, match="snapshots"):
-        lock_to_toml(lock)
+def test_role_named_snapshots_round_trips():
+    base = _lock()
+    lock = Lock(
+        "static", base.versions, base.config, {"": "m", "snapshots": "m2"},
+        {"m": "m-2026"}, (), (), (),
+    )
+    back = lock_from_toml(lock_to_toml(lock))
+    assert back.models == {"": "m", "snapshots": "m2"}
+    assert back.snapshots == {"m": "m-2026"}
+    assert "\n[snapshots]\n" in lock_to_toml(lock)
+
+
+def test_tuple_config_round_trips():
+    base = _lock()
+    lock = Lock("static", base.versions, {"a": ("x", "y"), "b": {"c": (1,)}}, {}, {}, (), (), ())
+    assert lock.config["a"] == ["x", "y"]
+    assert lock_from_toml(lock_to_toml(lock)) == lock
+
+
+def test_write_lock_leaves_no_temp_file(tmp_path):
+    write_lock(tmp_path, _lock())
+    write_lock(tmp_path, _lock())
+    assert [p.name for p in tmp_path.iterdir()] == ["sheath.lock"]
+
+
+def test_write_lock_failure_keeps_old_file(tmp_path, monkeypatch):
+    write_lock(tmp_path, _lock())
+    before = (tmp_path / "sheath.lock").read_text(encoding="utf-8")
+    import os as _os
+    monkeypatch.setattr(_os, "replace", lambda *a: (_ for _ in ()).throw(OSError("boom")))
+    with pytest.raises(OSError):
+        write_lock(tmp_path, _lock())
+    assert (tmp_path / "sheath.lock").read_text(encoding="utf-8") == before
+    assert [p.name for p in tmp_path.iterdir()] == ["sheath.lock"]
+
+
+_H = 'lock_format = 1\ncapture = "full"\n'
+
+
+@pytest.mark.parametrize(
+    "body, names",
+    [
+        ("[agent]\npath = ''\n", "agent"),
+        ("mcp = [1]\n", "mcp"),
+        ("code = [{path = 1}]\n", "path"),
+        ("code = [{path = 'a'}]\n", "sha256"),
+        ("versions = 3\n", "versions"),
+        ("config = 3\n", "config"),
+        ("models = 3\n", "models"),
+        ("snapshots = 3\n", "snapshots"),
+        ("[[agent]]\npath = ''\nwrite_to = []\ntool = [1]\n", "tool"),
+        ("[[agent]]\npath = ''\nwrite_to = []\nfragments = 5\n", "fragments"),
+        ("[[agent]]\npath = ''\n", "write_to"),
+        ("[[agent]]\nwrite_to = []\n", "path"),
+        ("[[agent]]\npath = ''\nwrite_to = [1]\n", "write_to"),
+        ("[[agent]]\npath = ''\nwrite_to = []\n[[agent.tool]]\nname = 'x'\n", "source"),
+        ("[versions]\npython = 3\n", "versions"),
+    ],
+)
+def test_structurally_wrong_documents_raise_lock_error(body, names):
+    with pytest.raises(LockError) as e:
+        lock_from_toml(_H + body)
+    assert names in str(e.value)
+    assert "sheath lock <dir>" in str(e.value)
+
+
+def test_missing_capture():
+    with pytest.raises(LockError, match="capture"):
+        lock_from_toml("lock_format = 1\n")
 
 
 def test_unsupported_lock_format():

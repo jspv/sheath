@@ -6,6 +6,8 @@ This module holds the document: the dataclasses, and reading/writing
 
 from __future__ import annotations
 
+import os
+import tempfile
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -82,6 +84,18 @@ class Lock:
     mcp: tuple[McpLock, ...]
     code: tuple[CodeLock, ...]
 
+    def __post_init__(self) -> None:
+        # TOML has no tuples; normalize so a lock equals its own round trip.
+        object.__setattr__(self, "config", _listify(self.config))
+
+
+def _listify(v: Any) -> Any:
+    if isinstance(v, Mapping):
+        return {k: _listify(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_listify(x) for x in v]
+    return v
+
 
 def _sorted(m: Mapping[str, Any]) -> dict[str, Any]:
     return {k: m[k] for k in sorted(m)}
@@ -89,20 +103,15 @@ def _sorted(m: Mapping[str, Any]) -> dict[str, Any]:
 
 def lock_to_toml(lock: Lock) -> str:
     """Render ``lock`` in the pinned layout, sorted so the text is stable."""
-    if "snapshots" in lock.models:
-        raise LockError(
-            "an agent named 'snapshots' collides with the [models.snapshots] table"
-        )
-    models: dict[str, Any] = _sorted(lock.models)
-    if lock.snapshots:
-        models["snapshots"] = _sorted(lock.snapshots)
     doc: dict[str, Any] = {
         "lock_format": LOCK_FORMAT,
         "capture": lock.capture,
         "versions": _sorted(lock.versions),
         "config": _sorted(lock.config),
-        "models": models,
+        "models": _sorted(lock.models),
     }
+    if lock.snapshots:
+        doc["snapshots"] = _sorted(lock.snapshots)
     agents = []
     for a in sorted(lock.agents, key=lambda x: x.path):
         entry: dict[str, Any] = {"path": a.path, "fragments": Inline(_sorted(a.fragments))}
@@ -143,25 +152,44 @@ def lock_to_toml(lock: Lock) -> str:
     return _HEADER + "\n" + dumps(doc)
 
 
-def _need(table: Mapping[str, Any], key: str, typ: type | tuple[type, ...], where: str) -> Any:
+_REGEN = "Regenerate it with `sheath lock <dir>`."
+
+
+def _bad(where: str, what: str) -> LockError:
+    return LockError(f"sheath.lock: {where}: {what}. {_REGEN}")
+
+
+def _need(table: Mapping[str, Any], key: str, typ: type, where: str) -> Any:
     if key not in table:
-        raise LockError(f"{where}: missing '{key}'")
+        raise _bad(f"{where} '{key}'", "missing")
     v = table[key]
-    if not isinstance(v, typ) or (typ is int and isinstance(v, bool)):
-        raise LockError(f"{where}: '{key}' has the wrong type")
+    if not isinstance(v, typ):
+        raise _bad(f"{where} '{key}'", f"expected {typ.__name__}")
     return v
 
 
 def _opt(table: Mapping[str, Any], key: str, typ: type, where: str) -> Any:
-    if key not in table:
-        return None
-    return _need(table, key, typ, where)
+    return _need(table, key, typ, where) if key in table else None
 
 
 def _str_map(v: Any, where: str) -> dict[str, str]:
     if not isinstance(v, dict) or not all(isinstance(x, str) for x in v.values()):
-        raise LockError(f"{where}: expected a table of strings")
+        raise _bad(where, "expected a table of strings")
     return dict(v)
+
+
+def _tables(doc: Mapping[str, Any], key: str, where: str) -> list[dict[str, Any]]:
+    v = doc.get(key, [])
+    if not isinstance(v, list) or not all(isinstance(x, dict) for x in v):
+        raise _bad(where, "expected an array of tables")
+    return v
+
+
+def _sub(doc: Mapping[str, Any], key: str) -> dict[str, Any]:
+    v = doc.get(key, {})
+    if not isinstance(v, dict):
+        raise _bad(f"[{key}]", "expected a table")
+    return v
 
 
 def lock_from_toml(text: str) -> Lock:
@@ -169,32 +197,25 @@ def lock_from_toml(text: str) -> Lock:
     try:
         doc = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
-        raise LockError(f"sheath.lock is not valid TOML: {e}") from e
+        raise LockError(f"sheath.lock is not valid TOML: {e}. {_REGEN}") from e
     fmt = doc.get("lock_format")
     if fmt != LOCK_FORMAT or isinstance(fmt, bool):
         raise LockError(
             f"sheath.lock has lock_format {fmt!r}; this sheath supports "
-            f"lock_format {LOCK_FORMAT}. Regenerate it with `sheath lock <dir>`."
+            f"lock_format {LOCK_FORMAT}. {_REGEN}"
         )
-    capture = _need(doc, "capture", str, "sheath.lock")
+    capture = _need(doc, "capture", str, "")
     if capture not in ("static", "full"):
-        raise LockError(f"sheath.lock: capture must be 'static' or 'full', not {capture!r}")
+        raise _bad("'capture'", f"must be 'static' or 'full', not {capture!r}")
     versions = _str_map(doc.get("versions", {}), "[versions]")
-    config = doc.get("config", {})
-    if not isinstance(config, dict):
-        raise LockError("[config]: expected a table")
-    models_raw = doc.get("models", {})
-    if not isinstance(models_raw, dict):
-        raise LockError("[models]: expected a table")
-    snapshots = _str_map(models_raw.get("snapshots", {}), "[models.snapshots]")
-    models = _str_map(
-        {k: v for k, v in models_raw.items() if k != "snapshots"}, "[models]"
-    )
+    config = _sub(doc, "config")
+    models = _str_map(_sub(doc, "models"), "[models]")
+    snapshots = _str_map(doc.get("snapshots", {}), "[snapshots]")
     agents = []
-    for i, a in enumerate(doc.get("agent", [])):
+    for i, a in enumerate(_tables(doc, "agent", "[[agent]]")):
         where = f"[[agent]] #{i + 1}"
         tools = []
-        for j, t in enumerate(a.get("tool", [])):
+        for j, t in enumerate(_tables(a, "tool", f"{where} 'tool'")):
             tw = f"{where} tool #{j + 1}"
             tools.append(
                 ToolLock(
@@ -206,11 +227,11 @@ def lock_from_toml(text: str) -> Lock:
             )
         write_to = _need(a, "write_to", list, where)
         if not all(isinstance(w, str) for w in write_to):
-            raise LockError(f"{where}: 'write_to' must be a list of strings")
+            raise _bad(f"{where} 'write_to'", "expected a list of strings")
         agents.append(
             AgentLock(
                 _need(a, "path", str, where),
-                _str_map(a.get("fragments", {}), f"{where} fragments"),
+                _str_map(a.get("fragments", {}), f"{where} 'fragments'"),
                 _opt(a, "instructions", str, where),
                 tuple(tools),
                 tuple(write_to),
@@ -222,14 +243,14 @@ def lock_from_toml(text: str) -> Lock:
             _opt(m, "server", str, "[[mcp]]"),
             _opt(m, "version", str, "[[mcp]]"),
         )
-        for m in doc.get("mcp", [])
+        for m in _tables(doc, "mcp", "[[mcp]]")
     )
     code = tuple(
         CodeLock(
             _need(c, "path", str, "[[code]]"),
             _need(c, "sha256", str, "[[code]]"),
         )
-        for c in doc.get("code", [])
+        for c in _tables(doc, "code", "[[code]]")
     )
     return Lock(
         capture,  # type: ignore[arg-type]
@@ -254,5 +275,12 @@ def read_lock(folder: str | Path) -> Lock | None:
 def write_lock(folder: str | Path, lock: Lock) -> Path:
     """Write ``lock`` to ``<folder>/sheath.lock`` and return the path."""
     p = Path(folder) / LOCK_FILE
-    p.write_text(lock_to_toml(lock), encoding="utf-8", newline="\n")
+    fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".sheath.lock.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(lock_to_toml(lock))
+        os.replace(tmp, p)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
     return p
