@@ -173,11 +173,16 @@ def _is_flag(arg: str, long: tuple[str, ...], short: tuple[str, ...]) -> bool:
 def _redact_userpass(item: str) -> str:
     """``user:password`` with the password as ``***``; the whole item when the user part is
     itself a credential (a token given as the user name, as GitHub's ``<token>:x-oauth-basic``
-    is); an item with neither as it is."""
+    is); any other item as it is. A path or a URL is not ``user:password``: an item with ``/``
+    before its first ``:`` (``./srv:8080``), a drive path (``C:\\srv\\x.py``) or a URL
+    (``https://host``). A ``\\`` in the user part is kept as one (``DOMAIN\\user:password``)."""
     user, sep, password = item.partition(":")
     if _looks_like_credential("", user):
         return _REDACTED
-    return user + ":" + _REDACTED if sep and password else item
+    drive = len(user) == 1 and user.isalpha() and password[:1] in ("/", "\\")
+    if not sep or not password or "/" in user or drive or password.startswith("//"):
+        return item
+    return user + ":" + _REDACTED
 
 
 def _redact_flag_value(item: str) -> str:
@@ -248,7 +253,8 @@ def _redacted_args(args: tuple[str, ...] | list[str], *,
       item's value is redacted whatever its name (``MODE=***``, ``Accept: ***``), the whole
       item when it has no ``=`` or ``:`` (``-H "Bearer x"``). After ``-u`` or ``--user``, the
       part after the first ``:`` (``bob:***``), or the whole item when the user part is itself
-      token-shaped (``<token>:x-oauth-basic``). After a flag whose name is a credential's
+      token-shaped (``<token>:x-oauth-basic``); an item there that is neither (a path, a URL,
+      ``API_KEY=x``, ``--token=x``) gets the rules below, as any item does. After a flag whose name is a credential's
       (``--password``), the whole item.
     - A joined ``--flag=rest``, ``-eNAME=value``, ``-HName: value`` or ``-uuser:password`` is
       treated as ``rest`` after its flag.
@@ -260,35 +266,40 @@ def _redacted_args(args: tuple[str, ...] | list[str], *,
     A deliberate trade: a harmless value after an env or header flag is redacted and noticed
     too, so that no secret reaches the lock. ``_credential_args`` notices exactly these."""
     free = _free or _redact_free
-    out = []
-    for i, arg in enumerate(args):
-        prev = args[i - 1] if i else ""
-        flag, eq, rest = arg.partition("=")
-        header = _HEADER_ITEM.fullmatch(arg)
-        if _is_flag(prev, _VALUE_FLAGS_LONG, _VALUE_FLAGS_SHORT):
-            out.append(_redact_flag_value(arg))
-        elif _is_flag(prev, _USER_FLAGS_LONG, _USER_FLAGS_SHORT):
-            out.append(_redact_userpass(arg))
-        elif arg and _BARE_FLAG.fullmatch(prev) and _name_is_credential(prev):
-            out.append(_REDACTED)
-        elif arg.startswith("--") and eq:
-            if _is_flag(flag, _VALUE_FLAGS_LONG, ()):
-                out.append(flag + "=" + _redact_flag_value(rest))
-            elif _is_flag(flag, _USER_FLAGS_LONG, ()):
-                out.append(flag + "=" + _redact_userpass(rest))
-            elif _name_is_credential(flag) and rest:
-                out.append(flag + "=" + _REDACTED)
-            else:
-                out.append(flag + "=" + free(rest))
-        elif len(arg) > 2 and arg[:2] in _VALUE_FLAGS_SHORT:
-            out.append(arg[:2] + _redact_flag_value(arg[2:]))
-        elif len(arg) > 2 and arg[:2] in _USER_FLAGS_SHORT:
-            out.append(arg[:2] + _redact_userpass(arg[2:]))
-        elif header and _name_is_credential(header["name"]):
-            out.append(header["name"] + ": " + _REDACTED)
-        else:
-            out.append(free(arg))
-    return out
+    return [_redacted_item(arg, args[i - 1] if i else "", free)
+            for i, arg in enumerate(args)]
+
+
+def _redacted_item(arg: str, prev: str, free: Any) -> str:
+    """One item of ``_redacted_args``, given the item before it. An item after a user flag that
+    ``_redact_userpass`` leaves as it is gets the other rules, as any item does."""
+    flag, eq, rest = arg.partition("=")
+    header = _HEADER_ITEM.fullmatch(arg)
+    if _is_flag(prev, _VALUE_FLAGS_LONG, _VALUE_FLAGS_SHORT):
+        return _redact_flag_value(arg)
+    if _is_flag(prev, _USER_FLAGS_LONG, _USER_FLAGS_SHORT):
+        red = _redact_userpass(arg)
+        if red != arg:
+            return red
+    if arg and _BARE_FLAG.fullmatch(prev) and _name_is_credential(prev):
+        return _REDACTED
+    if arg.startswith("--") and eq:
+        if _is_flag(flag, _VALUE_FLAGS_LONG, ()):
+            return flag + "=" + _redact_flag_value(rest)
+        if _is_flag(flag, _USER_FLAGS_LONG, ()):
+            red = _redact_userpass(rest)
+            return flag + "=" + (red if red != rest else _redacted_item(rest, "", free))
+        if _name_is_credential(flag) and rest:
+            return flag + "=" + _REDACTED
+        return flag + "=" + free(rest)
+    if len(arg) > 2 and arg[:2] in _VALUE_FLAGS_SHORT:
+        return arg[:2] + _redact_flag_value(arg[2:])
+    if len(arg) > 2 and arg[:2] in _USER_FLAGS_SHORT:
+        red = _redact_userpass(arg[2:])
+        return arg[:2] + (red if red != arg[2:] else _redacted_item(arg[2:], "", free))
+    if header and _name_is_credential(header["name"]):
+        return header["name"] + ": " + _REDACTED
+    return free(arg)
 
 
 def _credential_args(args: tuple[str, ...] | list[str]) -> list[int]:

@@ -538,3 +538,44 @@ def test_python_dash_capital_e_takes_no_value(tmp_path, args):
     assert _redacted_args(args) == args
     p = _load(tmp_path, '[mcp.s]\ncommand = "python"\nargs = ' + json.dumps(args) + "\n")
     assert not [n for n in p.notices if n.key.startswith("mcp.s.args")]
+
+
+@pytest.mark.parametrize(("args", "expected", "secret"), [
+    (["-u", "API_KEY=shortsecret"], ["-u", "API_KEY=***"], "shortsecret"),
+    (["-u", "--token=shortsecret"], ["-u", "--token=***"], "shortsecret"),
+    (["-u", "--api-key=abc"], ["-u", "--api-key=***"], "abc"),
+    (["--user", "--password=abc"], ["--user", "--password=***"], "abc"),
+    (["--user=API_KEY=shortsecret"], ["--user=API_KEY=***"], "shortsecret"),
+    (["-uAPI_KEY=shortsecret"], ["-uAPI_KEY=***"], "shortsecret"),
+    (["-c", "curl -u 'API_KEY=short' https://x"], ["-c", "curl -u API_KEY=*** https://x"],
+     "short"),
+    (["-u", "DOMAIN\\bob:shortsecret"], ["-u", "DOMAIN\\bob:***"], "shortsecret"),
+    (["-u", "bob:pa://ss"], ["-u", "bob:***"], "pa://ss"),
+])
+def test_an_item_after_a_user_flag_that_is_not_user_password_gets_the_usual_rules(
+        tmp_path, args, expected, secret):
+    from sheath.lock_capture import capture_static
+    from sheath.profile_tools import _credential_args, _redacted_args
+
+    assert _redacted_args(args) == expected
+    assert _credential_args(args) == [len(args) - 1]
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uv"\nargs = ' + json.dumps(args) + "\n")
+    assert [n.key for n in p.notices if n.key.startswith("mcp.s.args")] == [
+        f"mcp.s.args[{len(args) - 1}]"]
+    assert secret not in json.dumps(capture_static(p).config["mcp.s.args"])
+
+
+@pytest.mark.parametrize("args", [
+    ["-u", "C:\\srv\\server.py"], ["-u", "https://example.com/mcp"],
+    ["--user", "./srv:8080"], ["--user=https://example.com/mcp"], ["-uC:\\srv\\server.py"],
+    ["-c", "curl -u https://example.com/mcp"],
+])
+def test_a_path_or_url_after_a_user_flag_is_not_redacted_or_noticed(tmp_path, args):
+    from sheath.lock_capture import capture_static
+    from sheath.profile_tools import _credential_args, _redacted_args
+
+    assert _redacted_args(args) == args
+    assert _credential_args(args) == []
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uv"\nargs = ' + json.dumps(args) + "\n")
+    assert not [n for n in p.notices if n.key.startswith("mcp.s.args")]
+    assert capture_static(p).config["mcp.s.args"] == args
