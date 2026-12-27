@@ -3,7 +3,7 @@ import tomllib
 
 import pytest
 
-from sheath.tomlwrite import Inline, dumps
+from sheath.tomlwrite import Inline, Multiline, dumps
 
 STRINGS = [
     "plain",
@@ -33,13 +33,30 @@ def test_round_trip_strings(s):
     assert tomllib.loads(dumps({"k": s}))["k"] == s
 
 
-def test_round_trip_random_hostile_strings():
+_HOSTILE = ['"', "\\", "\n", "\r", "\t", "'", "a", " ", "\x00", "\x1f", "\x7f", "é", "\U0001f600",
+            "#", "=", "[", "]", "{", "}"]
+# No control characters but newline and tab: many multi-line values can be literal strings.
+_PRINTABLE = ['"', "\\", "\n", "\t", "'", "a", " ", "é", "\U0001f600", "#", "=", "[", "]", "{",
+              "}", '"""', "'''", "\\u0041", "\\n"]
+LITERAL, BASIC = "'''", '"""'
+
+
+@pytest.mark.parametrize("alphabet", [_HOSTILE, _PRINTABLE], ids=["hostile", "printable"])
+def test_round_trip_random_hostile_strings(alphabet):
     rng = random.Random(20261226)
-    alphabet = ['"', "\\", "\n", "\r", "\t", "'", "a", " ", "\x00", "\x1f", "\x7f", "é", "\U0001f600", "#", "=", "[", "]", "{", "}"]
+    used = {LITERAL: 0, BASIC: 0}
     for _ in range(3000):
         s = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 40)))
         assert tomllib.loads(dumps({"k": s}))["k"] == s, repr(s)
         assert tomllib.loads(dumps({"a": {"b": [s, s]}}))["a"]["b"] == [s, s]
+        multi = dumps({"m": Multiline(s)})
+        assert tomllib.loads(multi)["m"] == s, repr(s)
+        for delim in used:
+            used[delim] += multi.startswith(f"m = {delim}\n")
+    # Both kinds of multi-line string were written and read back, many times.
+    assert used[BASIC] > 300
+    if alphabet is _PRINTABLE:
+        assert used[LITERAL] > 300
 
 
 def test_round_trip_document():
@@ -98,10 +115,56 @@ def test_key_order_preserved():
     assert text.index("z =") < text.index("a =")
 
 
-@pytest.mark.parametrize("s", ["", "one line", 'q"""uote', "a\nb", "trailing\n"])
+@pytest.mark.parametrize("s", ["", "one line", 'q"""uote', "a\nb", "trailing\n",
+                               "ends with '", "\nleading", "cr\r", "tri'''ple"])
 def test_multiline_is_always_a_multi_line_string(s):
-    from sheath.tomlwrite import Multiline
-
     out = dumps({"a": Multiline(s)})
-    assert out.startswith('a = """\n')
+    assert out.startswith(f"a = {BASIC}\n") or out.startswith(f"a = {LITERAL}\n")
     assert tomllib.loads(out) == {"a": s}
+
+
+@pytest.mark.parametrize("s", [
+    '{\n "type": "object",\n "x": "a\\\\b"\n}',
+    'She said "hi"\n\tand left.',
+    "it's\nfine",
+    'q"""uote',
+    "",
+    "two '' quotes\nin the middle",
+    "trailing newline\n",
+])
+def test_a_multi_line_value_without_hazards_is_a_literal_string(s):
+    """No escaping: quotes and backslashes appear as written, so a diff shows the text."""
+    out = dumps({"a": Multiline(s)})
+    assert out == f"a = {LITERAL}\n{s}{LITERAL}\n"
+    assert tomllib.loads(out) == {"a": s}
+    plain = dumps({"a": s})            # a str with a newline is multi-line too
+    assert tomllib.loads(plain) == {"a": s}
+    if "\n" in s:
+        assert plain == out
+
+
+@pytest.mark.parametrize("s", [
+    "has ''' inside\n",
+    "ends with a quote\n'",
+    "\nstarts with a newline",
+    "carriage\r\nreturn",
+    "bell\x07\n",
+    "del\x7f\n",
+    "nul\x00\n",
+    "form\x0cfeed\n",
+])
+def test_a_multi_line_value_with_a_hazard_stays_a_basic_string(s):
+    out = dumps({"a": Multiline(s)})
+    assert out.startswith(f"a = {BASIC}\n")
+    assert tomllib.loads(out) == {"a": s}
+
+
+def test_single_line_strings_stay_basic():
+    assert dumps({"a": 'say "hi"'}) == 'a = "say \\"hi\\""\n'
+    assert dumps({"a": "it's"}) == 'a = "it\'s"\n'
+
+
+@pytest.mark.parametrize("s", ["\ud800", "line\n\ud800"])
+def test_a_lone_surrogate_is_refused_on_either_path(s):
+    with pytest.raises(ValueError):
+        dumps({"a": Multiline(s)})

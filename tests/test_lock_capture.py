@@ -275,6 +275,17 @@ def test_builtin_tool_schemas(tmp_path):
     assert other.description.startswith("Write `content` to a file")
 
 
+def test_schemas_read_as_written_in_the_lock(tmp_path):
+    """A JSON Schema is a literal multi-line string in the lock: its quotes are not escaped,
+    so a schema change diffs as plain JSON lines."""
+    lock = _capture(tmp_path)
+    out = lock_to_toml(lock)
+    params = _tool(_agent(lock), "read_file").parameters
+    assert f"parameters = '''\n{params}'''" in out
+    assert '"type": "object"' in out and '\\"type\\"' not in out
+    assert lock_from_toml(out) == lock
+
+
 def test_host_tools_listed_by_reference(tmp_path):
     lock = _capture(tmp_path, '[tools]\npython = ["tools.stats:mean"]\n',
                     {"tools/__init__.py": "", "tools/stats.py": "def mean(xs): ...\n"})
@@ -713,6 +724,65 @@ def test_full_closes_mcp_servers(tmp_path, monkeypatch):
     monkeypatch.setattr(MCPStdioTool, "close", close)
     _full(tmp_path, STDIO)
     assert "progress" in closed
+
+
+def _spy_mcp(monkeypatch) -> tuple[list, list]:
+    from agent_framework import MCPStdioTool
+
+    opened: list = []
+    closed: list = []
+    real_connect, real_close = MCPStdioTool.connect, MCPStdioTool.close
+
+    async def connect(self, *a, **k):
+        await real_connect(self, *a, **k)
+        opened.append(self.name)
+
+    async def close(self, *a, **k):
+        closed.append(self.name)
+        return await real_close(self, *a, **k)
+
+    monkeypatch.setattr(MCPStdioTool, "connect", connect)
+    monkeypatch.setattr(MCPStdioTool, "close", close)
+    return opened, closed
+
+
+def test_full_closes_a_connected_server_when_a_later_one_fails(tmp_path, monkeypatch):
+    """A role's server connects first (roles are built before the top agent's own servers);
+    the top agent's then fails: the capture fails naming it, and the role's is closed."""
+    opened, closed = _spy_mcp(monkeypatch)
+    with pytest.raises(LockError, match="'gone'"):
+        _full(tmp_path, '[mcp.gone]\ncommand = "/nonexistent"\n',
+              {"agents/r.toml": 'description = "R."\n' + STDIO})
+    assert opened == ["progress"]
+    assert "progress" in closed
+
+
+def test_full_one_mcp_entry_per_declaring_agent(tmp_path):
+    """The top agent and a role each declare a server named alike: two servers run, and the
+    lock has an entry for each, even though they report the same."""
+    lock = _full(tmp_path, STDIO, {"agents/r.toml": 'description = "R."\n' + STDIO})
+    assert [(m.name, m.server) for m in lock.mcp] == [("progress", "statusfixture")] * 2
+    assert lock_to_toml(lock).count("[[mcp]]") == 2
+    assert lock_from_toml(lock_to_toml(lock)) == lock
+
+
+def test_full_leaves_a_module_level_mcp_tool_as_it_was(tmp_path):
+    """A profile tool that is a module-level MCP tool object gets its own connect back."""
+    from agent_framework import MCPStdioTool
+
+    from sheath.profile_build import _private_name
+
+    folder = write_profile(tmp_path, BASE + '[tools]\npython = ["tools.srv:server"]\n', {
+        "tools/__init__.py": "",
+        "tools/srv.py": ("from agent_framework import MCPStdioTool\n"
+                         f"server = MCPStdioTool(name='mod', command={str(sys.executable)!r}, "
+                         f"args=[{str(PROGRESS_SERVER)!r}])\n")})
+    profile = load_profile(folder)
+    lock = asyncio.run(capture_full(profile))
+    assert _tool(_agent(lock), "slow").source == "host:tools.srv:server"
+    server = sys.modules[_private_name(profile.root) + ".srv"].server
+    assert "connect" not in vars(server)
+    assert server.connect.__func__ is MCPStdioTool.connect
 
 
 def test_full_unreachable_mcp(tmp_path):

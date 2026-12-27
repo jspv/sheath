@@ -231,8 +231,8 @@ def test_fragments_are_a_sub_table_of_multi_line_strings():
     out = lock_to_toml(_fragment_lock("One.\nTwo."))
     assert "[agent.fragments]" in out
     assert "fragments = {" not in out
-    assert 'core = """\nOne.\nTwo."""' in out
-    assert 'input_trees = """\nT"""' in out           # one-line fragments are multi-line too
+    assert "core = '''\nOne.\nTwo.'''" in out         # a literal string: nothing to escape
+    assert "input_trees = '''\nT'''" in out           # one-line fragments are multi-line too
     lines = out.splitlines()
     keys = [ln.split(" = ")[0] for ln in lines[lines.index("[agent.fragments]") + 1:]
             if " = " in ln and not ln.startswith(("name", "source", "description"))]
@@ -259,7 +259,7 @@ def test_a_fragment_edit_is_a_small_diff():
                                                  lock_to_toml(two).splitlines(),
                                                  lineterm="", n=0)
                if ln[:1] in "+-" and not ln.startswith(("+++", "---"))]
-    assert changed == ['-Beta."""', '+Beta 2."""']
+    assert changed == ["-Beta.'''", "+Beta 2.'''"]
 
 
 def test_an_empty_fragment_table_round_trips():

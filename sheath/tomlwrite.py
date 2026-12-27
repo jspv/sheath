@@ -29,8 +29,9 @@ class Inline(dict):
 
 
 class Multiline(str):
-    """A string always emitted as a multi-line basic string (its text starts on the next
-    line), even when it holds no newline, so an edit to it diffs as its own lines."""
+    """A string always emitted as a multi-line string (its text starts on the next line),
+    even when it holds no newline, so an edit to it diffs as its own lines. Like any string
+    with a newline, it is a literal string when its text allows, else a basic one."""
 
 
 def _escape_char(ch: str, newline: bool = True) -> str:
@@ -56,10 +57,23 @@ def _escape_char(ch: str, newline: bool = True) -> str:
     return ch
 
 
+def _literal_ok(s: str) -> bool:
+    """Whether ``s`` can be a multi-line literal string (no escapes there): no ``'''``, no
+    control character but newline and tab (so no CR), no trailing quote (it would run into the
+    closing delimiter), and no leading newline. Lone surrogates are left to the escaper."""
+    if "'''" in s or s.endswith("'") or s.startswith("\n"):
+        return False
+    return not any((ord(c) < 0x20 and c not in "\n\t") or c == "\x7f"
+                   or 0xD800 <= ord(c) <= 0xDFFF for c in s)
+
+
 def _string(s: str) -> str:
     if "\n" in s or isinstance(s, Multiline):
         # A newline right after the opening delimiter is trimmed by the reader,
-        # so always emit one: the body then round-trips exactly.
+        # so always emit one: the body then round-trips exactly. A literal string
+        # when the text allows it, so quotes and backslashes diff as written.
+        if _literal_ok(s):
+            return "'''\n" + s + "'''"
         return '"""\n' + "".join(_escape_char(c) for c in s) + '"""'
     return '"' + "".join(_escape_char(c) for c in s) + '"'
 

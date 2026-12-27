@@ -422,8 +422,10 @@ async def capture_full(profile: Profile) -> Lock:
                                 tools=_by_name(tools), write_to=agent.write_to))
     lock = Lock(capture="full", versions=static.versions, config=static.config,
                 models=static.models, snapshots={}, agents=tuple(agents),
-                mcp=tuple(sorted(set(run.mcp), key=lambda m: (m.name, m.server or "",
-                                                              m.version or ""))),
+                # One entry per declaring agent, never merged: a top agent and a role that
+                # both declare a server run two of it.
+                mcp=tuple(sorted(run.mcp, key=lambda m: (m.name, m.server or "",
+                                                         m.version or ""))),
                 code=static.code)
     text = lock_to_toml(lock)
     if any(r in text for r in roots):
@@ -436,6 +438,14 @@ async def _run_capture(profile: Profile, root: Path) -> _Run:
     """Build the profile's agents over ``root`` with recording clients, send the top agent and
     then each declared role ``CAPTURE_TASK`` (each role run directly, not delegated), and
     return what each first request carried. MCP servers are connected for the run only."""
+    guards = _ConnectGuards()
+    try:
+        return await _run(profile, root, guards)
+    finally:
+        guards.restore()   # a module-level MCP tool object gets its own connect back
+
+
+async def _run(profile: Profile, root: Path, guards: _ConnectGuards) -> _Run:
     from .api import Sheath
     from .conversation import Conversation
     from .profile_build import _build
@@ -445,15 +455,15 @@ async def _run_capture(profile: Profile, root: Path) -> _Run:
         return RecordingChatClient([text("ok")])
 
     owners: dict[str, list[tuple[str, Any]]] = {}
-    failed: list[str] = []
+    failed = guards.failed
     # The profile's own tools and roles, each tagged with the source the lock names it by;
     # the profile's client and client factory are never built (recorders replace them).
     built = _build(profile, skip=frozenset({"client", "client_factory"}))
     tools = _tagged(built.get("tools") or [], _sources(profile.tools, profile.mcp),
-                    owners.setdefault("", []), failed)
+                    owners.setdefault("", []), guards)
     subagents = {name: dataclasses.replace(spec, tools=tuple(_tagged(
         spec.tools, _sources(profile.subagents[name].tools, profile.subagents[name].mcp),
-        owners.setdefault(name, []), failed)))
+        owners.setdefault(name, []), guards)))
         for name, spec in (built.get("subagents") or {}).items()}
     top = recorder()
     sheath = Sheath.from_profile(profile, client=top, client_factory=lambda model: recorder(),
@@ -492,7 +502,7 @@ def _sources(refs: tuple[str, ...], servers: Mapping[str, Any]) -> list[str]:
 
 
 def _tagged(entries: list[Any] | tuple[Any, ...], sources: list[str],
-            owners: list[tuple[str, Any]], failed: list[str]) -> list[Any]:
+            owners: list[tuple[str, Any]], guards: _ConnectGuards) -> list[Any]:
     """``entries`` with each one recorded in ``owners`` with its source once it is built (a
     ``tool_factory`` when the conversation expands it)."""
     from .api import ToolFactory
@@ -502,7 +512,7 @@ def _tagged(entries: list[Any] | tuple[Any, ...], sources: list[str],
 
     def own(source: str, obj: Any) -> Any:
         owners.append((source, obj))
-        _guard_connect(source, obj, failed)
+        guards.guard(source, obj)
         return obj
 
     out: list[Any] = []
@@ -514,24 +524,48 @@ def _tagged(entries: list[Any] | tuple[Any, ...], sources: list[str],
     return out
 
 
-def _guard_connect(source: str, obj: Any, failed: list[str]) -> None:
-    """Note an MCP server's name (or a host tool's reference) in ``failed`` when connecting it
-    fails, so the error can name it."""
-    from .spill import looks_like_mcp
+class _ConnectGuards:
+    """Wraps each MCP tool's ``connect`` so a failure notes the server's name (or a host
+    tool's reference) in ``failed``, for the error to name it; ``restore`` puts every wrapped
+    ``connect`` back as it was."""
 
-    if not looks_like_mcp(obj):
-        return
-    connect = obj.connect
-    label = source.partition(":")[2]
+    def __init__(self) -> None:
+        self.failed: list[str] = []
+        self._patched: list[tuple[Any, bool, Any]] = []   # (tool, had its own, its own)
 
-    async def guarded(*args: Any, **kwargs: Any) -> Any:
-        try:
-            return await connect(*args, **kwargs)
-        except BaseException:
-            failed.append(label)
-            raise
+    def guard(self, source: str, obj: Any) -> None:
+        from .spill import looks_like_mcp
 
-    obj.connect = guarded
+        if not looks_like_mcp(obj):
+            return
+        connect = obj.connect
+        label = source.partition(":")[2]
+        failed = self.failed
+
+        async def guarded(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return await connect(*args, **kwargs)
+            except BaseException:
+                failed.append(label)
+                raise
+
+        own = vars(obj).get("connect", _MISSING) if hasattr(obj, "__dict__") else _MISSING
+        self._patched.append((obj, own is not _MISSING, own))
+        obj.connect = guarded
+
+    def restore(self) -> None:
+        for obj, had, own in reversed(self._patched):
+            if had:
+                obj.connect = own
+            else:
+                try:
+                    del obj.connect
+                except AttributeError:
+                    pass
+        self._patched.clear()
+
+
+_MISSING = object()
 
 
 def _sent(request: Any, owned: list[tuple[str, Any]]) -> _Sent:
