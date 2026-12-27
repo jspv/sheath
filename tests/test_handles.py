@@ -3,8 +3,8 @@ import json
 import pandas as pd
 import pytest
 
-from sheath.handles import HandleStore
-from sheath.runtime._normalize import Normalized, TooLarge, Unconvertible
+from sheath.handles import HandleStore, HandleTamperedError
+from sheath.runtime._normalize import Normalized, TooLarge, Unconvertible, normalize
 
 
 def test_put_and_get_json_roundtrip(tmp_path):
@@ -1135,10 +1135,10 @@ def test_long_string_is_shortened_before_schema_and_preview(tmp_path, field):
     kw = {"source": "t", "note": None} | {field: "u" * 5000}
     h = store.put(pd.DataFrame({f"c{i}": ["v" * 20] * 5 for i in range(10)}), **kw)
     summary = h.summary()
-    assert summary[field] == "u" * 499 + "…"
+    assert summary[field] == "u" * 492 + "…"
     assert len(summary["schema"]) == 10 and summary["preview"] == h.preview
     text = store.put("a" * 5000, **kw).summary()
-    assert text[field] == "u" * 499 + "…"
+    assert text[field] == "u" * 492 + "…"
     assert text["preview"] == "a" * 1000 + "\n… 3000 bytes omitted; full content in h2 …\n" + "a" * 1000
 
 
@@ -1169,3 +1169,111 @@ def test_everything_long_at_once_stays_within_the_limit(tmp_path, char):
     if char == "u":
         summary = store.summary("h1")
         assert summary["schema"] and summary["preview"]
+
+
+# --- a failed manifest write leaves no half-made handle -----------------------------------
+
+
+def _fail_saves(store, monkeypatch):
+    def boom():
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(store, "_save_manifest", boom)
+
+
+@pytest.mark.parametrize("value", ["hello", {"a": 1}, b"raw", pd.DataFrame({"a": [1]}),
+                                   _mixed_frame()])
+def test_failed_save_in_put_leaves_nothing(tmp_path, monkeypatch, value):
+    store = HandleStore(tmp_path)
+    normalized = normalize(value)
+    _fail_saves(store, monkeypatch)
+    with pytest.raises(OSError):
+        store.put_normalized(normalized, "t")
+    with pytest.raises(OSError):
+        store.put(value.astype(str) if isinstance(value, pd.DataFrame) else value, "t")
+    assert _stored_files(store) == [] and store.manifest() == {}
+
+
+def test_failed_save_over_an_existing_id_restores_the_record(tmp_path, monkeypatch):
+    store = HandleStore(tmp_path)
+    old = store.put("old", source="first", id="h1")
+    _fail_saves(store, monkeypatch)
+    with pytest.raises(OSError):
+        store.put("new", source="second", id="h1")
+    assert store.manifest_handles() == {"h1": old}
+    assert _stored_files(store) == ["h1.txt"]          # existed before: not deleted
+    with pytest.raises(HandleTamperedError):           # but its bytes were replaced
+        store.get("h1")
+    with pytest.raises(OSError):                       # another kind: a new file, removed
+        store.put({"a": 1}, source="third", id="h1")
+    assert store.manifest_handles() == {"h1": old} and _stored_files(store) == ["h1.txt"]
+
+
+def test_failed_describe_never_deletes_a_file_it_did_not_create(tmp_path, monkeypatch):
+    store = HandleStore(tmp_path)
+    store.put("old", source="first", id="h1")
+
+    def boom(path):
+        raise ValueError("no")
+
+    monkeypatch.setattr(store, "_describe_textual", boom)
+    with pytest.raises(ValueError):
+        store.put("new", source="second", id="h1")
+    assert _stored_files(store) == ["h1.txt"]
+
+
+def test_failed_save_in_adopt_keeps_the_file(tmp_path, monkeypatch):
+    store = HandleStore(tmp_path)
+    (store.dir / "mine.txt").write_text("x", encoding="utf-8")
+    _fail_saves(store, monkeypatch)
+    with pytest.raises(OSError):
+        store.adopt(id="mine", kind="text", path="handles/mine.txt", source="s")
+    assert _stored_files(store) == ["mine.txt"] and store.manifest() == {}
+
+
+def test_failed_save_in_adopt_file_removes_the_moved_payload(tmp_path, monkeypatch):
+    store = HandleStore(tmp_path)
+    src = tmp_path / "payload"
+    src.write_text("x", encoding="utf-8")
+    _fail_saves(store, monkeypatch)
+    with pytest.raises(OSError):
+        store.adopt_file(id="a", kind="text", src=src, source="s")
+    assert _stored_files(store) == [] and store.manifest() == {}
+
+
+def test_failed_save_in_register_restores_the_earlier_record(tmp_path, monkeypatch):
+    store = HandleStore(tmp_path)
+    old = store.put("x", source="first")
+    (store.dir / "other.txt").write_text("y", encoding="utf-8")
+    _fail_saves(store, monkeypatch)
+    for hid in (old.id, "fresh"):
+        with pytest.raises(OSError):
+            store.register({"id": hid, "kind": "text", "path": "handles/other.txt",
+                            "source": "second"})
+    assert store.manifest_handles() == {old.id: old}
+    assert _stored_files(store) == ["h1.txt", "other.txt"]
+
+
+def test_failed_save_in_put_input_keeps_the_upload(tmp_path, monkeypatch):
+    (tmp_path / "inputs").mkdir()
+    for name in ("a.csv", "b.csv"):
+        (tmp_path / "inputs" / name).write_text(name, encoding="utf-8")
+    store = HandleStore(tmp_path)
+    old = store.put_input(path="inputs/a.csv", source="first", input_id="a")
+    _fail_saves(store, monkeypatch)
+    with pytest.raises(OSError):
+        store.put_input(path="inputs/b.csv", source="second", input_id="a", replace=True)
+    with pytest.raises(OSError):
+        store.put_input(path="inputs/b.csv", source="second", input_id="b")
+    assert store.manifest_handles() == {old.id: old}
+    assert sorted(p.name for p in (tmp_path / "inputs").iterdir()) == ["a.csv", "b.csv"]
+
+
+def test_long_cjk_source_and_note_keep_column_and_preview(tmp_path):
+    h = HandleStore(tmp_path).put(pd.DataFrame({"a": ["v" * 900]}), source="漢" * 600,
+                                  note="漢" * 600)
+    summary = h.summary()
+    assert _size(summary) <= 4000
+    assert summary["schema"] and summary["preview"] == h.preview
+    for field in ("source", "note"):
+        assert 490 < len(json.dumps(summary[field])) <= 500 and summary[field].endswith("…")

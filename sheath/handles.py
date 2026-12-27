@@ -26,7 +26,7 @@ _TEXT_END_CHARS = 1000
 _TAIL_READ_BYTES = 4 * _TEXT_END_CHARS  # a UTF-8 character is at most 4 bytes
 _SUMMARY_CHARS = 4000
 _MAX_NOTE_CHARS = 200
-_SUMMARY_STRING_CHARS = 500  # source and note are the first things cut in a long summary
+_SUMMARY_STRING_CHARS = 500  # serialized; source and note are cut first in a long summary
 # Summary fields that may be cut short once the schema and preview have been. ``id``, ``kind``
 # and the counts are never touched.
 _TRIMMABLE = ("source", "note", "description", "content_type", "path", "input_id")
@@ -202,7 +202,7 @@ class Handle:
         """Context-facing view, at most ``max_chars`` long as serialized by ``json.dumps``.
 
         A view over the limit is cut in this order, only as far as it needs: ``source`` and
-        ``note`` to 500 characters; schema columns from the end, sparing those that fit in
+        ``note`` to 500 characters of JSON each; schema columns from the end, sparing those that fit in
         half the limit; the preview; then the remaining columns and any other long string.
         ``id``, ``kind``, ``n_rows`` and ``n_cols`` are always kept, so a limit smaller than
         those need cannot be met.
@@ -228,7 +228,11 @@ class Handle:
             return out
         for key in ("source", "note"):
             if isinstance(out.get(key), str):
-                out[key] = _clip(out[key], _SUMMARY_STRING_CHARS)
+                text, part = out[key], {key: out[key]}
+                limit = len(json.dumps({key: ""})) - len('""') + _SUMMARY_STRING_CHARS
+                if len(json.dumps(part)) > limit:
+                    _fit(part, len(text) - 1, limit, lambda k: {key: _clip(text, k + 1)})
+                    out.update(part)
         spared = 0
         while (spared < len(columns)
                and len(json.dumps(dict(columns[:spared + 1]))) <= max_chars // 2):
@@ -335,6 +339,7 @@ class HandleStore:
             hid = id or self._new_id()
             if id is not None:
                 self._advance_counter(hid)  # keep auto-ids from colliding with an explicit id
+            before = set(os.listdir(self.dir))
             if kind == "dataframe":
                 handle = self._write_dataframe(hid, obj, source, max_bytes)
             elif kind == "json":
@@ -346,9 +351,26 @@ class HandleStore:
             else:
                 raise ValueError(f"unknown handle kind: {kind!r}")
             handle.note = note
-            self._handles[hid] = handle
-            self._save_manifest()
+            self._commit(handle, previous=self._handles.get(hid),
+                         created=Path(handle.path).name not in before)
             return handle
+
+    def _commit(self, handle: Handle, *, previous: Handle | None,
+                created: bool = False) -> None:
+        """Record ``handle`` and save the manifest. If the save fails, undo both: the
+        record ``handle`` replaced comes back, and its file is removed only if ``created``
+        says this call made it. Call with the lock held."""
+        self._handles[handle.id] = handle
+        try:
+            self._save_manifest()
+        except BaseException:
+            if previous is None:
+                del self._handles[handle.id]
+            else:
+                self._handles[handle.id] = previous
+            if created:
+                (self.root / handle.path).unlink(missing_ok=True)
+            raise
 
     def put_normalized(self, n: Normalized, source: str, *, ext: str | None = None,
                        max_bytes: int | None = None) -> Handle:
@@ -379,9 +401,10 @@ class HandleStore:
 
     def _store(self, kind: str, rel: str, write: Callable[[Path], Any],
                max_bytes: int | None) -> dict[str, Any]:
-        """Write a payload to ``rel`` and describe it. Nothing is left behind if the file
-        is larger than ``max_bytes`` or cannot be written or described."""
+        """Write a payload to ``rel`` and describe it. No new file is left behind if it is
+        larger than ``max_bytes`` or cannot be written or described."""
         path = self.root / rel
+        existed = os.path.lexists(path)
 
         def checked(tmp: Path) -> None:
             write(tmp)
@@ -392,7 +415,8 @@ class HandleStore:
         try:
             return self._describe(kind, path)
         except BaseException:
-            path.unlink(missing_ok=True)
+            if not existed:
+                path.unlink(missing_ok=True)
             raise
 
     def _write_binary(self, hid: str, data: bytes, source: str, ext: str | None,
@@ -581,8 +605,9 @@ class HandleStore:
     def register(self, record: dict[str, Any]) -> Handle:
         """Register a handle whose file already exists; persists the manifest."""
         with self._lock:
+            earlier = dict(self._handles)
             handle = self._register_record(record)
-            self._save_manifest()
+            self._commit(handle, previous=earlier.get(handle.id))
             return handle
 
     def adopt(self, *, id: str, kind: str, path: str, source: str) -> Handle:
@@ -607,9 +632,8 @@ class HandleStore:
                 raise ValueError(f"handle record path is not a regular file: {path!r}")
             described = self._describe(kind, resolved)
             handle = Handle(id=id, kind=kind, path=path, source=source, **described)
-            self._handles[id] = handle
             self._advance_counter(id)
-            self._save_manifest()
+            self._commit(handle, previous=None)
             return handle
 
     def adopt_file(self, *, id: str, kind: str, src: Path, source: str,
@@ -651,9 +675,8 @@ class HandleStore:
                             source=str(source)[:_MAX_SOURCE_CHARS], **described)
             if isinstance(note, str) and note:  # sandbox-authored: a capped string or nothing
                 handle.note = note[:_MAX_NOTE_CHARS]
-            self._handles[id] = handle
             self._advance_counter(id)
-            self._save_manifest()
+            self._commit(handle, previous=None, created=True)
             return handle
 
     def put_input(self, *, path: str, source: str, input_id: str,
@@ -684,8 +707,7 @@ class HandleStore:
             handle = Handle(id=hid, kind="binary", path=path, source=source, input_id=input_id,
                             description=description,
                             **self._describe_input(resolved, content_type))
-            self._handles[handle.id] = handle
-            self._save_manifest()
+            self._commit(handle, previous=self._handles.get(hid))
             return handle
 
     def _describe_input(self, path: Path, content_type: str | None) -> dict[str, Any]:
