@@ -431,7 +431,7 @@ SHARED = {
         for _ in range(150):
             obj = Node(obj, obj)
     """),
-    "doubling key": ("json", """
+    "doubling key": ("Unconvertible", """
         key = (0,)
         for _ in range(60):
             key = (key, key)
@@ -553,7 +553,7 @@ def test_unknown_containers_are_rendered(obj, text):
 
 @pytest.mark.parametrize("obj", [
     (1,), {"a": [1, "b'c", None]}, {1}, set(), frozenset({2}), collections.deque([1]),
-    Point(1, 2), Pair(1, 2), Model(x=1, y=2),
+    Point(1, 2), Pair(1, 2),
 ])
 def test_fallback_text_matches_str(obj):
     holder: list = [obj]
@@ -576,23 +576,23 @@ class Derived(Base):
     extra: str
 
 
-def test_pydantic_subclass_fields_are_kept():
+def test_pydantic_leaves_out_subclass_only_fields_and_says_so():
     class Holder(pydantic.BaseModel):
         items: list[Base]
-        more: dict[str, Iterable[Base]]
 
-    obj = Holder(items=[Derived(a=1, extra="kept")], more={"k": [Derived(a=2, extra="too")]})
-    assert normalize(obj).value == {"items": [{"a": 1, "extra": "kept"}],
-                                    "more": {"k": [{"a": 2, "extra": "too"}]}}
+    n = normalize([Holder(items=[Derived(a=1, extra="x")]), Holder(items=[])])
+    assert n.value == [{"items": [{"a": 1}]}, {"items": []}]
+    assert n.note.count("declared only by a subclass") == 1
 
 
-def test_pydantic_iterable_field_keeps_its_values():
+def test_model_holding_an_unread_iterator_becomes_a_placeholder():
     class Holder(pydantic.BaseModel):
         xs: Iterable[int]
 
-    n = normalize(Holder(xs=[1, 2]))
-    assert n.value == {"xs": [1, 2]}
-    assert "incomplete" not in n.note
+    n = normalize({"bad": Holder(xs=[1, 2]), "good": 1})
+    assert n.value == {
+        "bad": "[Holder could not be written as JSON: it holds an unread iterator]", "good": 1}
+    assert "may be incomplete" in n.note
 
 
 # --- labels ------------------------------------------------------------------
@@ -792,6 +792,7 @@ class ByModel(pydantic.BaseModel):
     (ByModel(token="hunter2"), {"token": "[redacted]"}),
 ], ids=["field", "annotated", "model"])
 def test_custom_serializers_still_apply(obj, value):
+    assert normalize(obj).note.startswith("stored as JSON from")
     assert normalize([obj]).value == [value]
     cyclic: list = [obj]
     cyclic.append(cyclic)
@@ -867,6 +868,51 @@ class Holder_(enum.Enum):
     ONE = Annotated_(token="hunter2")
 
 
+class Deferred(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(defer_build=True)
+    token: Redacted
+
+
+class DeferredToo(Deferred):
+    pass
+
+
+class Private(TypedDict):
+    name: str
+    password: Annotated[str, pydantic.Field(exclude=True)]
+
+
+class Excluding(pydantic.BaseModel):
+    record: Private
+
+
+class Override(pydantic.BaseModel):
+    token: str
+
+    def model_dump(self, **kwargs):
+        return {"token": redact(self.token)}
+
+
+class PlainOverride(pydantic.BaseModel):
+    token: str
+
+    def model_dump(self):
+        return {"token": redact(self.token)}
+
+
+class Raises(pydantic.BaseModel):
+    token: str
+
+    @pydantic.field_serializer("token")
+    def fail(self, value):
+        raise ValueError(f"cannot write {value}")
+
+
+class HoldsIterator(pydantic.BaseModel):
+    token: Redacted
+    xs: Iterable[int]
+
+
 def secretive():
     one = Annotated_(token="hunter2")
     return {
@@ -886,6 +932,18 @@ def secretive():
         "object-array": [np.array([one], dtype=object)],
         "namespace": types.SimpleNamespace(m=one),
         "excluded": account_with_secret(),
+        "deferred": Deferred(token="hunter2"),
+        "deferred-constructed": DeferredToo.model_construct(token="hunter2"),
+        "typed-dict-exclude": Excluding(record={"name": "a", "password": "hunter2"}),
+        "override": Override(token="hunter2"),
+        "override-no-args": PlainOverride(token="hunter2"),
+        "secret-str": AnyAround(inner=pydantic.SecretStr("hunter2")),
+        "login": Login("ann", "hunter2"),
+        "set-member": {Annotated_(token="hunter2")},
+        "raises": Raises(token="hunter2"),
+        "holds-iterator": HoldsIterator(token="hunter2", xs=[1]),
+        "record-scalar": np.array([(account_with_secret(),)], dtype=[("m", object)])[0],
+        "enum-key": {Holder_.ONE: 1},
     }
 
 
@@ -910,27 +968,12 @@ def deep_with(obj):
 @pytest.mark.parametrize("around", [lambda o: [o], cyclic_with, deep_with],
                          ids=["value", "cyclic", "too-deep"])
 def test_redacted_values_never_appear(name, around):
-    n = normalize(around(secretive()[name]))
-    assert "hunter2" not in json.dumps(n.value)
-
-
-def test_custom_serializer_models_are_noted():
-    assert "may be incomplete" in normalize(Annotated_(token="x")).note
-    assert "may be incomplete" not in normalize(Base(a=1)).note
-
-
-def test_builtin_serializers_do_not_cost_subclass_fields():
-    class Holder(pydantic.BaseModel):
-        key: pydantic.SecretStr
-        url: pydantic.HttpUrl
-        item: Base
-
-    n = normalize(Holder(key="k", url="http://x.test", item=Derived(a=1, extra="kept")))
-    assert n.value["item"] == {"a": 1, "extra": "kept"}
-
-
-def test_failed_serializer_detection_counts_as_custom():
-    assert _normalize._has_serializer(object) is True
+    try:
+        n = normalize(around(secretive()[name]))
+    except Unconvertible as e:
+        assert "hunter2" not in str(e)
+        return
+    assert "hunter2" not in json.dumps(n.value) + str(n.note)
 
 
 @pytest.mark.parametrize("limit", [None, 100 * 1024 * 1024])
@@ -940,10 +983,143 @@ def test_shared_list_yielded_many_times(limit):
     assert n.value == [shared] * 1000
 
 
-def test_custom_serializer_model_that_json_mode_rejects_is_unconvertible():
-    class Blob(pydantic.BaseModel):
-        data: bytes
-        token: Redacted
+# --- Pydantic writes every model ----------------------------------------------
 
+def test_overridden_dump_is_used_with_or_without_arguments():
+    for cls in (Override, PlainOverride):
+        assert normalize([cls(token="hunter2")]).value == [{"token": "[redacted]"}]
+
+
+def test_dump_failure_is_a_placeholder_without_the_message():
+    n = normalize([Raises(token="hunter2"), 1])
+    assert n.value == [
+        "[Raises could not be written as JSON: PydanticSerializationError]", 1]
+    assert "may be incomplete" in n.note
+
+
+def test_model_that_refers_to_itself_is_a_placeholder():
+    class Node(pydantic.BaseModel):
+        x: Any = None
+
+    node = Node()
+    node.x = [node]
+    assert normalize([node, 1]).value == [
+        "[Node could not be written as JSON: it refers to itself]", 1]
+
+
+def test_values_pydantic_does_not_know_go_to_the_walk():
+    n = normalize(AnyAround(inner={"a": np.arange(3), "f": pd.DataFrame({"x": [1]})}))
+    assert n.value["inner"] == {"a": [0, 1, 2],
+                                "f": {"columns": ["x"], "index": [0], "data": [[1]]}}
+
+
+def test_shared_data_in_models_converts():
+    tags = list(range(1000))
+    models = [AnyAround(inner=tags) for _ in range(2000)]
+    assert normalize(models).value[-1] == {"inner": tags, "n": 0}
+
+
+@pytest.mark.parametrize("field", ["n", "other"])
+def test_model_holding_an_endless_iterator_does_not_hang(field):
+    assert outcome(f"""
+        import pydantic, typing
+        class M(pydantic.BaseModel):
+            x: typing.Any
+            n: int = 0
+            @pydantic.field_serializer("{field}", check_fields=False)
+            def same(self, value):
+                return value
+        obj, limit = M(x=itertools.count()), 10_000
+    """) == "json"
+
+
+# --- iterator items -----------------------------------------------------------
+
+@pytest.mark.parametrize("make, floor", [
+    (lambda: iter(()), 64), (lambda: (), 64), (lambda: [], 64), (object, 64), (lambda: 0, 8),
+    (lambda: "", 8),
+])
+def test_every_iterator_item_has_a_minimum_cost(make, floor):
+    count = 0
+
+    def endless():
+        nonlocal count
+        while True:
+            count += 1
+            yield make()
+
+    with pytest.raises(TooLarge):
+        normalize(endless(), max_bytes=64_000)
+    assert count <= 64_000 // floor + 1
+
+
+@pytest.mark.parametrize("box", [types.SimpleNamespace(), collections.UserDict()],
+                         ids=["namespace", "userdict"])
+def test_reused_object_keeps_each_value(box):
+    def rows():
+        for i in range(3):
+            if isinstance(box, collections.UserDict):
+                box["i"] = i
+            else:
+                box.i = i
+            yield box
+
+    values = normalize(rows()).value
+    assert len(set(values)) == 3 and not any("repeated" in v for v in values)
+
+
+# --- dict keys ------------------------------------------------------------------
+
+def test_tuple_keys_are_written_in_full():
+    pair, a, b = (0, 1), (1,), (2,)
+    assert list(normalize({(pair, pair): "v"}).value) == ["((0, 1), (0, 1))"]
+    n = normalize({(a, b, a): 1, (a, b, b): 2})
+    assert list(n.value) == ["((1,), (2,), (1,))", "((1,), (2,), (2,))"]
+
+
+@pytest.mark.parametrize("key", [("x" * 10_001,), b"x" * 10_001, tuple(range(5000))],
+                         ids=["long-string", "long-bytes", "many"])
+def test_key_text_is_bounded(key):
     with pytest.raises(Unconvertible):
-        normalize(Blob(data=b"\xff", token="hunter2"))
+        normalize({key: 1})
+
+
+def test_enum_keys_stay_names():
+    class Pairs(enum.Enum):
+        ONE = (1, 2)
+
+    assert list(normalize({Color.RED: 1, Pairs.ONE: 2}).value) == ["Color.RED", "Pairs.ONE"]
+
+
+# --- shared long strings --------------------------------------------------------
+
+@pytest.mark.parametrize("body", [
+    's = "x" * 1_000_000\nobj = {(s,) * 20_000, 1}',
+    's = "x" * 1_000_000\nobj = [s] * 2000',
+    's = "x" * 1_000_000\nobj = [{s: 1} for _ in range(2000)]',
+], ids=["set", "list", "keys"])
+def test_shared_long_strings_count_as_repeats(body):
+    assert outcome(body) == f"TooLarge {2**30}"
+
+
+def test_a_few_shared_long_strings_convert():
+    s = "x" * 10_000
+    assert normalize([s, s, {s: s}]).value == [s, s, {s: s}]
+
+
+def test_model_size_is_measured_like_plain_data():
+    data = [[0] * 1000] * 1000  # 3 MB of JSON
+    assert normalize(AnyAround(inner=data), max_bytes=5_000_000).value["inner"] == data
+
+
+@pytest.mark.parametrize("limit", [None, 10_000])
+def test_deeply_shared_data_in_a_model_is_refused_quickly(limit):
+    assert outcome(f"""
+        import pydantic, typing
+        class M(pydantic.BaseModel):
+            x: typing.Any
+        d = [0]
+        for _ in range(27):
+            d = [d, d]
+        obj, limit = M(x=d), {limit}
+    """) == f"TooLarge {limit or 2**30}"
