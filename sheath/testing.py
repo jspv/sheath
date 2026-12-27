@@ -96,6 +96,17 @@ class RecordedRequest:
     tool_list: tuple[RecordedTool, ...] = ()
 
 
+def record_request(messages: Any, options: Any) -> RecordedRequest:
+    """The ``RecordedRequest`` of one model call given ``messages`` and ``options`` (as a
+    chat client, or a chat middleware's context, holds them); nothing in them is changed."""
+    options = options or {}
+    sent = tuple(_snapshot(t) for t in options.get("tools") or [])
+    seen = [str(options.get("instructions") or "")]
+    seen += [m.text for m in messages if m.role == "system"]
+    tools = {t.name: t.description for t in sent}
+    return RecordedRequest("\n".join(seen), tools, list(messages), sent)
+
+
 class RecordingChatClient(StubChatClient):
     """A ``StubChatClient`` that records every request it receives in ``requests``."""
 
@@ -104,10 +115,6 @@ class RecordingChatClient(StubChatClient):
         self.requests: list[RecordedRequest] = []
 
     def _inner_get_response(self, *, messages, stream, options, **kwargs):
-        sent = tuple(_snapshot(t) for t in options.get("tools") or [])
-        seen = [str(options.get("instructions") or "")]
-        seen += [m.text for m in messages if m.role == "system"]
-        tools = {t.name: t.description for t in sent}
-        self.requests.append(RecordedRequest("\n".join(seen), tools, list(messages), sent))
+        self.requests.append(record_request(messages, options))
         return super()._inner_get_response(messages=messages, stream=stream, options=options,
                                            **kwargs)

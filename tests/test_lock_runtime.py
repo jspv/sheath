@@ -1,0 +1,475 @@
+"""The run-time lock check: each conversation of a ``Sheath`` built from a profile is
+compared with the profile's ``sheath.lock``; drift is reported, never fatal.
+
+No test reaches the network: every agent answers through a recording or stub client."""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import sys
+import warnings
+from pathlib import Path
+
+import pytest
+
+from profile_helpers import write_profile
+from sheath import Sheath, SheathDriftWarning, lock_profile
+from sheath.cli import run_cli
+from sheath.lock import read_lock, write_lock
+from sheath.testing import RecordingChatClient, StubChatClient, text, tool_call
+
+BASE = """\
+format = 1
+[agent]
+name = "t"
+[model]
+name = "m1"
+"""
+
+HELPER = 'description = "Helps"\n'
+PROGRESS_SERVER = Path(__file__).parent / "fixtures" / "mcp_progress_server.py"
+LOCAL_SERVER = f"""\
+[mcp.progress]
+command = {str(sys.executable)!r}
+args = ["servers/progress.py"]
+"""
+DRIFT_HEADER = "sheath: this run differs from"
+
+
+@pytest.fixture(autouse=True)
+def _isolated(tmp_path, monkeypatch):
+    """Run from an empty folder (no ./.env), with local code execution and no search key."""
+    work = tmp_path / "cwd"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("SHEATH_SANDBOX_BACKEND", "local")
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+
+
+def _profile(tmp_path, extra: str = "", files: dict[str, str] | None = None) -> Path:
+    return write_profile(tmp_path, BASE + extra,
+                         {"instructions.md": "Be brief.\n", **(files or {})})
+
+
+def _locked(tmp_path, extra: str = "", files: dict[str, str] | None = None) -> Path:
+    d = _profile(tmp_path, extra, files)
+    lock_profile(d)
+    return d
+
+
+def _edit_prompt(d: Path) -> None:
+    (d / "instructions.md").write_text("Be brief.\nAnd polite.\n", encoding="utf-8")
+
+
+def _drift(caught) -> list[str]:
+    return [str(w.message) for w in caught if issubclass(w.category, SheathDriftWarning)]
+
+
+def _sheath_events(events) -> list[str]:
+    return [e.message for e in events if e.tool == "sheath"]
+
+
+def _reports(events) -> list[str]:
+    return [m for m in _sheath_events(events) if m.startswith(DRIFT_HEADER)]
+
+
+class _Recorded:
+    """A conversation run: the drift warnings raised and the status events seen."""
+
+    def __init__(self) -> None:
+        self.events: list = []
+        self.warnings: list[str] = []
+
+
+def _run(d, *, asks=("go",), conversations=1, script=None, **kwargs) -> _Recorded:
+    """Build a Sheath from ``d`` (``client=`` a recording client unless given), then run
+    ``conversations`` conversations, each asking ``asks``; collect warnings and events."""
+    out = _Recorded()
+    kwargs.setdefault("client", RecordingChatClient(script or [text("ok")]))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sheath = Sheath.from_profile(d, on_status=out.events.append, **kwargs)
+
+        async def main():
+            for i in range(conversations):
+                conv = await sheath.aopen(f"c{i}")
+                try:
+                    for q in asks:
+                        result = await conv.aask(q)
+                        assert result.error is None, result.error
+                finally:
+                    await sheath._sessions().close(f"c{i}")
+
+        asyncio.run(main())
+    out.warnings = _drift(caught)
+    return out
+
+
+# --- clean and drifted runs -------------------------------------------------------------------
+
+def test_clean_run_no_warning(tmp_path):
+    d = _locked(tmp_path)
+    run = _run(d)
+    assert run.warnings == []
+    assert _reports(run.events) == []
+
+
+def test_drift_warns_once_per_conversation(tmp_path):
+    d = _locked(tmp_path)
+    _edit_prompt(d)
+    run = _run(d, asks=("one", "two"), script=[text("ok")])
+    assert len(run.warnings) == 1
+    assert "~ prompt: instructions as sent changed (instructions.md)" in run.warnings[0]
+    assert run.warnings[0].rstrip().endswith(f"To accept these changes: sheath lock {d}")
+    run2 = _run(d, asks=("one", "two"), conversations=2)
+    assert len(run2.warnings) == 2
+
+
+def test_drift_status_event(tmp_path):
+    d = _locked(tmp_path)
+    _edit_prompt(d)
+    run = _run(d)
+    (report,) = _reports(run.events)
+    assert report == run.warnings[0]
+    assert "instructions as sent changed" in report
+
+
+def test_drift_report_names_host_additions_in_the_first_report(tmp_path):
+    d = _locked(tmp_path)
+    _edit_prompt(d)
+    run = _run(d, conversations=2)
+    first, second = run.warnings
+    assert "  not locked: client" in first
+    assert "not locked" not in second
+    # once per Sheath: not a status event of its own as well
+    assert not any(m.startswith("not locked") for m in _sheath_events(run.events))
+
+
+def test_static_drift_is_folded_into_the_first_report_only(tmp_path):
+    d = _locked(tmp_path)
+    toml = (d / "sheath.toml").read_text(encoding="utf-8")
+    (d / "sheath.toml").write_text(toml + "[limits]\ntool_loop_max_iterations = 7\n", encoding="utf-8")
+    run = _run(d, conversations=2)
+    assert len(run.warnings) == 1
+    assert "limits.tool_loop_max_iterations" in run.warnings[0]
+
+
+def test_warning_can_be_escalated(tmp_path):
+    """A host that turns SheathDriftWarning into an error gets the exception, and the run is
+    aborted (before the drifted request reaches the model)."""
+    d = _locked(tmp_path)
+    _edit_prompt(d)
+    client = RecordingChatClient([text("ok")])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", SheathDriftWarning)
+        sheath = Sheath.from_profile(d, client=client)
+        with pytest.raises(SheathDriftWarning, match="instructions as sent changed"):
+            sheath.solve("go")
+    assert client.requests == []
+
+
+class _AnswersAs(StubChatClient):
+    """A stub whose responses carry ``model``, as a provider's do."""
+
+    def __init__(self, model: str) -> None:
+        super().__init__([text("ok")])
+        self.model = model
+
+    def _inner_get_response(self, *, messages, stream, options, **kwargs):
+        inner = super()._inner_get_response(messages=messages, stream=stream, options=options,
+                                            **kwargs)
+
+        async def response():
+            r = await inner
+            r.model = self.model
+            return r
+
+        return response()
+
+
+def _with_snapshot(d: Path, snapshot: str) -> None:
+    lock = read_lock(d)
+    write_lock(d, dataclasses.replace(lock, snapshots={"m1": snapshot}))
+
+
+def test_model_snapshot_drift(tmp_path):
+    d = _locked(tmp_path)
+    _with_snapshot(d, "m1-1")
+    run = _run(d, client=_AnswersAs("m1-2"))
+    (report,) = run.warnings
+    assert "  ~ model: m1 answered as m1-2 (locked: m1-1)" in report
+    assert "model: m1-2" in _sheath_events(run.events)
+
+
+def test_model_snapshot_matching_is_clean(tmp_path):
+    d = _locked(tmp_path)
+    _with_snapshot(d, "m1-1")
+    run = _run(d, client=_AnswersAs("m1-1"))
+    assert run.warnings == []
+    assert "model: m1-1" in _sheath_events(run.events)
+
+
+class _StreamsAs(StubChatClient):
+    """A stub that streams its answer, the last update carrying ``model``."""
+
+    def __init__(self, model: str) -> None:
+        super().__init__([text("ok")])
+        self.model = model
+
+    def _inner_get_response(self, *, messages, stream, options, **kwargs):
+        from agent_framework import ChatResponseUpdate
+
+        assert stream
+        model = self.model
+
+        async def updates():
+            yield ChatResponseUpdate(role="assistant", contents=[text("ok")], model=model)
+
+        return self._build_response_stream(updates())
+
+
+def test_model_snapshot_drift_when_streaming(tmp_path):
+    d = _locked(tmp_path)
+    _with_snapshot(d, "m1-1")
+    events: list = []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sheath = Sheath.from_profile(d, client=_StreamsAs("m1-2"), on_status=events.append)
+
+        async def main():
+            conv = await sheath.aopen("c")
+            async for _ in conv.agent.run("go", stream=True, session=conv.agent_session):
+                pass
+            await sheath.aclose_sessions()
+
+        asyncio.run(main())
+    (report,) = _drift(caught)
+    assert "m1 answered as m1-2 (locked: m1-1)" in report
+    assert "model: m1-2" in _sheath_events(events)
+
+
+# --- host additions ---------------------------------------------------------------------------
+
+def extra_tool(x: int) -> int:
+    """An extra tool the host adds."""
+    return x
+
+
+def test_host_additions_not_drift(tmp_path):
+    d = _locked(tmp_path)
+    run = _run(d, tools=[extra_tool], agent_kwargs={"default_options": {"store": True}})
+    assert run.warnings == []
+    assert _sheath_events(run.events) == [
+        "not locked: tools, default_options.store (overrides the locked value), client"]
+
+
+def test_per_call_tools_not_drift(tmp_path):
+    d = _locked(tmp_path)
+    client = RecordingChatClient([text("ok")])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = Sheath.from_profile(d, client=client).solve("go", tools=[extra_tool])
+    assert result.error is None
+    assert "extra_tool" in client.requests[0].tools
+    assert _drift(caught) == []
+
+
+def test_not_locked_names_every_host_keyword(tmp_path):
+    d = _locked(tmp_path)
+    run = _run(d, client_factory=lambda m: StubChatClient([text("r")]),
+               subagent_middleware=lambda path: [],
+               agent_kwargs={"middleware": [], "max_output_tokens": 99})
+    (line,) = _sheath_events(run.events)
+    assert line == ("not locked: middleware, max_output_tokens (overrides the locked value), "
+                    "subagent_middleware, client, client_factory")
+
+
+def test_no_lock_notice(tmp_path):
+    d = _profile(tmp_path)
+    run = _run(d, conversations=2)
+    assert run.warnings == []
+    assert _sheath_events(run.events) == [
+        f"no sheath.lock in {d}; run sheath lock {d} to pin this profile"]
+
+
+def test_unreadable_lock_is_a_check_failure(tmp_path):
+    d = _profile(tmp_path)
+    (d / "sheath.lock").write_text("not = [valid", encoding="utf-8")
+    run = _run(d)
+    assert run.warnings == []
+    (line,) = _sheath_events(run.events)
+    assert line.startswith("sheath: the lock check failed: ")
+    assert "\n" not in line
+
+
+# --- roles, tools and MCP servers ---------------------------------------------------------------
+
+def _start(name: str):
+    return tool_call("background_agents_start_task",
+                     {"agent_name": name, "input": "go", "description": name}, "s1")
+
+
+def _wait():
+    return tool_call("background_agents_wait_for_first_completion", {"task_ids": [1]}, "w1")
+
+
+def _role_run(d) -> _Recorded:
+    role_clients: list = []
+
+    def factory(model: str):
+        role_clients.append(RecordingChatClient([text("role done")]))
+        return role_clients[-1]
+
+    run = _run(d, script=[_start("helper"), _wait(), text("ok")], client_factory=factory)
+    assert role_clients and role_clients[0].requests, "the role never ran"
+    return run
+
+
+def test_clean_role_run_no_warning(tmp_path):
+    d = _locked(tmp_path, files={"agents/helper.toml": HELPER})
+    run = _role_run(d)
+    assert run.warnings == []
+
+
+def test_role_first_request_checked(tmp_path):
+    d = _locked(tmp_path, files={"agents/helper.toml": HELPER})
+    (d / "agents/helper.toml").write_text(
+        HELPER + '[instructions.override]\nsubagent = { append = "Report in a table." }\n',
+        encoding="utf-8")
+    run = _role_run(d)
+    (report,) = run.warnings
+    assert "in role helper" in report
+    assert report.startswith(DRIFT_HEADER)
+    assert _reports(run.events) == [report]
+
+
+def test_profile_python_tool_clean(tmp_path):
+    files = {"tools/__init__.py": "",
+             "tools/stats.py": 'def mean(xs: list[float]) -> float:\n    """Mean."""\n'
+                               "    return sum(xs) / len(xs)\n"}
+    d = _locked(tmp_path, '[tools]\npython = ["tools.stats:mean"]\n', files)
+    run = _run(d, tools=None)
+    assert run.warnings == []
+
+
+def _mcp_profile(tmp_path, monkeypatch) -> Path:
+    d = _profile(tmp_path, LOCAL_SERVER,
+                 {"servers/progress.py": PROGRESS_SERVER.read_text(encoding="utf-8")})
+    monkeypatch.chdir(d)   # the server's path is relative to the profile folder
+    lock_profile(d)
+    return d
+
+
+def test_profile_mcp_server_clean(tmp_path, monkeypatch):
+    run = _run(_mcp_profile(tmp_path, monkeypatch), conversations=2)
+    assert run.warnings == []
+    assert _reports(run.events) == []
+
+
+def test_host_replacing_the_tools_is_not_drift(tmp_path, monkeypatch):
+    """The host's tools= replaces the profile's (its MCP server is never started): the
+    profile's tools and server entry are left out of the comparison, not reported removed."""
+    run = _run(_mcp_profile(tmp_path, monkeypatch), tools=[extra_tool])
+    assert run.warnings == []
+    assert _sheath_events(run.events) == ["not locked: tools, client"]
+
+
+def test_input_tree_notice_is_not_drift(tmp_path):
+    d = _locked(tmp_path)
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "a.txt").write_text("a", encoding="utf-8")
+    events: list = []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sheath = Sheath.from_profile(d, client=RecordingChatClient([text("ok")]),
+                                     on_status=events.append)
+
+        async def main():
+            conv = await sheath.aopen("c")
+            conv.add_input_tree(tree, input_id="src")
+            result = await conv.aask("go")
+            assert result.error is None
+            await sheath.aclose_sessions()
+
+        asyncio.run(main())
+    assert _drift(caught) == []
+
+
+# --- safety -------------------------------------------------------------------------------------
+
+def test_check_failure_never_breaks_the_run(tmp_path, monkeypatch):
+    import sheath.lock_runtime as lock_runtime
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom\nsecond line")
+
+    d = _locked(tmp_path)
+    monkeypatch.setattr(lock_runtime, "compare", boom)
+    run = _run(d)
+    assert run.warnings == []
+    failures = [m for m in _sheath_events(run.events)
+                if m.startswith("sheath: the lock check failed: ")]
+    assert len(failures) == 1
+    assert "\n" not in failures[0] and "boom" in failures[0]
+
+
+def _requests(d, root) -> list:
+    client = RecordingChatClient([text("ok")])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = Sheath.from_profile(d, client=client, root_dir=root).solve("go")
+    assert result.error is None
+    return [(r.instructions, r.tool_list, [m.text for m in r.messages]) for r in client.requests]
+
+
+def test_request_unchanged(tmp_path):
+    d = _profile(tmp_path)
+    root = tmp_path / "ws"
+    without = _requests(d, root)
+    lock_profile(d)
+    _edit_prompt(d)     # drift: the check reports, and still changes nothing it sends
+    (d / "instructions.md").write_text("Be brief.\n", encoding="utf-8")
+    assert _requests(d, root) == without
+    _edit_prompt(d)
+    drifted = _requests(d, root)
+    assert drifted[0][0] == without[0][0].replace("Be brief.", "Be brief.\nAnd polite.")
+
+
+def test_lock_command_runs_no_check(tmp_path, capsys):
+    d = _locked(tmp_path)
+    _edit_prompt(d)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert run_cli(["lock", str(d)]) == 0
+    assert _drift(caught) == []
+    out = capsys.readouterr()
+    assert "not locked" not in out.out + out.err
+
+
+# --- the CLI ------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("verbose", [False, True])
+def test_cli_prints_drift_to_stderr_once(tmp_path, capsys, monkeypatch, verbose):
+    d = _locked(tmp_path)
+    _edit_prompt(d)
+    # Python's own warning display, as outside pytest: it must not print the report again.
+    monkeypatch.setattr(warnings, "showwarning", warnings._showwarning_orig)
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        code = run_cli(["run", str(d), "go", *(["-v"] if verbose else [])],
+                       client=RecordingChatClient([text("ok")]))
+    assert code == 0
+    out = capsys.readouterr()
+    assert out.err.count(DRIFT_HEADER) == 1
+    assert out.err.count("instructions as sent changed") == 1
+    assert DRIFT_HEADER not in out.out
+
+
+def test_cli_prints_no_lock_notice_to_stderr(tmp_path, capsys):
+    d = _profile(tmp_path)
+    assert run_cli(["run", str(d), "go"], client=RecordingChatClient([text("ok")])) == 0
+    out = capsys.readouterr()
+    assert out.err.count(f"no sheath.lock in {d}; run sheath lock {d} to pin this profile") == 1
+    assert "no sheath.lock" not in out.out

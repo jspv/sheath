@@ -6,7 +6,7 @@ import asyncio
 import dataclasses
 import inspect
 import os
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from collections.abc import Mapping
@@ -133,6 +133,7 @@ class Sheath:
         self._bundles = bundles
         self._on_status = on_status
         self._manager = None
+        self._lock_check: Any = None   # a LockCheck when built by from_profile
 
     def _make_client(self):
         if self._client is not None:
@@ -154,7 +155,8 @@ class Sheath:
 
     @classmethod
     def from_profile(cls, profile: Profile | str | os.PathLike, *,
-                     root_dir: str | os.PathLike | None = None, **kwargs: Any) -> Sheath:
+                     root_dir: str | os.PathLike | None = None, _lock_check: bool = True,
+                     _lock_folder: str | None = None, **kwargs: Any) -> Sheath:
         """Build a Sheath from a profile folder (loaded with ``load_profile``) or a loaded
         ``Profile``. This imports the tool and client-factory references the profile names.
 
@@ -171,6 +173,15 @@ class Sheath:
         Profile tools are trusted host code: every reference is imported in this process, and
         any callable it names becomes a tool the model can call, running outside the sandbox.
         Build only from profiles whose code you would run yourself.
+
+        Each conversation is checked against the profile's ``sheath.lock`` (see
+        ``sheath.lock_runtime``): drift is reported once per conversation as a
+        ``SheathDriftWarning`` and a status event (``tool="sheath"``), and the run goes on.
+        A host that escalates the warning to an error (``warnings.simplefilter("error",
+        SheathDriftWarning)``) gets it raised out of the run, which is then aborted. The
+        keywords given here are not locked; they are named once in a ``not locked: ...``
+        line. ``_lock_check=False`` (the lock capture's) turns the check off;
+        ``_lock_folder`` is the folder as the reports name it (default: as given).
         """
         unknown = sorted(set(kwargs) - _INIT_KEYWORDS)
         if unknown:
@@ -181,9 +192,17 @@ class Sheath:
         from .profile_build import _build
         from .profiles import Profile, load_profile
 
+        folder = _lock_folder
         if not isinstance(profile, Profile):
+            folder = folder or os.fspath(profile)
             profile = load_profile(profile)
         built = _build(profile, skip=frozenset(kwargs) - {"agent_kwargs"})
+        check = None
+        if _lock_check:
+            from .lock_runtime import LockCheck
+
+            check = LockCheck(profile, folder or str(profile.root), kwargs)
+            built = check.tag(built)
         merged = {**built, **kwargs}
         agent_kwargs = _merge_agent_kwargs(built.get("agent_kwargs") or {},
                                            kwargs.get("agent_kwargs"))
@@ -192,7 +211,9 @@ class Sheath:
         if root_dir is not None:
             merged["config"] = dataclasses.replace(merged.get("config") or SheathConfig(),
                                                    root_dir=Path(root_dir))
-        return cls(**merged)
+        sheath = cls(**merged)
+        sheath._lock_check = check
+        return sheath
 
     def _sessions(self):
         if self._manager is None:
@@ -260,12 +281,16 @@ class Sheath:
 
         check_behavior_types(behaviors, prompt_overrides)
         sink = on_status if on_status is not None else self._on_status
-        conv = await Conversation.acreate(**self._oneshot_kwargs(
-            tools, keep=keep, agent_instructions=agent_instructions, agent_kwargs=agent_kwargs,
-            subagents=subagents, spawn=spawn, behaviors=behaviors,
-            prompt_overrides=prompt_overrides))
+        check = self._lock_check
+        with check.scope() if check is not None else nullcontext() as scope:
+            conv = await Conversation.acreate(**self._oneshot_kwargs(
+                tools, keep=keep, agent_instructions=agent_instructions,
+                agent_kwargs=agent_kwargs, subagents=subagents, spawn=spawn,
+                behaviors=behaviors, prompt_overrides=prompt_overrides))
         if sink is not None:
             conv.session.subscribe(sink)
+        if check is not None:
+            check.attach(conv, scope, roles=subagents is None)
         try:
             return await conv.aask(problem)
         finally:

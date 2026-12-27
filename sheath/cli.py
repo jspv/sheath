@@ -5,14 +5,16 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import warnings
 from importlib import resources
 from pathlib import Path
 from typing import Callable
 
 from .api import Sheath, check_profile, diff_profile, lock_profile
 from .config import SheathConfig
-from .lock import LOCK_FILE, LockError, compare, read_lock
+from .lock import LOCK_FILE, LockError, SheathDriftWarning, compare, read_lock
 from .lock_capture import capture_static
+from .lock_runtime import is_lock_notice
 from .sandbox import SandboxRuntimeUnavailable
 from .profile_schema import profile_schema, role_schema
 from .profiles import Profile, ProfileError, load_profile
@@ -57,6 +59,20 @@ def make_status_printer(write: Callable[[str], None] | None = None):
             progress = f" [{event.current:g}/{event.total:g}]"
         who = f"[{event.agent}] " if event.agent else ""
         write(f"→ {who}{event.tool}: {event.message}{progress}")
+
+    return on_status
+
+
+def _run_status_printer(verbose: bool) -> Callable[[StatusEvent], None]:
+    """``sheath run``'s status sink: the lock check's reports and notices on stderr, always,
+    as they are; with ``verbose``, every other event as ``--verbose`` prints it."""
+    printer = make_status_printer() if verbose else None
+
+    def on_status(event: StatusEvent) -> None:
+        if is_lock_notice(event):
+            print(event.message, file=sys.stderr)
+        elif printer is not None:
+            printer(event)
 
     return on_status
 
@@ -237,7 +253,7 @@ def _cmd_run(argv: list[str], client) -> int:
     p.add_argument("-v", "--verbose", action="store_true",
                    help="Print live tool status to stderr as the task runs.")
     args = p.parse_args(argv)
-    on_status = make_status_printer() if args.verbose else None
+    on_status = _run_status_printer(args.verbose)
     try:
         profile = load_profile(args.dir)
         for notice in profile.notices:
@@ -245,11 +261,16 @@ def _cmd_run(argv: list[str], client) -> int:
         # An injected client (tests) replaces the profile's; otherwise the profile's [model]
         # builds it.
         extra = {} if client is None else {"client": client}
-        agent = Sheath.from_profile(profile, root_dir=args.root, **extra)
-        # The run itself captures its errors in the result; what escapes solve() is raised
-        # while the agent is set up: an unset { env } variable of an MCP server (a
-        # ProfileError), or a setting sheath refuses when building the agent.
-        result = agent.solve(args.problem, on_status=on_status, keep=True)
+        with warnings.catch_warnings():
+            # The lock check's reports reach stderr once, from their status events; Python's
+            # own display of the SheathDriftWarning would print each report a second time.
+            warnings.simplefilter("ignore", SheathDriftWarning)
+            agent = Sheath.from_profile(profile, root_dir=args.root, _lock_folder=args.dir,
+                                        **extra)
+            # The run itself captures its errors in the result; what escapes solve() is raised
+            # while the agent is set up: an unset { env } variable of an MCP server (a
+            # ProfileError), or a setting sheath refuses when building the agent.
+            result = agent.solve(args.problem, on_status=on_status, keep=True)
     except ProfileError as e:
         return _print_problems(e)
     except (ValueError, TypeError) as e:

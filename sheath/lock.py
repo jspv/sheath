@@ -29,6 +29,7 @@ __all__ = [
     "Lock",
     "LockError",
     "McpLock",
+    "SheathDriftWarning",
     "ToolLock",
     "LOCK_FILE",
     "LOCK_FORMAT",
@@ -51,6 +52,13 @@ _HEADER = (
 
 class LockError(ValueError):
     """A lock document is malformed or of an unsupported format."""
+
+
+class SheathDriftWarning(UserWarning):
+    """A run differs from its profile's ``sheath.lock``. The run goes on; the message is the
+    drift report. A host may escalate it (``warnings.simplefilter("error",
+    SheathDriftWarning)``): the drift then raises out of the run, which is aborted before the
+    drifted request reaches the model."""
 
 
 @dataclass(frozen=True)

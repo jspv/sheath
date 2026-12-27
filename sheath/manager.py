@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+from contextlib import nullcontext
 import time
 import uuid
 from pathlib import Path
@@ -134,28 +135,32 @@ class SessionManager:
             self._sheath.config, root_dir=str(_conv_root(self._sheath.config, conv_id)))
         from .api import expand_tools
 
-        conv = await Conversation.acreate(
-            id=conv_id, config=config, client=self._sheath._make_client(),
-            tools=expand_tools(self._sheath._tools) + expand_tools(tools),
-            bundles=bundles if bundles is not None else self._sheath._bundles,
-            reap_on_close=not (keep if keep is not None
-                               else self._sheath.config.keep_conversation_workspaces),
-            agent_instructions=(agent_instructions if agent_instructions is not None
-                                else self._sheath._agent_instructions),
-            on_publish=(on_publish if on_publish is not None
-                        else self._sheath._on_publish),
-            agent_kwargs=self._sheath._merged_agent_kwargs(agent_kwargs),
-            subagents=(subagents if subagents is not None else self._sheath._subagents),
-            spawn=(spawn if spawn is not None else self._sheath._spawn),
-            behaviors=(behaviors if behaviors is not None else self._sheath._behaviors),
-            prompt_overrides=(prompt_overrides if prompt_overrides is not None
-                              else self._sheath._prompt_overrides),
-            client_factory=self._sheath._subagent_client_factory(),
-            subagent_middleware=self._sheath._subagent_middleware,
-        )
+        check = self._sheath._lock_check
+        with check.scope() if check is not None else nullcontext() as scope:
+            conv = await Conversation.acreate(
+                id=conv_id, config=config, client=self._sheath._make_client(),
+                tools=expand_tools(self._sheath._tools) + expand_tools(tools),
+                bundles=bundles if bundles is not None else self._sheath._bundles,
+                reap_on_close=not (keep if keep is not None
+                                   else self._sheath.config.keep_conversation_workspaces),
+                agent_instructions=(agent_instructions if agent_instructions is not None
+                                    else self._sheath._agent_instructions),
+                on_publish=(on_publish if on_publish is not None
+                            else self._sheath._on_publish),
+                agent_kwargs=self._sheath._merged_agent_kwargs(agent_kwargs),
+                subagents=(subagents if subagents is not None else self._sheath._subagents),
+                spawn=(spawn if spawn is not None else self._sheath._spawn),
+                behaviors=(behaviors if behaviors is not None else self._sheath._behaviors),
+                prompt_overrides=(prompt_overrides if prompt_overrides is not None
+                                  else self._sheath._prompt_overrides),
+                client_factory=self._sheath._subagent_client_factory(),
+                subagent_middleware=self._sheath._subagent_middleware,
+            )
         # Subscribed once per conversation, here at creation: resuming an id must not add it again.
         if self._sheath._on_status is not None:
             conv.session.subscribe(self._sheath._on_status)
+        if check is not None:   # after subscribing: its notices reach the subscriber
+            check.attach(conv, scope, roles=subagents is None)
         self._store.put(conv_id, conv)
         return conv
 

@@ -5,7 +5,7 @@ from .api import (Sheath, Result, ToolFactory, check_profile, diff_profile, lock
 from .config import FetchConfig, SheathConfig, SandboxConfig
 from .handles import Handle, HandleStore
 from .input_trees import InputTree
-from .lock import DriftReport, Lock, LockError
+from .lock import DriftReport, Lock, LockError, SheathDriftWarning
 from .paths import PathEscapesRootError, safe_path
 from .publish import OnPublish, PublishedFile, PublishError
 from .container_runtime import (PreflightReport, SandboxImageError, SandboxImageMissing,
@@ -40,7 +40,7 @@ __all__ = [
     "Session", "SubagentSpec", "SpawnPolicy",
     "Behaviors", "PromptOverrides", "Override", "Fragment", "FRAGMENTS",
     "Profile", "ProfileError", "load_profile", "lock_profile", "check_profile", "diff_profile",
-    "Lock", "LockError", "DriftReport",
+    "Lock", "LockError", "DriftReport", "SheathDriftWarning",
     "Conversation", "SessionManager",
     "StatusBus", "StatusEvent", "report_progress",
     "build_tools",

@@ -15,6 +15,7 @@ import time
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
 from .config import SheathConfig
+from .lock import SheathDriftWarning
 from .publish import OnPublish
 from .session import Session, _remove_root_locked
 
@@ -110,6 +111,8 @@ class Conversation:
             try:
                 response = await self.agent.run(question, session=self.agent_session)
                 final_text = response.text
+            except SheathDriftWarning:
+                raise   # a host escalated lock drift to an error: it aborts the run
             except Exception as e:  # noqa: BLE001 - surface, don't crash the conversation
                 error = f"{type(e).__name__}: {e}"
             finally:

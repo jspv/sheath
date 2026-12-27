@@ -30,7 +30,7 @@ import shutil
 import sys
 import tempfile
 import warnings
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -507,15 +507,7 @@ async def _capture_full(profile: Profile, run_profile: Profile) -> Lock:
         run = await _run_capture(run_profile, root.resolve())
     finally:
         shutil.rmtree(root, ignore_errors=True)
-    agents = []
-    for agent in static.agents:
-        sent = run.agents[agent.path]
-        tools = [ToolLock(t.name, t.source, _scrub(t.description, roots),
-                          None if t.parameters is None else _scrub(t.parameters, roots))
-                 for t in sent.tools]
-        agents.append(AgentLock(path=agent.path, fragments=agent.fragments,
-                                instructions=_scrub(sent.instructions, roots),
-                                tools=_by_name(tools), write_to=agent.write_to))
+    agents = [_agent_lock(agent, run.agents[agent.path], roots) for agent in static.agents]
     lock = Lock(capture="full", versions=static.versions, config=static.config,
                 models=static.models, snapshots={}, agents=tuple(agents),
                 # One entry per declaring agent, never merged: a top agent and a role that
@@ -528,6 +520,18 @@ async def _capture_full(profile: Profile, run_profile: Profile) -> Lock:
         raise LockError("the capture recorded the path of its temporary workspace; "
                         "it cannot be locked reproducibly")
     return lock
+
+
+def _agent_lock(static: AgentLock, sent: _Sent, roots: tuple[str, ...]) -> AgentLock:
+    """The full ``AgentLock`` of one agent: its static entry (fragments, ``write_to``) with the
+    instructions and tools its first request carried, the workspace path (each of ``roots``)
+    written as ``WORKSPACE``. The run-time check builds its entries the same way."""
+    tools = [ToolLock(t.name, t.source, _scrub(t.description, roots),
+                      None if t.parameters is None else _scrub(t.parameters, roots))
+             for t in sent.tools]
+    return AgentLock(path=static.path, fragments=static.fragments,
+                     instructions=_scrub(sent.instructions, roots),
+                     tools=_by_name(tools), write_to=static.write_to)
 
 
 async def _run_capture(profile: Profile, root: Path) -> _Run:
@@ -566,18 +570,24 @@ async def _run(profile: Profile, root: Path, guards: _ConnectGuards) -> _Run:
 
     owners: dict[str, list[tuple[str, Any]]] = {}
     failed = guards.failed
+
+    def owner(path: str) -> Callable[[str, Any], None]:
+        owned = owners.setdefault(path, [])
+
+        def own(source: str, obj: Any) -> None:
+            owned.append((source, obj))
+            guards.guard(source, obj)
+        return own
+
     # The profile's own tools and roles, each tagged with the source the lock names it by;
     # the profile's client and client factory are never built (recorders replace them).
     built = _build(profile, skip=frozenset({"client", "client_factory"}))
-    tools = _tagged(built.get("tools") or [], _sources(profile.tools, profile.mcp),
-                    owners.setdefault("", []), guards)
-    subagents = {name: dataclasses.replace(spec, tools=tuple(_tagged(
-        spec.tools, _sources(profile.subagents[name].tools, profile.subagents[name].mcp),
-        owners.setdefault(name, []), guards)))
-        for name, spec in (built.get("subagents") or {}).items()}
+    tools, subagents = tag_profile_tools(profile, built, owner)
     top = recorder()
+    # No run-time lock check: this capture is what that check compares with.
     sheath = Sheath.from_profile(profile, client=top, client_factory=lambda model: recorder(),
-                                 root_dir=root, tools=tools, subagents=subagents or None)
+                                 root_dir=root, tools=tools, subagents=subagents or None,
+                                 _lock_check=False)
     session = _no_sandbox_session(root, sheath.config)
     try:
         conv = await Conversation.acreate(**sheath._oneshot_kwargs(), _session=session)
@@ -612,26 +622,40 @@ def _sources(refs: tuple[str, ...], servers: Mapping[str, Any]) -> list[str]:
     return [f"host:{ref}" for ref in refs] + [f"mcp:{name}" for name in servers]
 
 
+def tag_profile_tools(profile: Profile, built: Mapping[str, Any],
+                      owner: Callable[[str], Callable[[str, Any], None]]
+                      ) -> tuple[list[Any], dict[str, Any]]:
+    """The ``tools`` and ``subagents`` of ``built`` (``_build``'s keywords for ``profile``)
+    with each tool entry tagged: ``owner(path)`` gives the callback that is told
+    ``(source, obj)`` for each tool object of the agent at ``path`` once it is built (a
+    ``tool_factory`` when a conversation expands it). A keyword ``built`` lacks is empty."""
+    tools = _tagged(built.get("tools") or [], _sources(profile.tools, profile.mcp), owner(""))
+    subagents = {name: dataclasses.replace(spec, tools=tuple(_tagged(
+        spec.tools, _sources(profile.subagents[name].tools, profile.subagents[name].mcp),
+        owner(name))))
+        for name, spec in (built.get("subagents") or {}).items()}
+    return tools, subagents
+
+
 def _tagged(entries: list[Any] | tuple[Any, ...], sources: list[str],
-            owners: list[tuple[str, Any]], guards: _ConnectGuards) -> list[Any]:
-    """``entries`` with each one recorded in ``owners`` with its source once it is built (a
+            own: Callable[[str, Any], None]) -> list[Any]:
+    """``entries`` with each one reported to ``own`` with its source once it is built (a
     ``tool_factory`` when the conversation expands it)."""
     from .api import ToolFactory
 
     if len(entries) != len(sources):
         raise LockError("internal: the profile's tools and their references do not line up")
 
-    def own(source: str, obj: Any) -> Any:
-        owners.append((source, obj))
-        guards.guard(source, obj)
+    def owned(source: str, obj: Any) -> Any:
+        own(source, obj)
         return obj
 
     out: list[Any] = []
     for source, entry in zip(sources, entries):
         if isinstance(entry, ToolFactory):
-            out.append(ToolFactory(lambda s=source, e=entry: own(s, e.build())))
+            out.append(ToolFactory(lambda s=source, e=entry: owned(s, e.build())))
         else:
-            out.append(own(source, entry))
+            out.append(owned(source, entry))
     return out
 
 
@@ -679,9 +703,12 @@ class _ConnectGuards:
 _MISSING = object()
 
 
-def _sent(request: Any, owned: list[tuple[str, Any]]) -> _Sent:
+def _sent(request: Any, owned: list[tuple[str, Any]],
+          external: Callable[[Any], bool] | None = None) -> _Sent:
     """The request's instructions and its tools, each with its source: the profile tool or MCP
-    server it came from, otherwise ``builtin``. Fails if a profile tool is not found in it."""
+    server it came from, otherwise ``builtin``. A tool no profile entry owns for which
+    ``external(tool)`` is true (one a host supplied) is left out. Fails if a profile tool is
+    not found in it."""
     from .session import _every_mcp_function
     from .spill import looks_like_mcp
 
@@ -702,6 +729,8 @@ def _sent(request: Any, owned: list[tuple[str, Any]]) -> _Sent:
         source = (by_tool.get(id(t.tool))
                   or by_tool.get(id(getattr(t.tool, "sheath_origin", None)))
                   or by_func.get(id(getattr(t.tool, "func", None)), "builtin"))
+        if source == "builtin" and external is not None and external(t.tool):
+            continue
         found.add(source)
         tools.append(ToolLock(t.name, source, t.description, t.parameters))
     missing = sorted(plain - found)
