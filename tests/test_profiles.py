@@ -660,3 +660,17 @@ def test_default_endpoint_has_no_notice(tmp_path):
 
 def test_api_key_is_in_the_model_table():
     assert "api_key" in PROFILE_TABLES["model"].keys
+
+
+def test_malformed_api_key_table_is_a_problem_not_a_crash(tmp_path):
+    folder = write_profile(tmp_path, """
+        format = 1
+        [agent]
+        name = "a"
+        [model]
+        name = "m"
+        api_key = { name = "X" }
+        """)
+    with pytest.raises(ProfileError) as exc:
+        load_profile(folder)
+    assert any(p.key == "model.api_key.name" for p in exc.value.problems)

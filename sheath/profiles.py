@@ -462,7 +462,10 @@ class _Loader(_RoleLoader):
 
         model_values = dict(self.values.get("model", {}))
         if "api_key" in model_values:
-            model_values["api_key"] = EnvRef(model_values["api_key"]["env"])
+            # A malformed { env = ... } table was already reported; leave it out.
+            env = model_values.pop("api_key").get("env")
+            if env is not None:
+                model_values["api_key"] = EnvRef(env)
         model = self.construct("model", ModelSpec, model_values)
         behaviors = self.construct("behaviors", Behaviors, self.values.get("behaviors", {}))
         roles = self.load_roles()
