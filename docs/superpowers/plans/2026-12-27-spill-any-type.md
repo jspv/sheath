@@ -46,7 +46,9 @@
 
 **Findings that changed the outline**
 - MCP error text is not trimmed. The framework already replaces it with `Error: Function failed.` unless the host sets `include_detailed_errors`; that opt-in stays outside this plan's guarantee.
-- The tool-loop limit can be detected without private APIs. After 40 round-trips or 3 errors in a row, the framework makes one last model request with `tool_choice="none"`. I confirmed this for both limits.
+- The tool-loop limit can be inferred without private APIs. After 40 round-trips or 3 errors in a row, the framework makes one last model request with `tool_choice="none"`. Confirmed for both limits on `agent-framework-core` 1.29.0.
+- **That signal is inferred, not a documented contract, so detection is best effort and prefers a miss to a false alarm.** With provider-stored conversations, the framework also sends `tool_choice="none"` to deliver leftover tool results after a run has already ended. So detection is off when `AgentSession.service_session_id` is set. Sheath sends `store=False` by default, so this affects only hosts that opt in to storage.
+- `agent-framework-core` is capped below 1.30, so the signal can't change without a deliberate upgrade. Tests drive the framework's real tool loop, not a mock of it.
 
 ## Global Constraints
 
@@ -280,9 +282,12 @@ def test_no_large_result_reaches_context(tmp_path, make):   # generator, unknown
   - `test_empty_answer_is_an_error`: `text("")` gives the empty-answer error.
   - `test_normal_and_next_turn_are_clean`: a normal turn after a limited one has `error is None`.
   - `test_host_tool_choice_none_is_not_a_limit`: `default_options={"tool_choice": "none"}` with a text answer has `error is None`.
+  - `test_answer_on_the_last_allowed_round_is_complete`: `tool_loop_max_iterations=2`, one tool call, then an answer has `error is None`.
+  - `test_provider_stored_conversation_is_not_inferred`: with `service_session_id` set, a final `"none"` request leaves `error` as `None`.
+  - `test_framework_limit_signal`: pins the framework behavior itself. The `tool_choice` sequence is `["auto", "auto", "none"]` for `tool_loop_max_iterations=2` and `["auto", "auto", "auto", "none"]` for three tool errors, streaming and not. Its failure message says: `agent-framework-core <installed version> no longer signals the tool-loop limit as 1.29.0 did; re-verify sheath's incomplete-run detection`.
   - `test_cli_exits_1_when_incomplete`: the partial answer is still printed.
-- [ ] **Step 2: Run them.** Expected: `error` is `None`.
-- [ ] **Step 3: Implement** a chat middleware on the top agent, appended the way `lock_runtime._add_middleware` does. It records each request's `tool_choice` for the turn. The limit was hit if the last is `"none"` and an earlier one was not. An exception's own error text takes priority.
+- [ ] **Step 2: Run them.** Expected: `error` is `None` in the limit and empty-answer tests. The framework-signal test and the guards against false alarms already pass; that is their purpose.
+- [ ] **Step 3: Implement** a chat middleware on the top agent, appended the way `lock_runtime._add_middleware` does. It records each request's `tool_choice` for the turn. The limit was hit if the last is `"none"`, an earlier one was not, and `service_session_id` is unset. If the check itself fails, report no limit. A comment names `agent-framework-core` 1.29.0, `test_framework_limit_signal` and the roadmap note. An exception's own error text takes priority.
 - [ ] **Step 4: Run** `uv run --frozen pytest tests/test_conversation.py tests/test_tool_loop_limits.py tests/test_cli.py tests/test_verify_gate.py tests/test_profile_tests_run.py -q`. Expected: all pass.
 - [ ] **Step 5: Commit** `fix: report loop-limit and empty answers as incomplete runs`.
 
@@ -356,7 +361,7 @@ def test_no_large_result_reaches_context(tmp_path, make):   # generator, unknown
   - `session_dir` holds scripts, handles and the transcript. Add a Session transcript section: modes, events, retention, and what redaction can't catch (a password in a fetched page, personal data in a result).
   - MCP `env` and `headers` accept literal secrets, with a notice.
 - [ ] **Step 2: Update the CHANGELOG** under Unreleased. Mark as **Breaking**: `SpillLimitExceeded` removed. Mark as **Behavior change**: longer previews, incomplete runs as errors, type round-trips, `max_output_bytes`, the transcript written by default, and `read_file` refusing `.sheath/`.
-- [ ] **Step 3: Add to the roadmap:** graded evals, stricter MCP secrets and per-tool thresholds.
+- [ ] **Step 3: Update the roadmap.** Next to the existing instruction to re-diff `create_harness_agent` on each framework upgrade, add: re-run `test_framework_limit_signal` and search the framework for other uses of `tool_choice="none"`, because incomplete-run detection infers the limit from it. Say in the README that detection is best effort. Add as future work: graded evals, stricter MCP secrets and per-tool thresholds.
 - [ ] **Step 4: Verify.** Run the four-shard suite, `uv run --frozen ruff check .`, and `uv run --frozen sheath lock examples/profiles/csv-analyst --check`. Expected: every command exits 0.
 - [ ] **Step 5: Check the tree.** `git diff main --name-only` lists only files this plan names, `uv.lock` is unchanged, no `.bak` or `.orig` files exist, and added lines contain no vendor coding-agent names.
 - [ ] **Step 6: Commit** `docs: spilling, previews and incomplete runs`.
