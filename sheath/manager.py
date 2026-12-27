@@ -160,7 +160,12 @@ class SessionManager:
         if self._sheath._on_status is not None:
             conv.session.subscribe(self._sheath._on_status)
         if check is not None:   # after subscribing: its notices reach the subscriber
-            check.attach(conv, scope, roles=subagents is None)
+            from .api import _given
+
+            check.attach(conv, scope, _given(
+                tools=tools, agent_instructions=agent_instructions, agent_kwargs=agent_kwargs,
+                subagents=subagents, spawn=spawn, behaviors=behaviors,
+                prompt_overrides=prompt_overrides))
         self._store.put(conv_id, conv)
         return conv
 

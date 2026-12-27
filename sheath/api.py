@@ -178,9 +178,11 @@ class Sheath:
         ``sheath.lock_runtime``): drift is reported once per conversation as a
         ``SheathDriftWarning`` and a status event (``tool="sheath"``), and the run goes on.
         A host that escalates the warning to an error (``warnings.simplefilter("error",
-        SheathDriftWarning)``) gets it raised out of the run, which is then aborted. The
-        keywords given here are not locked; they are named once in a ``not locked: ...``
-        line. ``_lock_check=False`` (the lock capture's) turns the check off;
+        SheathDriftWarning)``) aborts the run instead: drift of the top agent raises before its
+        request reaches the model; drift of a sub-agent stops that sub-agent unsent and is
+        raised once the turn ends. The keywords given here, and a call's own overrides, are
+        not locked and never drift: they are named in a ``not locked: ...`` line and what they
+        replace is left out of the comparison. ``_lock_check=False`` (the lock capture's) turns the check off;
         ``_lock_folder`` is the folder as the reports name it (default: as given).
         """
         unknown = sorted(set(kwargs) - _INIT_KEYWORDS)
@@ -290,7 +292,10 @@ class Sheath:
         if sink is not None:
             conv.session.subscribe(sink)
         if check is not None:
-            check.attach(conv, scope, roles=subagents is None)
+            check.attach(conv, scope, _given(
+                tools=tools, agent_instructions=agent_instructions, agent_kwargs=agent_kwargs,
+                subagents=subagents, spawn=spawn, behaviors=behaviors,
+                prompt_overrides=prompt_overrides))
         try:
             return await conv.aask(problem)
         finally:
@@ -354,6 +359,11 @@ class Sheath:
                                        agent_kwargs=agent_kwargs, subagents=subagents,
                                        spawn=spawn, behaviors=behaviors,
                                        prompt_overrides=prompt_overrides))
+
+
+def _given(**kwargs: Any) -> dict[str, Any]:
+    """The keywords a caller gave (``None`` is "not given")."""
+    return {k: v for k, v in kwargs.items() if v is not None}
 
 
 _INIT_KEYWORDS = frozenset(inspect.signature(Sheath.__init__).parameters) - {"self"}

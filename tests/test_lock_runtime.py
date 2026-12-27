@@ -146,13 +146,31 @@ def test_drift_report_names_host_additions_in_the_first_report(tmp_path):
     assert not any(m.startswith("not locked") for m in _sheath_events(run.events))
 
 
-def test_static_drift_is_folded_into_the_first_report_only(tmp_path):
-    d = _locked(tmp_path)
+def _edit_config(d: Path) -> None:
     toml = (d / "sheath.toml").read_text(encoding="utf-8")
-    (d / "sheath.toml").write_text(toml + "[limits]\ntool_loop_max_iterations = 7\n", encoding="utf-8")
+    (d / "sheath.toml").write_text(toml + "[limits]\ntool_loop_max_iterations = 7\n",
+                                   encoding="utf-8")
+
+
+def test_static_drift_is_in_every_conversations_report(tmp_path):
+    d = _locked(tmp_path)
+    _edit_config(d)
     run = _run(d, conversations=2)
-    assert len(run.warnings) == 1
-    assert "limits.tool_loop_max_iterations" in run.warnings[0]
+    assert len(run.warnings) == 2
+    assert all("limits.tool_loop_max_iterations" in w for w in run.warnings)
+    assert "not locked: client" in run.warnings[0]
+    assert "not locked" not in run.warnings[1]
+
+
+def test_static_drift_escalates_in_every_conversation(tmp_path):
+    d = _locked(tmp_path)
+    _edit_config(d)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", SheathDriftWarning)
+        sheath = Sheath.from_profile(d, client=RecordingChatClient([text("ok")]))
+        for _ in range(2):
+            with pytest.raises(SheathDriftWarning, match="tool_loop_max_iterations"):
+                sheath.solve("go")
 
 
 def test_warning_can_be_escalated(tmp_path):
@@ -275,6 +293,68 @@ def test_per_call_tools_not_drift(tmp_path):
     assert _drift(caught) == []
 
 
+def test_sheath_level_agent_instructions_not_drift(tmp_path):
+    d = _locked(tmp_path)
+    run = _run(d, agent_instructions="Host text.")
+    assert run.warnings == []
+    assert _sheath_events(run.events) == ["not locked: client, agent_instructions"]
+
+
+def test_per_call_agent_instructions_not_drift(tmp_path):
+    d = _locked(tmp_path)
+    events: list = []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sheath = Sheath.from_profile(d, client=RecordingChatClient([text("ok")]),
+                                     on_status=events.append)
+        for _ in range(2):
+            result = sheath.solve("go", agent_instructions="Host text.")
+            assert result.error is None
+    assert _drift(caught) == []
+    # Sheath-level names once per Sheath; a call's own in that conversation's line
+    assert _sheath_events(events) == ["not locked: client, agent_instructions",
+                                      "not locked: agent_instructions"]
+
+
+def test_per_conversation_overrides_named_on_aopen(tmp_path):
+    from sheath.behaviors import Behaviors
+
+    d = _locked(tmp_path)
+    events: list = []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sheath = Sheath.from_profile(d, client=RecordingChatClient([text("ok")]),
+                                     on_status=events.append)
+
+        async def main():
+            conv = await sheath.aopen("c", behaviors=Behaviors(todos=True), tools=[extra_tool])
+            assert (await conv.aask("go")).error is None
+            await sheath.aclose_sessions()
+
+        asyncio.run(main())
+    assert _drift(caught) == []
+    assert _sheath_events(events) == ["not locked: client, tools, behaviors"]
+
+
+def test_host_bundles_and_config_not_drift(tmp_path):
+    from sheath.config import SheathConfig
+
+    d = _locked(tmp_path)
+    run = _run(d, bundles=("files",), config=SheathConfig(tool_loop_max_iterations=3))
+    assert run.warnings == []
+    assert _sheath_events(run.events) == ["not locked: client, config, bundles"]
+
+
+def test_host_subagents_not_drift(tmp_path):
+    from sheath.subagents import SubagentSpec
+
+    d = _locked(tmp_path, files={"agents/helper.toml": HELPER})
+    run = _run(d, subagents={"other": SubagentSpec(description="Other", instructions="x")},
+               client_factory=lambda m: StubChatClient([text("r")]))
+    assert run.warnings == []
+    assert _sheath_events(run.events) == ["not locked: subagents, client, client_factory"]
+
+
 def test_not_locked_names_every_host_keyword(tmp_path):
     d = _locked(tmp_path)
     run = _run(d, client_factory=lambda m: StubChatClient([text("r")]),
@@ -344,6 +424,35 @@ def test_role_first_request_checked(tmp_path):
     assert _reports(run.events) == [report]
 
 
+def test_role_drift_escalated_raises_after_the_turn(tmp_path):
+    """Escalated, a role's drift stops that role before its request is sent, and is raised
+    from the run once the turn ends; the report never reaches a model."""
+    d = _locked(tmp_path, files={"agents/helper.toml": HELPER})
+    (d / "agents/helper.toml").write_text(
+        HELPER + '[instructions.override]\nsubagent = { append = "Report in a table." }\n',
+        encoding="utf-8")
+    results = tool_call("background_agents_get_task_results", {"task_id": 1}, "g1")
+    top = RecordingChatClient([_start("helper"), _wait(), results, text("ok")])
+    role_clients: list = []
+
+    def factory(model: str):
+        role_clients.append(RecordingChatClient([text("role done")]))
+        return role_clients[-1]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", SheathDriftWarning)
+        sheath = Sheath.from_profile(d, client=top, client_factory=factory)
+        with pytest.raises(SheathDriftWarning, match="in role helper"):
+            sheath.solve("go")
+    assert role_clients and all(c.requests == [] for c in role_clients)
+    sent = [m.text or "" for r in top.requests for m in r.messages]
+    sent += [str(getattr(c, "result", "")) for r in top.requests for m in r.messages
+             for c in m.contents]
+    assert len(top.requests) >= 4     # the turn went on past the failed task
+    assert not any(DRIFT_HEADER in t or "in role helper" in t for t in sent)
+    assert any("sub-agent stopped: profile drift (see the lock report)" in t for t in sent)
+
+
 def test_profile_python_tool_clean(tmp_path):
     files = {"tools/__init__.py": "",
              "tools/stats.py": 'def mean(xs: list[float]) -> float:\n    """Mean."""\n'
@@ -395,6 +504,63 @@ def test_input_tree_notice_is_not_drift(tmp_path):
 
         asyncio.run(main())
     assert _drift(caught) == []
+
+
+# --- AG-UI ---------------------------------------------------------------------------------------
+
+def _agui_input(thread: str) -> dict:
+    return {"threadId": thread, "runId": "r1", "state": {}, "context": [], "forwardedProps": {},
+            "messages": [{"id": "m1", "role": "user", "content": "hi"}],
+            "tools": [{"name": "show_chart", "description": "Show a chart in the UI.",
+                       "parameters": {"type": "object", "properties": {}}}]}
+
+
+def _agui(d, client, events, seen: list | None = None) -> list:
+    sheath = Sheath.from_profile(d, client=client, on_status=events.append)
+    seen = [] if seen is None else seen
+
+    async def main():
+        try:
+            async for event in sheath.agui_stream(_agui_input("t1")):
+                seen.append(event)
+        finally:
+            await sheath.aclose_sessions()
+
+    asyncio.run(main())
+    return seen
+
+
+def test_agui_frontend_tool_not_drift(tmp_path):
+    pytest.importorskip("agent_framework_ag_ui")
+    d = _locked(tmp_path)
+    client = RecordingChatClient([text("ok")])
+    events: list = []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _agui(d, client, events)
+    assert "show_chart" in client.requests[0].tools     # the frontend tool was sent
+    assert _drift(caught) == []
+    assert _reports(events) == []
+
+
+def test_agui_escalated_drift_ends_the_run_as_an_error(tmp_path):
+    """Escalated in an AG-UI run, the drift ends it as an error: the SheathDriftWarning is
+    raised out of ``agui_stream`` (an exception, not a RUN_ERROR event; the server's error
+    handling decides what the frontend sees), and the model is never called."""
+    pytest.importorskip("agent_framework_ag_ui")
+    d = _locked(tmp_path)
+    _edit_prompt(d)
+    client = RecordingChatClient([text("ok")])
+    events: list = []
+    seen: list = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", SheathDriftWarning)
+        with pytest.raises(SheathDriftWarning, match="instructions as sent changed"):
+            _agui(d, client, events, seen)
+    assert client.requests == []
+    assert len(_reports(events)) == 1
+    kinds = [str(getattr(e, "type", "")) for e in seen]
+    assert not any("RUN_FINISHED" in k or "RUN_ERROR" in k for k in kinds), kinds
 
 
 # --- safety -------------------------------------------------------------------------------------

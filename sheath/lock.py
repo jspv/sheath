@@ -57,8 +57,12 @@ class LockError(ValueError):
 class SheathDriftWarning(UserWarning):
     """A run differs from its profile's ``sheath.lock``. The run goes on; the message is the
     drift report. A host may escalate it (``warnings.simplefilter("error",
-    SheathDriftWarning)``): the drift then raises out of the run, which is aborted before the
-    drifted request reaches the model."""
+    SheathDriftWarning)``) to abort the run instead: the top agent's drift raises out of the
+    run before its request reaches the model; a sub-agent's stops that sub-agent before its
+    request is sent (its task fails with a short notice that holds no report text) and is
+    raised out of the run once the turn ends. Under Python's default filter an identical
+    report from the same place is shown once per process; the status event is given every
+    time."""
 
 
 @dataclass(frozen=True)

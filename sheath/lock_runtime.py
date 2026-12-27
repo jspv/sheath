@@ -9,18 +9,24 @@ compares it with the lock's entry. The middleware only reads the request: what i
 model is unchanged, whatever client sends it.
 
 Drift never stops a run. It is reported once per conversation (the top agent's report, with
-the static drift folded into the first conversation's), then at most once more per agent
-(a role when it first runs, the top agent's model snapshot once its first response arrives),
-each time through ``warnings.warn(report, SheathDriftWarning)`` and a status event
-(``tool="sheath"``, the report as its message). The status event comes first: a host that
-escalates ``SheathDriftWarning`` to an error gets the exception out of the run (which is
-aborted there, before the drifted request reaches the model), and its subscribers have
-still seen the report. Any other failure of the check is a one-line status event,
-``sheath: the lock check failed: <reason>``, and the run goes on.
+the static drift folded into it), then at most once more per agent (a role when it first
+runs, the top agent's model snapshot once its first response arrives), each time through
+``warnings.warn(report, SheathDriftWarning)`` and a status event (``tool="sheath"``, the
+report as its message). The status event comes first, so subscribers see the report even
+when a host has escalated ``SheathDriftWarning`` to an error. Escalated, drift aborts the
+run: the top agent's raises out of the run before its request reaches the model; a role's
+stops that role before its request is sent (its task fails with ``ROLE_STOPPED``, which
+holds no report text) and is raised out of the run once the turn ends. Any other failure of
+the check is a one-line status event, ``sheath: the lock check failed: <reason>``, and the
+run goes on.
 
-Host additions (the ``from_profile`` keywords the host supplied) are not locked: they are
-named once per ``Sheath`` in a ``not locked: ...`` line, and tools a host supplied are left
-out of the tool comparison.
+Host additions are not locked, and never reported as drift. The ``from_profile`` keywords
+the host supplied are named once per ``Sheath``, and a call's own overrides (``asolve``,
+``aopen``) in that conversation's report, in a ``not locked: ...`` line. What they replace is
+left out of the comparison: tools a host supplied (at build, per call or per run, such as
+AG-UI frontend tools), the instructions as sent when instructions, behaviors, overrides,
+bundles, config, spawn or sub-agents come from the host, and the built-in tools when one of
+those but the instructions does.
 """
 
 from __future__ import annotations
@@ -34,12 +40,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
-from agent_framework import ChatMiddleware
+from agent_framework import AgentMiddleware, ChatMiddleware
 
 from .lock import LOCK_FILE, DriftReport, Lock, SheathDriftWarning, compare, read_lock
 from .status import StatusEvent
 
-__all__ = ["DRIFT_HEADER", "FAILED", "LockCheck", "host_additions", "is_lock_notice"]
+__all__ = ["DRIFT_HEADER", "FAILED", "ROLE_STOPPED", "LockCheck", "host_additions",
+           "is_lock_notice"]
 
 DRIFT_HEADER = "sheath: this run differs from "
 FAILED = "sheath: the lock check failed: "
@@ -54,6 +61,15 @@ _LOCKED_OPTIONS = ("store",)
 _NAMED_BEFORE = ("tools", "subagents")
 _NAMED_AFTER = ("subagent_middleware", "client", "client_factory", "config", "bundles",
                 "agent_instructions", "behaviors", "prompt_overrides", "spawn")
+# Host values that replace what the top agent's instructions are rendered from; all but
+# agent_instructions also change its built-in tools. Only the last three reach the roles.
+_REPLACES_INSTRUCTIONS = frozenset({"agent_instructions", "behaviors", "prompt_overrides",
+                                    "spawn", "bundles", "config", "subagents"})
+_REPLACES_BUILTINS = _REPLACES_INSTRUCTIONS - {"agent_instructions"}
+_REPLACES_ROLES = frozenset({"bundles", "config", "spawn"})
+# What a role's task fails with when its drift was escalated: no report text, since a task's
+# error reaches the model that delegated it.
+ROLE_STOPPED = "sub-agent stopped: profile drift (see the lock report)"
 
 
 def is_lock_notice(event: StatusEvent) -> bool:
@@ -113,6 +129,7 @@ class LockCheck:
         self.not_locked = host_additions(host)
         self.tools_replaced = "tools" in host
         self.roles_replaced = "subagents" in host
+        self.replaced = frozenset(host) & _REPLACES_INSTRUCTIONS
         self.locked: Lock | None = None
         self.static: Lock | None = None
         self.static_drift: tuple[Any, ...] = ()
@@ -183,13 +200,19 @@ class LockCheck:
         finally:
             _SCOPE.set(prev)   # set, not reset: robust to a context switch, as bind_bus is
 
-    def attach(self, conv: Any, scope: _Scope, *, roles: bool = True) -> None:
-        """Watch ``conv``: its top agent, and (``roles``, unless the host replaced them) each
-        declared role. ``roles=False`` when the call replaced the sub-agents."""
+    def attach(self, conv: Any, scope: _Scope,
+               call: Mapping[str, Any] | None = None) -> None:
+        """Watch ``conv``: its top agent, and (unless the host replaced them) each declared
+        role. ``call`` holds the overrides the conversation was opened with (``asolve``'s or
+        ``aopen``'s keywords the caller gave, ``None`` ones left out)."""
         try:
-            roles = roles and not self.roles_replaced
-            state = _ConversationCheck(self, conv.session, scope, roles_checked=roles)
+            call = dict(call or {})
+            roles = "subagents" not in call and not self.roles_replaced
+            built = (getattr(conv.agent, "default_options", None) or {}).get("tools") or []
+            state = _ConversationCheck(self, conv, scope, roles_checked=roles, call=call,
+                                       built_ids={id(t) for t in built})
             _add_middleware(conv.agent, _FirstRequest(state, ""))
+            _add_middleware(conv.agent, _RunTools(state))
             if roles and self.locked is not None:
                 for name in self.profile.subagents:
                     node = conv.session.delegation.node(name)
@@ -215,6 +238,26 @@ def _add_middleware(agent: Any, middleware: Any) -> None:
     agent.middleware = [*(agent.middleware or []), middleware]
 
 
+class _RoleStopped(RuntimeError):
+    """A role's request not sent: its drift was escalated (raised later, from the run)."""
+
+
+class _RunTools(AgentMiddleware):
+    """Notes the tools the top agent's first run was given (``run(tools=...)``, as AG-UI
+    passes its frontend tools): those it was not built with are the host's."""
+
+    def __init__(self, state: _ConversationCheck) -> None:
+        self._state = state
+
+    async def process(self, context: Any, call_next: Any) -> None:
+        if not self._state.requested:
+            try:
+                self._state.note_run_tools(context.tools, (context.options or {}).get("tools"))
+            except Exception as e:  # noqa: BLE001
+                self._state.emit(_failure(e))
+        await call_next()
+
+
 class _FirstRequest(ChatMiddleware):
     """Hands the agent's first request of the conversation (and, for the top agent, its first
     response) to the check; every request goes on unchanged."""
@@ -228,7 +271,16 @@ class _FirstRequest(ChatMiddleware):
             await call_next()
             return
         self._seen = True
-        self._state.request(self._path, context)
+        if self._path == "":
+            self._state.requested = True
+            self._state.request(self._path, context)
+        else:
+            try:
+                self._state.request(self._path, context)
+            except SheathDriftWarning as e:
+                # Escalated: the role's request is not sent, and the turn raises it at its end.
+                self._state.defer(e)
+                raise _RoleStopped(ROLE_STOPPED) from None
         await call_next()
         if self._path == "":
             self._state.watch_response(context)
@@ -237,11 +289,30 @@ class _FirstRequest(ChatMiddleware):
 class _ConversationCheck:
     """The check of one conversation."""
 
-    def __init__(self, check: LockCheck, session: Any, scope: _Scope, *,
-                 roles_checked: bool) -> None:
-        self.check, self.session, self.scope = check, session, scope
+    def __init__(self, check: LockCheck, conv: Any, scope: _Scope, *, roles_checked: bool,
+                 call: Mapping[str, Any], built_ids: set[int]) -> None:
+        self.check, self.session, self.scope = check, conv.session, scope
+        self._deferred: list[BaseException] = conv._deferred_errors
         self.roles_checked = roles_checked
+        self.call_names = host_additions(call)
+        self.replaced = check.replaced | (frozenset(call) & _REPLACES_INSTRUCTIONS)
+        self._built_ids = built_ids
+        self._run_ids: set[int] = set()
+        self.requested = False         # the top agent's first request has been seen
         self._responded = False
+
+    def defer(self, error: BaseException) -> None:
+        """Raise ``error`` from the conversation's run once its turn ends (the first only)."""
+        if not self._deferred:
+            self._deferred.append(error)
+
+    def note_run_tools(self, *groups: Any) -> None:
+        for group in groups:
+            if group is None:
+                continue
+            for tool in group if isinstance(group, (list, tuple)) else [group]:
+                if id(tool) not in self._built_ids:
+                    self._run_ids.add(id(tool))
 
     # -- channels -------------------------------------------------------------------------------
     def emit(self, message: str) -> None:
@@ -284,6 +355,16 @@ class _ConversationCheck:
         if path == "" and check.tools_replaced:
             old_agent = dataclasses.replace(
                 old_agent, tools=tuple(t for t in old_agent.tools if t.source == "builtin"))
+        # What a host value replaced is the host's, not drift: leave it out of both sides.
+        replaced = self.replaced if path == "" else self.replaced & _REPLACES_ROLES
+        if replaced:
+            old_agent = dataclasses.replace(old_agent, instructions=None)
+            current_agent = dataclasses.replace(current_agent, instructions=None)
+        if replaced & (_REPLACES_BUILTINS if path == "" else _REPLACES_ROLES):
+            def own(agent: Any) -> Any:
+                return dataclasses.replace(agent, tools=tuple(
+                    t for t in agent.tools if t.source != "builtin"))
+            old_agent, current_agent = own(old_agent), own(current_agent)
         old_mcp, new_mcp = (self._mcp(locked), self._current_mcp()) if path == "" else ((), ())
         old = dataclasses.replace(locked, agents=(old_agent,), mcp=old_mcp, snapshots={})
         new = dataclasses.replace(static, capture="full", agents=(current_agent,),
@@ -291,9 +372,11 @@ class _ConversationCheck:
         found = compare(old, new)
         drifts = tuple(d for d in found.drifts if _per_run(d))
         not_locked: tuple[str, ...] = ()
-        if path == "" and check.take_first():
+        if path == "":
+            # The static drift in every conversation's report: each one runs on it.
             drifts = tuple(check.static_drift) + drifts
-            not_locked = check.not_locked
+            sheath_level = check.not_locked if check.take_first() else ()
+            not_locked = tuple(dict.fromkeys((*sheath_level, *self.call_names)))
         return DriftReport(drifts=drifts, context=found.context, not_checked=(),
                            not_locked=not_locked)
 
@@ -316,16 +399,19 @@ class _ConversationCheck:
         return _agent_lock(static_agent, sent, _roots(self.session.root))
 
     def _external(self) -> Callable[[Any], bool]:
-        """Whether a tool sent is one a host supplied: a function tool sheath wrapped (it
-        names its origin) or a function of a connected MCP server. The profile's own are
-        recognized before this is asked."""
+        """Whether a tool sent is one a host supplied: one the run was given that the agent
+        was not built with (AG-UI's frontend tools), a function tool sheath wrapped (it names
+        its origin) or a function of a connected MCP server. The profile's own are recognized
+        before this is asked; the tools the context providers add each run (delegation,
+        messaging, todos) are none of these, so they are compared as built-in."""
         from .session import _every_mcp_function
 
         mcp_ids = {id(f) for tool in getattr(self.session, "_mcp_connected", [])
                    for f in _every_mcp_function(tool, list(tool.functions))}
+        run_ids = self._run_ids    # given to this run, not built into the agent
 
         def external(tool: Any) -> bool:
-            return hasattr(tool, "sheath_origin") or id(tool) in mcp_ids
+            return hasattr(tool, "sheath_origin") or id(tool) in mcp_ids or id(tool) in run_ids
         return external
 
     def _skipped_servers(self) -> set[str]:

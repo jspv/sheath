@@ -47,6 +47,9 @@ class Conversation:
         self.last_activity = time.monotonic()
         self._lock = asyncio.Lock()
         self._closed = False
+        # Raised from the turn once it ends: an escalated lock drift of a sub-agent, which
+        # stopped that sub-agent's task (sheath.lock_runtime).
+        self._deferred_errors: list[BaseException] = []
 
     @classmethod
     async def acreate(cls, *, id: str, config: SheathConfig, client: Any,
@@ -119,8 +122,15 @@ class Conversation:
                 # Tasks belong to the turn: none keeps running once it ends.
                 await self.session.cancel_subagents()
             self.last_activity = time.monotonic()
+            self._raise_deferred()
             return Result(final_text=final_text, handles=dict(self.session.handles),
                           files=self.session.artifacts, session_dir=self.session.root, error=error)
+
+    def _raise_deferred(self) -> None:
+        if self._deferred_errors:
+            error = self._deferred_errors[0]
+            self._deferred_errors.clear()
+            raise error
 
     @property
     def busy(self) -> bool:
@@ -152,6 +162,7 @@ class Conversation:
                     await self.session.cancel_subagents()
                 finally:
                     self.last_activity = time.monotonic()
+            self._raise_deferred()   # the stream ran to its end
 
     @property
     def inputs(self) -> dict[str, "Handle"]:
