@@ -17,6 +17,7 @@ from .conversation import Conversation
 from .manager import SessionManager
 from .behaviors import Behaviors
 from .prompts import FRAGMENTS, Fragment, Override, PromptOverrides
+from .profiles import Profile, ProfileError, load_profile
 from .subagents import SpawnPolicy, SubagentSpec
 from .status import StatusBus, StatusEvent, report_progress
 from .tools.registry import build_tools
@@ -36,6 +37,7 @@ __all__ = [
     "ContainerSandbox",
     "Session", "SubagentSpec", "SpawnPolicy",
     "Behaviors", "PromptOverrides", "Override", "Fragment", "FRAGMENTS",
+    "Profile", "ProfileError", "load_profile",
     "Conversation", "SessionManager",
     "StatusBus", "StatusEvent", "report_progress",
     "build_tools",

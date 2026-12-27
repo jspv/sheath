@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
 import os
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ from .subagents import SpawnPolicy, SubagentSpec
 
 if TYPE_CHECKING:
     from .conversation import Conversation
+    from .profiles import Profile
 
 _StatusSink = Callable[[StatusEvent], None]
 
@@ -67,6 +69,17 @@ def _dotenv_value(name: str) -> str | None:
     from dotenv import dotenv_values
 
     return dotenv_values(".env").get(name)
+
+
+def _merge_agent_kwargs(base: Mapping[str, Any], override: Mapping[str, Any] | None
+                        ) -> dict[str, Any]:
+    """``override`` wins key by key; ``default_options`` merge one level down."""
+    merged = {**base, **(override or {})}
+    options = {**(base.get("default_options") or {}),
+               **((override or {}).get("default_options") or {})}
+    if options:
+        merged["default_options"] = options
+    return merged
 
 
 class Sheath:
@@ -130,12 +143,38 @@ class Sheath:
 
     def _merged_agent_kwargs(self, override: dict[str, Any] | None) -> dict[str, Any]:
         """Per-call ``agent_kwargs`` win key by key; ``default_options`` merge one level down."""
-        merged = {**self._agent_kwargs, **(override or {})}
-        options = {**(self._agent_kwargs.get("default_options") or {}),
-                   **((override or {}).get("default_options") or {})}
-        if options:
-            merged["default_options"] = options
-        return merged
+        return _merge_agent_kwargs(self._agent_kwargs, override)
+
+    @classmethod
+    def from_profile(cls, profile: Profile | str | os.PathLike, *,
+                     root_dir: str | os.PathLike | None = None, **kwargs: Any) -> Sheath:
+        """Build a Sheath from a profile folder (loaded with ``load_profile``) or a loaded
+        ``Profile``. This imports the tool and client-factory references the profile names.
+
+        ``root_dir`` sets ``config.root_dir``. Any ``Sheath(...)`` keyword in ``kwargs``
+        replaces the profile's value (the profile's is then never built), except
+        ``agent_kwargs``, which merges over the profile's key by key (``default_options`` one
+        level down). Raises ``ProfileError`` for a profile that cannot be loaded or built.
+        """
+        unknown = sorted(set(kwargs) - _INIT_KEYWORDS)
+        if unknown:
+            raise TypeError(f"Sheath.from_profile() got unexpected keyword arguments: "
+                            f"{', '.join(unknown)}")
+        from .profile_build import _build
+        from .profiles import Profile, load_profile
+
+        if not isinstance(profile, Profile):
+            profile = load_profile(profile)
+        built = _build(profile, skip=frozenset(kwargs) - {"agent_kwargs"})
+        merged = {**built, **kwargs}
+        agent_kwargs = _merge_agent_kwargs(built.get("agent_kwargs") or {},
+                                           kwargs.get("agent_kwargs"))
+        if agent_kwargs or "agent_kwargs" in kwargs:
+            merged["agent_kwargs"] = agent_kwargs
+        if root_dir is not None:
+            merged["config"] = dataclasses.replace(merged.get("config") or SheathConfig(),
+                                                   root_dir=Path(root_dir))
+        return cls(**merged)
 
     def _sessions(self):
         if self._manager is None:
@@ -257,6 +296,9 @@ class Sheath:
                                        agent_kwargs=agent_kwargs, subagents=subagents,
                                        spawn=spawn, behaviors=behaviors,
                                        prompt_overrides=prompt_overrides))
+
+
+_INIT_KEYWORDS = frozenset(inspect.signature(Sheath.__init__).parameters) - {"self"}
 
 
 def solve(problem: str, *, tools: list | None = None,

@@ -18,3 +18,12 @@ def write_profile(tmp_path: Path, toml: str, files: dict[str, str] | None = None
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
     return folder
+
+
+def fake_client_factory(model: str):
+    """A ``client_factory`` for profile tests: a ``StubChatClient`` tagged with its model."""
+    from sheath.testing import StubChatClient, text
+
+    client = StubChatClient([text("ok")])
+    client.built_for = model
+    return client
