@@ -22,7 +22,7 @@
 - **Scalars inside JSON:** NumPy numbers become JSON numbers. datetime uses `isoformat()`, Enum uses its value, and Decimal, UUID, Path and complex use `str()`. Bytes become base64 text.
 - **Dict keys:** non-string keys become `str(key)`. If two keys collide, that dict becomes `{"__pairs__": [[key, value], …]}` and the note says so.
 - **Anything else:** `to_dict()`, then a string `.text`, then `str()`. The note reads `stored as text from <TypeName>; may be incomplete`.
-- **Too deep (over 100 levels) or self-referencing:** the whole value falls back to bounded text: rendering containers stops at a fixed budget, so shared or cyclic references can't run away. If that fails too, the result is a readable error. Conversion has the same finite budget when `max_bytes` is `None`.
+- **Too deep (over 100 levels) or self-referencing:** the value stays JSON. A marker, `<circular reference>` or `<nested too deeply>`, replaces only the part that can't be written, and the note says `may be incomplete`. Each distinct object is converted once, so shared references can't run away; with no `max_bytes`, repeated references may add at most 1 GiB.
 
 **Limits**
 - **Over `max_spill_bytes` (breaking):** the model sees `Error: <tool> returned more than the <limit>-byte limit (max_spill_bytes). Ask for a smaller page or add a filter, then call it again.` The host gets a `Result.warnings` entry, a log warning and a status event. `Result.error` stays unset because the model may recover. `SpillLimitExceeded` is removed; `solve()` never surfaced it.
@@ -112,7 +112,7 @@ def test_json_values(obj, value):
   - `test_container_note_names_the_type`: the note contains `tuple`, `set` or `Series` for those inputs, and is `None` for dict, list and str.
   - `test_unknown_object_becomes_text`: kind `text`, with the exact note from Decisions.
 - [ ] **Step 3: Write failing hostile-input tests.** Each must finish within 5 seconds:
-  - `test_cycle_falls_back_to_text`: a list and a dict that contain themselves.
+  - `test_cycle_gets_a_marker`: a list and a dict that contain themselves stay JSON, with the marker in place and the other values intact.
   - `test_extreme_nesting`: a list nested 1,000,000 deep, built in a loop, gives text or raises `Unconvertible`; `RecursionError` never escapes.
   - `test_generator_stops_at_the_cap`: an endless generator of 1 MB strings with `max_bytes=5_000_000` raises `TooLarge` after at most 6 items.
   - `test_broken_objects`: if `to_dict()` raises, it falls through to `str()`; if everything raises, it gives `Unconvertible`.
