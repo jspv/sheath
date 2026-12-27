@@ -6,7 +6,7 @@ capture = "full"
 agent-framework-core = "1.29.0"
 agent-framework-openai = "1.19.1"
 python = "3.12.13"
-sheath = "0.5.0"
+sheath = "0.5.1"
 
 [config]
 "agent.bundles" = ["code", "files"]
@@ -126,8 +126,8 @@ name = "edit_file"
 source = "builtin"
 description = '''
 Replace the exact text `old` with `new` in a workspace file. `old` must occur
-        exactly once (include surrounding lines to make it unique) unless replace_all=True.
-        Returns the edited lines, numbered. Use write_file to create or rewrite a file.'''
+exactly once (include surrounding lines to make it unique) unless replace_all=True.
+Returns the edited lines, numbered. Use write_file to create or rewrite a file.'''
 parameters = '''
 {
  "properties": {
@@ -163,7 +163,7 @@ name = "inspect_handle"
 source = "builtin"
 description = '''
 Deeper look at a handle: up to `rows` (max 100) preview lines or head rows; for a
-        dataframe, stats=True adds per-column min/max/null_count.'''
+dataframe, stats=True adds per-column min/max/null_count.'''
 parameters = '''
 {
  "properties": {
@@ -223,7 +223,7 @@ name = "percent_change"
 source = "host:tools.stats:percent_change"
 description = '''
 The percent change from `old` to `new`, e.g. old=80, new=100 gives "+25.00%".
-    `old` must be a non-zero number.'''
+`old` must be a non-zero number.'''
 parameters = '''
 {
  "properties": {
@@ -249,9 +249,9 @@ name = "read_file"
 source = "builtin"
 description = '''
 Read up to `limit` lines from a file in the workspace, starting at 1-based line
-        `start_line` (the same numbering as `line` in search hits). line_numbers=True
-        prefixes each line with its number and a tab; leave it off when copying text for
-        edit_file.'''
+`start_line` (the same numbering as `line` in search hits). line_numbers=True
+prefixes each line with its number and a tab; leave it off when copying text for
+edit_file.'''
 parameters = '''
 {
  "properties": {
@@ -287,8 +287,8 @@ name = "run_python"
 source = "builtin"
 description = '''
 Run Python in the sandbox. Give `code` (inline) or `path` (a script file). Scripts
-        may use load(id)/save(id, obj)/emit(obj), and publish(path) when file delivery is
-        enabled. Returns stdout/result/error/new_handles/published.'''
+may use load(id)/save(id, obj)/emit(obj), and publish(path) when file delivery is
+enabled. Returns stdout/result/error/new_handles/published.'''
 parameters = '''
 {
  "properties": {
@@ -341,10 +341,10 @@ name = "search"
 source = "builtin"
 description = '''
 Search files under `path` for the regex `pattern`. output="hits" returns
-        file/line/col/text hits (`line` is 1-based); with `context` > 0 (max 10) each hit also
-        carries `before` and `after` neighbouring lines. output="files" returns just the
-        matching files and output="count" each file's matching-line count; `max_matches`
-        then caps the number of files.'''
+file/line/col/text hits (`line` is 1-based); with `context` > 0 (max 10) each hit also
+carries `before` and `after` neighbouring lines. output="files" returns just the
+matching files and output="count" each file's matching-line count; `max_matches`
+then caps the number of files.'''
 parameters = '''
 {
  "properties": {
@@ -445,8 +445,7 @@ source = "builtin"
 description = '''
 Mark one or more todo items as complete.
 
-            Each entry has an id (int) and a reason (string) describing how/why the item was completed.
-            '''
+Each entry has an id (int) and a reason (string) describing how/why the item was completed.'''
 parameters = '''
 {
  "$defs": {

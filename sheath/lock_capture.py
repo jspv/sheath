@@ -811,7 +811,10 @@ def _sent(request: Any, owned: list[tuple[str, Any]],
         if source == "builtin" and external is not None and external(t.tool):
             continue
         found.add(source)
-        tools.append(ToolLock(t.name, source, t.description, t.parameters))
+        # A framework-owned tool's docstring reads differently on 3.12 and 3.13; the lock
+        # records it as cleandoc leaves it, so it checks the same on both.
+        tools.append(ToolLock(t.name, source, inspect.cleandoc(t.description or ""),
+                              t.parameters))
     missing = sorted(plain - found)
     if missing:
         raise LockError(f"internal: {', '.join(missing)} not found among the tools sent")

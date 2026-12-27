@@ -11,6 +11,7 @@ strings, so prompts, tests and host UIs written against MAF's provider keep work
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import math
 from pathlib import Path
@@ -1325,6 +1326,17 @@ def _listing(nodes: list[AgentNode]) -> str:
     return "\n".join(lines)
 
 
+def _tool(**kw: Any) -> Callable[[Callable[..., Any]], Any]:
+    """``agent_framework.tool`` with the description normalised: one taken from the docstring
+    goes through ``inspect.cleandoc``, so it reads the same on every Python version (3.13
+    strips a docstring's indentation at compile time, 3.12 does not). A given one is kept."""
+    def decorate(fn: Callable[..., Any]) -> Any:
+        if "description" not in kw:
+            kw["description"] = inspect.cleandoc(fn.__doc__ or "")
+        return tool(**kw)(fn)
+    return decorate
+
+
 class DelegationProvider(ContextProvider):
     """Give one agent node the six ``background_agents_*`` tools, MAF's names and strings."""
 
@@ -1345,13 +1357,13 @@ class DelegationProvider(ContextProvider):
         # Tasks this run starts or continues belong to it (``session``): their notices come
         # here, and its end cancels them when ``node`` is a sub-agent.
 
-        @tool(name="background_agents_start_task", approval_mode="never_require")
+        @_tool(name="background_agents_start_task", approval_mode="never_require")
         def background_agents_start_task(agent_name: str, input: str, description: str) -> str:
             """Start a background task on a named agent. Returns a confirmation with the task ID."""
             return d.start_task(node, agent_name, input, description, origin=session)
 
 
-        @tool(name="background_agents_wait_for_first_completion", approval_mode="never_require")
+        @_tool(name="background_agents_wait_for_first_completion", approval_mode="never_require")
         async def background_agents_wait_for_first_completion(task_ids: list[int]) -> str:
             """Wait until the first of the specified tasks completes or the configured timeout expires.
 
@@ -1360,23 +1372,23 @@ class DelegationProvider(ContextProvider):
             """
             return await d.wait_first(node, task_ids, timeout_s=wait_s, session=session)
 
-        @tool(name="background_agents_get_task_results", approval_mode="never_require")
+        @_tool(name="background_agents_get_task_results", approval_mode="never_require")
         def background_agents_get_task_results(task_id: int) -> str:
             """Get the text output of a background task by its ID."""
             return d.results(node, task_id)
 
-        @tool(name="background_agents_get_all_tasks", approval_mode="never_require")
+        @_tool(name="background_agents_get_all_tasks", approval_mode="never_require")
         def background_agents_get_all_tasks() -> str:
             """List all background tasks with their IDs, statuses, agent names, and descriptions."""
             return d.all_tasks(node)
 
-        @tool(name="background_agents_continue_task", approval_mode="never_require")
+        @_tool(name="background_agents_continue_task", approval_mode="never_require")
         def background_agents_continue_task(task_id: int, text: str) -> str:
             """Send follow-up input to a completed or failed task to resume its work."""
             return d.continue_task(node, task_id, text, origin=session)
 
 
-        @tool(name="background_agents_clear_completed_task", approval_mode="never_require")
+        @_tool(name="background_agents_clear_completed_task", approval_mode="never_require")
         def background_agents_clear_completed_task(task_id: int) -> str:
             """Remove a completed or failed task and release its session to free memory."""
             return d.clear(node, task_id)
@@ -1384,7 +1396,7 @@ class DelegationProvider(ContextProvider):
         spawn_tools: list = []
         if node.can_spawn and d.policy is not None and node.limits.remaining_depth >= 1:
 
-            @tool(name="spawn_subagent", description=d.spawn_description(node),
+            @_tool(name="spawn_subagent", description=d.spawn_description(node),
                   approval_mode="never_require")
             async def spawn_subagent(
                 name: Annotated[str, Field(description="New sub-agent's name, unique in "
@@ -1473,7 +1485,7 @@ class MessagingProvider(ContextProvider):
                "You may message the agent that created you, unless it withdrew that, and the "
                "agents it permits; it can change that while you run.")
 
-        @tool(name="send_message", approval_mode="never_require", description=(
+        @_tool(name="send_message", approval_mode="never_require", description=(
             "Send a short message to another agent in this conversation, by name. "
             "Fire-and-forget: you carry on. The recipient sees it labelled with your name at its "
             "next model call (or at the start of its next task when it is idle); a reply, if "
@@ -1487,7 +1499,7 @@ class MessagingProvider(ContextProvider):
 
         max_s = self._wait_timeout_s
 
-        @tool(name="wait_for_message", approval_mode="never_require", description=(
+        @_tool(name="wait_for_message", approval_mode="never_require", description=(
             "Wait until another agent sends you a message, when your work depends on one you "
             "expect. Returns as soon as one arrives (it is in your next step), or after "
             f"timeout_s seconds (at most and by default {max_s}); you can call it again. To "
@@ -1503,7 +1515,7 @@ class MessagingProvider(ContextProvider):
         tools = [send_message]
         if node.can_spawn or d.reachable(node):
 
-            @tool(name="set_message_permissions", approval_mode="never_require", description=(
+            @_tool(name="set_message_permissions", approval_mode="never_require", description=(
                 "Change whom one of your own sub-agents may message with send_message. A "
                 "sub-agent may always message you unless you deny it; allow other agents by "
                 "name (only names you may message yourself; they need not exist yet), deny to "

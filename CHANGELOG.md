@@ -144,6 +144,9 @@ loop ends.
 ### Fixed
 - **Fix:** a run's error (`Result.error`) of a `Sheath` built from a profile has every secret
   the profile's MCP servers declare redacted, as the lock check's messages do.
+- **Fix:** tool descriptions are the same text on every Python version (3.13 strips docstring
+  indentation), so a lock written on one version checks clean on another; the descriptions sent
+  to the model on 3.12 lose their docstring indentation.
 
 ## 0.5.1 — 2026-12-27
 
