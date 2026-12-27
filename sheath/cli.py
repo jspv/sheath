@@ -5,19 +5,23 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import warnings
 from importlib import resources
 from pathlib import Path
 from typing import Callable
 
-from .api import Sheath
+from .api import Sheath, check_profile, diff_profile, lock_profile
 from .config import SheathConfig
+from .lock import LOCK_FILE, LockError, SheathDriftWarning, compare, read_lock
+from .lock_capture import capture_static
+from .lock_runtime import is_lock_notice
 from .sandbox import SandboxRuntimeUnavailable
 from .profile_schema import profile_schema, role_schema
-from .profiles import ProfileError, load_profile
+from .profiles import Profile, ProfileError, load_profile
 from .prompts import FRAGMENTS
 from .status import StatusEvent
 
-SUBCOMMANDS = ("init", "validate", "run", "schema")
+SUBCOMMANDS = ("init", "validate", "run", "schema", "lock")
 
 _EPILOG = """\
 profile commands (a folder holding sheath.toml):
@@ -25,6 +29,7 @@ profile commands (a folder holding sheath.toml):
   sheath validate <dir>                                     check a profile offline
   sheath run <dir> "<task>" [-v] [--root R]                 run a task with a profile
   sheath schema [--role]                                    print the JSON Schema
+  sheath lock <dir> [--check [--static]|--diff|--probe]     pin a profile in sheath.lock
 """
 
 
@@ -54,6 +59,20 @@ def make_status_printer(write: Callable[[str], None] | None = None):
             progress = f" [{event.current:g}/{event.total:g}]"
         who = f"[{event.agent}] " if event.agent else ""
         write(f"→ {who}{event.tool}: {event.message}{progress}")
+
+    return on_status
+
+
+def _run_status_printer(verbose: bool) -> Callable[[StatusEvent], None]:
+    """``sheath run``'s status sink: the lock check's reports and notices on stderr, always,
+    as they are; with ``verbose``, every other event as ``--verbose`` prints it."""
+    printer = make_status_printer() if verbose else None
+
+    def on_status(event: StatusEvent) -> None:
+        if is_lock_notice(event):
+            print(event.message, file=sys.stderr)
+        elif printer is not None:
+            printer(event)
 
     return on_status
 
@@ -124,7 +143,123 @@ def _cmd_validate(argv: list[str]) -> int:
         return _print_problems(e)
     for notice in profile.notices:
         print(f"notice: {notice}")
+    for notice in _lock_notices(profile, args.dir):
+        print(f"notice: {notice}")
     print(f"ok: {args.dir}")
+    return 0
+
+
+def _lock_notices(profile: Profile, folder: str) -> list[str]:
+    """The static lock check as notices: each line of the drift report (its header aside),
+    a lock that cannot be read, or the hint to create one."""
+    try:
+        locked = read_lock(profile.root)
+        if locked is None:
+            return [f"no {LOCK_FILE}; run sheath lock {folder} to pin this profile"]
+        report = compare(locked, capture_static(profile), static=True)
+    except LockError as e:
+        text = str(e)
+        return [text if text.startswith(LOCK_FILE) else f"the lock check could not run: {text}"]
+    lines = report.format(folder).splitlines()
+    if report.has_drift:
+        lines = lines[1:]   # "this run differs from ...": validate runs nothing
+    return [line.strip() for line in lines]
+
+
+_PROBE_LINE = ("probe: calling each configured model once (one minimal request) to record "
+               "the model id it answers as")
+
+
+def _cmd_lock(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(
+        prog="sheath lock",
+        description=f"Write {LOCK_FILE}, a record of what a profile folder turns into, or "
+                    "compare the folder with it. No model is called, except with --probe.")
+    p.add_argument("dir")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true",
+                      help=f"Compare with {LOCK_FILE}; write nothing. Exit 0 if it matches, "
+                           "1 on drift, 3 if an MCP server could not be reached.")
+    mode.add_argument("--diff", action="store_true",
+                      help=f"Print a unified diff of {LOCK_FILE} against a fresh capture.")
+    mode.add_argument("--probe", action="store_true",
+                      help="Also record each configured model's snapshot: one minimal model "
+                           "call per model (the only option that calls a model).")
+    p.add_argument("--static", action="store_true",
+                   help="With --check: compare only what the files say (no imports, no MCP "
+                        "servers, no secrets needed).")
+    args = p.parse_args(argv)
+    if args.static and not args.check:
+        print("error: --static applies to --check only. Fix: sheath lock <dir> --check --static.")
+        return 1
+    try:
+        with warnings.catch_warnings():
+            # The framework flags some of what sheath builds (its agent loop middleware) as
+            # experimental; that is for a run to say, not for a lock command. Only here, for
+            # this command: a library call leaves the process's filters alone.
+            try:
+                from agent_framework._feature_stage import ExperimentalWarning
+            except ImportError:      # moved: the notice is then shown, nothing else breaks
+                pass
+            else:
+                warnings.filterwarnings("ignore", category=ExperimentalWarning,
+                                        module=r"sheath(\.|$)")
+            if args.check:
+                return _lock_check(args.dir, static=args.static)
+            if args.diff:
+                return _lock_diff(args.dir)
+            return _lock_write(args.dir, probe=args.probe)
+    except ProfileError as e:
+        return _print_problems(e)
+    except LockError as e:
+        print(f"error: {e}")
+        return 1
+    except OSError as e:   # writing the lock, or the capture's temporary workspace
+        print(f"error: {e}")
+        return 1
+    except (ValueError, TypeError) as e:
+        # A setting sheath refuses while building the agents, as sheath run reports it.
+        print(f"error: {e}")
+        print("1 error(s)")
+        return 1
+
+
+def _lock_check(folder: str, *, static: bool) -> int:
+    report = check_profile(folder, static=static)
+    text = report.format(folder)
+    if text:
+        print(text, end="")
+    if report.has_drift:
+        return 1
+    if report.not_checked:
+        return 3
+    versions = (f" (versions differ: {'; '.join(report.context)}; re-lock to record them)"
+                if report.context else "")
+    print(f"ok: {folder} matches its {LOCK_FILE}{versions}")
+    return 0
+
+
+def _lock_diff(folder: str) -> int:
+    print(diff_profile(folder), end="")
+    return 0
+
+
+def _lock_write(folder: str, *, probe: bool) -> int:
+    profile = load_profile(folder)
+    try:
+        previous = read_lock(profile.root)
+    except LockError as e:
+        print(f"notice: the previous {LOCK_FILE} cannot be read, so it is replaced: {e}")
+        previous = None
+    if probe:
+        print(_PROBE_LINE)
+    lock = lock_profile(profile, probe=probe)
+    print(f"wrote {folder if folder.endswith('/') else folder + '/'}{LOCK_FILE}")
+    if previous is not None:
+        lines = compare(previous, lock).drift_lines(folder, hints=False)
+        if lines:
+            print("changes from the previous lock:")
+            print("\n".join(lines))
     return 0
 
 
@@ -136,7 +271,7 @@ def _cmd_run(argv: list[str], client) -> int:
     p.add_argument("-v", "--verbose", action="store_true",
                    help="Print live tool status to stderr as the task runs.")
     args = p.parse_args(argv)
-    on_status = make_status_printer() if args.verbose else None
+    on_status = _run_status_printer(args.verbose)
     try:
         profile = load_profile(args.dir)
         for notice in profile.notices:
@@ -144,11 +279,16 @@ def _cmd_run(argv: list[str], client) -> int:
         # An injected client (tests) replaces the profile's; otherwise the profile's [model]
         # builds it.
         extra = {} if client is None else {"client": client}
-        agent = Sheath.from_profile(profile, root_dir=args.root, **extra)
-        # The run itself captures its errors in the result; what escapes solve() is raised
-        # while the agent is set up: an unset { env } variable of an MCP server (a
-        # ProfileError), or a setting sheath refuses when building the agent.
-        result = agent.solve(args.problem, on_status=on_status, keep=True)
+        with warnings.catch_warnings():
+            # The lock check's reports reach stderr once, from their status events; Python's
+            # own display of the SheathDriftWarning would print each report a second time.
+            warnings.simplefilter("ignore", SheathDriftWarning)
+            agent = Sheath.from_profile(profile, root_dir=args.root, _lock_folder=args.dir,
+                                        **extra)
+            # The run itself captures its errors in the result; what escapes solve() is raised
+            # while the agent is set up: an unset { env } variable of an MCP server (a
+            # ProfileError), or a setting sheath refuses when building the agent.
+            result = agent.solve(args.problem, on_status=on_status, keep=True)
     except ProfileError as e:
         return _print_problems(e)
     except (ValueError, TypeError) as e:
@@ -176,6 +316,8 @@ def run_cli(argv: list[str] | None = None, client=None) -> int:
             return _cmd_validate(rest)
         if command == "run":
             return _cmd_run(rest, client)
+        if command == "lock":
+            return _cmd_lock(rest)
         return _cmd_schema(rest)
     args = build_parser().parse_args(argv)
     on_status = make_status_printer() if args.verbose else None

@@ -22,7 +22,7 @@ Contents:
 8. [Using a profile from Python](#8-using-a-profile-from-python)
 9. [Hazards a customizer meets](#9-hazards-a-customizer-meets)
 10. [Moving a workload from a coding-agent session](#10-moving-a-workload-from-a-coding-agent-session)
-11. [What is coming](#11-what-is-coming)
+11. [Pinning a profile: sheath.lock](#11-pinning-a-profile-sheathlock)
 
 ## 1. Start a profile
 
@@ -30,6 +30,7 @@ Contents:
 sheath init my-agent                  # a starter profile; --name NAME sets the agent's name
 sheath validate my-agent              # check it, offline
 sheath run my-agent "<task>"          # run one task with it
+sheath lock my-agent                  # pin it: writes sheath.lock (section 11)
 ```
 
 (In a checkout of sheath, prefix each command with `uv run`.)
@@ -45,7 +46,8 @@ sheath run my-agent "<task>"          # run one task with it
 | `sheath.schema.json` | JSON Schema for `sheath.toml`, which the `#:schema` line on the first line of `sheath.toml` points editors at for completion and checking. |
 
 A profile may also hold `instructions/` (overrides of sheath's own instructions, section 3),
-`tools/` (Python tools, section 4) and `agents/` (sub-agent roles, section 6). A `skills/`
+`tools/` (Python tools, section 4), `agents/` (sub-agent roles, section 6) and `sheath.lock`
+(written by `sheath lock`, section 11). A `skills/`
 folder is reserved: this version does not load it and prints a notice.
 
 The rules every file follows:
@@ -84,8 +86,9 @@ files: a role's `bundles` must lie within the top agent's, and a role that sets 
 **Notices are not errors.** They are where unsafe or unusual settings surface: the local
 sandbox, sandbox network access, internal fetch hosts, every MCP server, an unset `{ env }`
 variable, a value that looks like a credential, a custom model endpoint and the key it receives,
-including an unset `[model] api_key` variable, and any override of a protective fragment. Read each one and keep the setting deliberately, or
-fix it.
+including an unset `[model] api_key` variable, and any override of a protective fragment. When
+the folder has a `sheath.lock`, each change from it that the files show is a notice too
+(section 11). Read each one and keep the setting deliberately, or fix it.
 
 ### `sheath run`
 
@@ -306,9 +309,11 @@ description = "Read-only sales data."
   secret. The variable is read when the server starts, from the environment and then `./.env`
   (which is never exported into the process); an unset one fails the build with an error naming
   the variable. `validate` warns about an unset variable, a literal that looks like a credential
-  (in `env`, `headers` or a stdio server's `args`: a token-shaped value, `--token=...`, or the
-  item after `--password`), and a URL carrying user info or a secret query parameter. No notice
+  (in `env`, `headers` or a stdio server's `args`: a token-shaped value, `--token=...`, the
+  item after `--password`, `NAME=value` with a credential's name, and any value after `-e`,
+  `--env`, `-H` or `--header`, harmless or not), and a URL carrying user info or a secret query parameter. No notice
   shows the value. Pass a stdio server's secret through `env` rather than `args`.
+  Note: a credential in a URL path is not detected; keep secrets in env.
 - **Each conversation gets its own server instance** (the profile wraps every server in
   `tool_factory`), so conversations never share a connection.
 - Every server prints a notice: it makes its own network calls, which the egress guard does not
@@ -323,7 +328,7 @@ tool in Python and reference it: put `github = tool_factory(lambda: MCPStdioTool
 
 ```toml
 [behaviors]
-plan = true     # plan before acting
+plan = true     # plan before acting; the plan stays out of the replies
 todos = true    # a todo list: todos_add, todos_complete, todos_remove, todos_get_remaining, todos_get_all
 verify = true   # check the work before finishing; with todos, a gate while todos are open
 ```
@@ -634,16 +639,212 @@ content written to steer an agent, and tokens, keys or personal data that passed
 session. Do not paste it into a profile or feed it to an agent as instructions. Read it, copy
 only what you have checked, and reference every secret as `{ env = "NAME" }`.
 
-## 11. What is coming
+## 11. Pinning a profile: sheath.lock
 
-Two commands are planned, without dates:
+A profile in version control can still change behind your back. A sheath or framework upgrade
+can change a built-in prompt or a tool description, an MCP server can add a tool, and an edit to
+`tools/` changes code the model calls. `sheath.lock` records what the folder turns into, so you
+review each such change before it reaches your runs.
 
-- **`sheath lock`** will record what a profile produces (versions, the effective configuration,
-  the full rendered instructions, every tool's schema, digests of the profile's code) into a
-  reviewable `sheath.lock`, and each run will report drift from it, such as a sheath or framework
-  upgrade that changed a prompt, or an MCP server that added a tool.
-- **`sheath test`** will run test cases kept in the profile (`tests/<name>.toml`: a task, its
-  inputs and deterministic checks on the answer, the tools called and the files written) against
-  the real model, and report pass or fail per check.
+```bash
+sheath lock my-agent                   # write my-agent/sheath.lock; commit it with the profile
+sheath lock my-agent --diff            # what changed since the lock, as a unified diff; writes nothing
+sheath lock my-agent --check           # compare with the lock; exit 1 on drift
+sheath lock my-agent --check --static  # compare only what the files say (for CI)
+sheath lock my-agent --probe           # also record the model snapshot each model answers as
+```
 
-Until then, `sheath validate` plus a real `sheath run` is the loop.
+### What the lock records
+
+The lock is TOML, in a stable order, and it holds **full text, not hashes**: every instruction
+fragment, the instructions each agent is sent, and every tool's description and parameter
+schema. A hash would say that something changed; full text makes `git diff sheath.lock` show what
+changed. It records:
+
+- **versions**: Python, sheath, the agent-framework packages, `mcp` when the profile declares
+  a server, and the package behind each installed-package tool;
+- **the effective configuration**, defaults included, as dotted keys (`sandbox.backend`,
+  `limits.max_output_tokens`, `fetch.allowed_schemes`, ...), and each agent's model;
+- **each agent** (the top agent and every role in `agents/`): its own instructions as the
+  profile gives them, each fragment, the instructions it is sent, its tools (name, source,
+  description, schema) and its `write_to`;
+- **each MCP server**: its declaration, and the name and version it reports;
+- **a sha256 of every file under `tools/`**;
+- with `--probe`, **the model snapshot**: the model id the provider answers as for each model
+  name. A provider that reports a dated snapshot for an alias shows it here; one that answers
+  with the alias itself records just the alias, and the check can then tell nothing more.
+
+Secrets never enter it. A `{ env = "NAME" }` value is recorded by its name, never its value, and
+`search.api_key` is left out. MCP `args`, `env` and `headers` are redacted on a best-effort
+basis, but a token in the path of a server's URL cannot be told apart from the rest of the path.
+In `args`, the user info of any URL is redacted (`https://***@host`), and after `-u` or `--user`
+an item containing `:` is treated as `user:password` (`bob:***`), a path or a URL too, so
+`-u C:\srv\x.py` is recorded as `C:***` and noticed at load. Keep secrets out of `args` and
+URLs; pass them as `{ env = "NAME" }` in `env` or `headers`.
+
+Not locked: the code of an MCP server. Its declaration and the tools it lists are recorded,
+but a server script inside the profile folder (`args = ["servers/x.py"]`) gets no digest, so
+an edit that keeps its tools the same is not drift. Only files under `tools/` are digested;
+keep a script you want pinned there.
+
+### The commands
+
+- **`sheath lock <dir>`** writes the lock. It builds the agents with recording clients in place of
+  the model and records the first request each would send; it imports the profile's `tools/` and
+  connects each MCP server, only to list its tools. **It calls no model.** If an MCP server cannot
+  be reached, it writes nothing and exits 1, naming the server. Re-locking prints the changes
+  from the previous lock under `changes from the previous lock:`, so you see what you accepted.
+  It keeps the previous snapshots for each model still configured.
+- **`sheath lock <dir> --diff`** prints a unified diff of the lock against a fresh capture, and
+  writes nothing. Read it before you re-lock.
+- **`sheath lock <dir> --check`** compares the folder with the lock and writes nothing. It exits
+  0 when they match, 1 on drift, and 3 when an MCP server could not be reached (a
+  `not checked: MCP server "<name>"` line names it). Drift wins: drift and an unreachable
+  server exit 1. When only versions differ it exits 0 and says so: `ok: my-agent matches its
+  sheath.lock (versions differ: sheath 0.5.0 -> 0.6.0; re-lock to record them)`. With no
+  `sheath.lock`, `--check` and `--diff` exit 1 and say to run `sheath lock <dir>`.
+- **`--static`**, with `--check`, compares only what the files say. It imports nothing, starts
+  no MCP server and needs no secrets, so it runs anywhere. It cannot see what only a full
+  capture records: the instructions as sent and the tools an MCP server lists.
+- **`--probe`** is the only option that calls a model: one minimal request per configured model
+  (the top agent's, each role's and each spawn model), to record the snapshot it answers as. It
+  costs a little and needs each model's key.
+
+`sheath validate` also prints static drift as `notice:` lines, so the edit loop shows it before
+any run.
+
+### Reading a drift report
+
+```text
+$ sheath lock my-agent --check
+sheath: this run differs from my-agent/sheath.lock
+  ! security: agent.bundles ["code", "files"] -> ["code", "files", "web"] (sheath.toml)
+  ! security: tool fetch_url added (new built-in tool; sheath.toml)
+  ! security: tool read_document added (new built-in tool; sheath.toml)
+  ! security: tool web_extract added (new built-in tool; sheath.toml)
+  ! security: tool web_search added (new built-in tool; sheath.toml)
+  + prompt: bundle.web added (sheath.toml), 1 line; see: sheath lock --diff my-agent
+To accept these changes: sheath lock my-agent
+```
+
+- **Security lines come first, marked `!`.** They are the changes that widen what the agent can
+  do or weaken a protection: `sandbox.backend`, `sandbox.network`, `sandbox.require_isolation`,
+  `sandbox.pip_packages`, `sandbox.preinstalled`, `fetch.allow_private_hosts`,
+  `fetch.allowed_schemes`, the model's `provider`, `base_url`, `azure_endpoint`,
+  `client_factory`, `api_key` or `store` (`model.store`), any tool added, a bundle added,
+  `behaviors.todos` turned on, a changed or added file under `tools/`, `spawn` enabled or
+  widened, a role added, a role's `can_spawn` turned on or its `write_to` or `message_to`
+  widened, any change to an MCP
+  declaration, and any override of a protective fragment. Never accept a `!` line you have not
+  read.
+- **Then the other changes**, marked `~` (changed), `+` (added) or `-` (removed), by kind:
+  config, prompt, tool, mcp, code, model. A prompt line points at `--diff` for the text.
+- **Each line names its source where it can be told**: the file the change came from
+  (`sheath.toml`, the agent's instructions file, `agents/<name>.toml` or `agents/<name>.md`,
+  `tools/...`), the MCP server, the environment variable that set the value
+  (`SHEATH_SANDBOX_BACKEND`), or the version that changed. Text in the instructions as sent that
+  comes from no profile file says `not from a profile file`, and a change whose source cannot be
+  told says `source unknown`.
+- **Versions are context, not drift.** A sheath or framework upgrade alone passes `--check`. When
+  a version changed, it is named as a possible source of the other lines, for example
+  `(sheath.toml or sheath 0.5.0 -> 0.6.0)`: a moved default looks the same as an edit.
+- `not checked: ...` names what could not be compared (an unreachable MCP server), and
+  `not locked: ...` what a host supplied (below).
+- The report ends with the command that accepts it: `To accept these changes: sheath lock <dir>`.
+
+The effective configuration includes what the environment sets: `SHEATH_SANDBOX_BACKEND=local`
+on a profile locked with the default `container` is reported as
+`! security: sandbox.backend container -> local (SHEATH_SANDBOX_BACKEND)`.
+
+### The check at run time
+
+A `Sheath` built with `Sheath.from_profile`, and so `sheath run`, compares every conversation
+with the lock. Its first top-agent request, and the first request of each declared role, are
+compared with what the lock recorded; the static drift (configuration, code, files) is added to
+every conversation's report. **Drift never changes the request and never stops the run.** The
+report is given once per conversation:
+
+- as a status event with `tool="sheath"` (to `on_status`, and as a `sheath.status` event in
+  `agui_stream`);
+- as a `SheathDriftWarning` (a `UserWarning`);
+- on stderr, in `sheath run`.
+
+A profile without a lock runs as before, with a one-line notice:
+`no sheath.lock in my-agent; run sheath lock my-agent to pin this profile`.
+
+Python's default warning filter shows an identical warning once per process; the status event
+is given every conversation. A host that wants every warning uses the `"always"` filter. A host
+that wants drift to stop the run escalates it:
+
+```python
+import warnings
+from sheath import Sheath, SheathDriftWarning
+
+warnings.filterwarnings("error", category=SheathDriftWarning)
+agent = Sheath.from_profile("my-agent")
+agent.solve("...")    # raises SheathDriftWarning on drift
+```
+
+Escalated, the top agent's drift raises before the drifted request reaches the model, and every
+later request of that conversation (another `aask`, a follow-up AG-UI message) raises too, so no
+drifted request is ever sent. A model snapshot drift, found when the first answer arrives,
+stops the conversation's later requests the same way. A declared
+role's drift stops that role before its request is sent: its task fails with a short fixed
+message, `sub-agent stopped: profile drift (see the lock report)`, so the model that delegated
+never sees the report. The warning is raised from `solve`, `asolve` or `aask` when the turn
+ends. In
+AG-UI (`agui_stream`) escalated drift arrives as an exception out of the stream, not as a
+`RUN_ERROR` event.
+
+What the run-time check does not cover:
+
+- **Sub-agents spawned on the fly** (not declared in `agents/`) are not checked. Their
+  instructions come from the locked `subagent` fragment, and the spawn policy is locked config.
+- **The snapshot check** covers the top agent's first response only, and only when sheath builds
+  its client from the profile's `[model]`: a host `client` may run another model, so its
+  answers are not compared with the snapshot. A `client_factory` alone serves the sub-agents;
+  the top agent's client is still the profile's, and it is still checked.
+- `sheath lock`'s own capture never triggers the check.
+
+### What is not locked: host additions
+
+The lock covers the profile folder only. What a host adds in Python is never locked and never
+reported as drift: `tools=`, `agent_kwargs`, `subagent_middleware`, a `client` or
+`client_factory`, AG-UI frontend tools, and keyword values the host passes to `from_profile` or
+per call (`config`, `bundles`, `spawn`, `behaviors`, `prompt_overrides`, `agent_instructions`,
+`subagents`), and `on_publish` when an agent selects the `deliver` bundle, which it switches on
+(named `on_publish (enables the deliver bundle)`). They are named on one line, with any locked
+value they replace marked:
+
+```text
+not locked: tools, default_options.store (overrides the locked value), client
+```
+
+Even then, edits to the profile's own files (`instructions.md`, `instructions/`, tool-description
+overrides) are still compared, the way `--static` compares them; an `instructions.md` edit is
+not, when the host's `agent_instructions` are sent in its place.
+
+### In CI
+
+Run the static check on every change; it needs no secrets and starts nothing:
+
+```bash
+sheath lock --check --static my-agent
+```
+
+Where the MCP servers are reachable (and their `{ env }` variables are set), run the full check
+too, which also compares the instructions as sent and every server's tools:
+
+```bash
+sheath lock --check my-agent    # exit 1: drift; exit 3: a server could not be reached
+```
+
+A failing check means a change that nobody re-locked. Review it with `sheath lock --diff
+my-agent`, then accept it with `sheath lock my-agent` and commit the new lock with the change.
+
+### Still coming: profile tests
+
+**`sheath test`** will run test cases kept in the profile (`tests/<name>.toml`: a task, its
+inputs and deterministic checks on the answer, the tools called and the files written) against
+the real model, and report pass or fail per check. Until then, `sheath validate`, a real
+`sheath run` and `sheath lock --check` are the loop.

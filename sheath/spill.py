@@ -133,17 +133,20 @@ def spill_tool(session: Session, fn: Callable) -> FunctionTool:
     """A FunctionTool whose return is spilled. A plain callable is wrapped under its own name
     and docstring. An agent-framework ``FunctionTool`` is copied with its name, description,
     schema and function kept; the copy's parser spills (after the tool's own parser, when it
-    has one, turns the return into text). The original is left untouched, and the copy's
-    ``sheath_origin`` names it."""
+    has one, turns the return into text). The original is left untouched. Either way the
+    result's ``sheath_origin`` names what it was made from (the callable, or the original
+    tool), so a tool a caller supplied can be told apart from a built-in one."""
     if isinstance(fn, FunctionTool):
         return _spilling_copy(session, fn)
     name = getattr(fn, "__name__", "tool")
-    return FunctionTool(
+    out = FunctionTool(
         func=fn,
         name=name,
         description=(fn.__doc__ or "").strip(),
         result_parser=make_spill_parser(session, name),
     )
+    out.sheath_origin = fn
+    return out
 
 
 def _spilling_copy(session: Session, tool: FunctionTool) -> FunctionTool:

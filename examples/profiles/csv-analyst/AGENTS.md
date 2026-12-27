@@ -15,6 +15,9 @@ This folder defines one sheath agent. It is meant to be edited by a person or a 
   change; `--export-instructions` refuses a non-empty folder.
 - `agents/*.toml`: role files for sub-agents (`prompt = "..."` names the role's prompt file).
 - `tools/`: Python tools named in `[tools] python`.
+- `sheath.lock`: what this folder turns into (versions, configuration, full instructions, tool
+  schemas, code digests). Written by `sheath lock`; never edit it by hand. Commit it with the
+  change that it accepts.
 - `.sheath/`: runtime state (run workspaces, handle manifests). Unless you pass
   `--root`, `sheath run` keeps its workspace in `.sheath/runs/run-XXXXXXXX` under the current
   directory (not this folder) and prints the path as `[session: ...]`. This folder's
@@ -31,11 +34,20 @@ This folder defines one sheath agent. It is meant to be edited by a person or a 
    key, `OPENAI_API_KEY` (or the variable `[model] api_key` names), in the environment or in
    `./.env`, and a container runtime unless the profile opts into the local sandbox (which adds
    a notice).
+   Once the folder has a `sheath.lock`, a run whose profile differs from it prints a drift
+   report on stderr; while you are editing, that is expected.
 4. Read the answer and the kept workspace printed as `[session: ...]`.
-5. Iterate.
+5. Iterate until the answer is right.
+6. `sheath lock --diff <dir>` shows what the edits change in `sheath.lock`. Show it to the person
+   who owns the profile, and list every `!` (security) line from `sheath lock --check <dir>`.
+   (A new profile has no lock yet; go to step 7.)
+7. `sheath lock <dir>` accepts the changes once they agree. It prints what changed from the
+   previous lock; commit the new lock with the edit.
 
 ## Rules
 
+- Never accept security drift silently. A line marked `!` in a drift report widens what the
+  agent can do or weakens a protection; say so, and which line, before running `sheath lock`.
 - Notices are not errors. Read each `notice:` line and keep it deliberately or fix it; this is
   where unsafe settings surface (local sandbox, sandbox network, protective-fragment overrides,
   MCP servers, Python tools from outside `tools/`, custom endpoints).

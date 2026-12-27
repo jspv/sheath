@@ -6,7 +6,7 @@ import asyncio
 import dataclasses
 import inspect
 import os
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from collections.abc import Mapping
@@ -133,6 +133,10 @@ class Sheath:
         self._bundles = bundles
         self._on_status = on_status
         self._manager = None
+        self._lock_check: Any = None   # a LockCheck when built by from_profile
+        # A profile-built Sheath's redaction of the secrets its MCP servers declare, applied
+        # to a run's error text (Result.error).
+        self._redact: Callable[[str], str] | None = None
 
     def _make_client(self):
         if self._client is not None:
@@ -154,7 +158,8 @@ class Sheath:
 
     @classmethod
     def from_profile(cls, profile: Profile | str | os.PathLike, *,
-                     root_dir: str | os.PathLike | None = None, **kwargs: Any) -> Sheath:
+                     root_dir: str | os.PathLike | None = None, _lock_check: bool = True,
+                     _lock_folder: str | None = None, **kwargs: Any) -> Sheath:
         """Build a Sheath from a profile folder (loaded with ``load_profile``) or a loaded
         ``Profile``. This imports the tool and client-factory references the profile names.
 
@@ -171,6 +176,17 @@ class Sheath:
         Profile tools are trusted host code: every reference is imported in this process, and
         any callable it names becomes a tool the model can call, running outside the sandbox.
         Build only from profiles whose code you would run yourself.
+
+        Each conversation is checked against the profile's ``sheath.lock`` (see
+        ``sheath.lock_runtime``): drift is reported once per conversation as a
+        ``SheathDriftWarning`` and a status event (``tool="sheath"``), and the run goes on.
+        A host that escalates the warning to an error (``warnings.simplefilter("error",
+        SheathDriftWarning)``) aborts the run instead: drift of the top agent raises before its
+        request reaches the model; drift of a sub-agent stops that sub-agent unsent and is
+        raised once the turn ends. The keywords given here, and a call's own overrides, are
+        not locked and never drift: they are named in a ``not locked: ...`` line and what they
+        replace is left out of the comparison. ``_lock_check=False`` (the lock capture's) turns the check off;
+        ``_lock_folder`` is the folder as the reports name it (default: as given).
         """
         unknown = sorted(set(kwargs) - _INIT_KEYWORDS)
         if unknown:
@@ -181,9 +197,17 @@ class Sheath:
         from .profile_build import _build
         from .profiles import Profile, load_profile
 
+        folder = _lock_folder
         if not isinstance(profile, Profile):
+            folder = folder or os.fspath(profile)
             profile = load_profile(profile)
         built = _build(profile, skip=frozenset(kwargs) - {"agent_kwargs"})
+        check = None
+        if _lock_check:
+            from .lock_runtime import LockCheck
+
+            check = LockCheck(profile, folder or str(profile.root), kwargs)
+            built = check.tag(built)
         merged = {**built, **kwargs}
         agent_kwargs = _merge_agent_kwargs(built.get("agent_kwargs") or {},
                                            kwargs.get("agent_kwargs"))
@@ -192,7 +216,10 @@ class Sheath:
         if root_dir is not None:
             merged["config"] = dataclasses.replace(merged.get("config") or SheathConfig(),
                                                    root_dir=Path(root_dir))
-        return cls(**merged)
+        sheath = cls(**merged)
+        sheath._lock_check = check
+        sheath._redact = _declared_redactor(profile)
+        return sheath
 
     def _sessions(self):
         if self._manager is None:
@@ -260,7 +287,36 @@ class Sheath:
 
         check_behavior_types(behaviors, prompt_overrides)
         sink = on_status if on_status is not None else self._on_status
-        conv = await Conversation.acreate(
+        check = self._lock_check
+        with check.scope() if check is not None else nullcontext() as scope:
+            conv = await Conversation.acreate(**self._oneshot_kwargs(
+                tools, keep=keep, agent_instructions=agent_instructions,
+                agent_kwargs=agent_kwargs, subagents=subagents, spawn=spawn,
+                behaviors=behaviors, prompt_overrides=prompt_overrides))
+        conv.redact = self._redact
+        if sink is not None:
+            conv.session.subscribe(sink)
+        if check is not None:
+            check.attach(conv, scope, _given(
+                tools=tools, agent_instructions=agent_instructions, agent_kwargs=agent_kwargs,
+                subagents=subagents, spawn=spawn, behaviors=behaviors,
+                prompt_overrides=prompt_overrides))
+        try:
+            return await conv.aask(problem)
+        finally:
+            await conv.aclose()
+
+    def _oneshot_kwargs(self, tools: list | None = None, *, keep: bool = False,
+                        agent_instructions: str | None = None,
+                        agent_kwargs: dict[str, Any] | None = None,
+                        subagents: Mapping[str, SubagentSpec] | None = None,
+                        spawn: SpawnPolicy | None = None,
+                        behaviors: Behaviors | None = None,
+                        prompt_overrides: PromptOverrides | None = None) -> dict[str, Any]:
+        """The ``Conversation.acreate`` keywords of a one-shot: per-call values over this
+        Sheath's. Builds the client and expands tool factories (an MCP server is built, not
+        connected). Shared by ``asolve`` and the lock capture, so both build the same agent."""
+        return dict(
             id="oneshot", config=self.config, client=self._make_client(),
             tools=expand_tools(self._tools) + expand_tools(tools),
             bundles=self._bundles, reap_on_close=not keep,
@@ -275,12 +331,6 @@ class Sheath:
                               else self._prompt_overrides),
             client_factory=self._subagent_client_factory(),
             subagent_middleware=self._subagent_middleware)
-        if sink is not None:
-            conv.session.subscribe(sink)
-        try:
-            return await conv.aask(problem)
-        finally:
-            await conv.aclose()
 
     async def agui_stream(self, input_data: dict, *, tools: list | None = None,
                           **agui_kwargs: Any) -> AsyncIterator[Any]:
@@ -289,6 +339,10 @@ class Sheath:
         The workspace (handles, sandbox files) persists across turns; conversation history stays
         with the official AG-UI wrapper (CopilotKit replays ``messages``). The thread's workspace
         is reaped only by ``close``/TTL, never at end-of-request. Requires the ``agui`` extra.
+
+        For a ``Sheath`` built with ``from_profile``, lock drift a host escalated to an error
+        arrives as a ``SheathDriftWarning`` raised out of this stream (not a ``RUN_ERROR``
+        event), on that request and on every later one of the thread.
         """
         thread_id = input_data.get("threadId") or input_data.get("thread_id")
         if not thread_id:
@@ -316,6 +370,22 @@ class Sheath:
                                        prompt_overrides=prompt_overrides))
 
 
+def _declared_redactor(profile: Profile) -> Callable[[str], str] | None:
+    """``text`` with every secret ``profile``'s MCP servers declare redacted; ``None`` for a
+    profile that declares none."""
+    from .lock_capture import declared_servers, redact_declared
+
+    servers = declared_servers(profile)
+    if not servers:
+        return None
+    return lambda text: redact_declared(text, servers)
+
+
+def _given(**kwargs: Any) -> dict[str, Any]:
+    """The keywords a caller gave (``None`` is "not given")."""
+    return {k: v for k, v in kwargs.items() if v is not None}
+
+
 _INIT_KEYWORDS = frozenset(inspect.signature(Sheath.__init__).parameters) - {"self"}
 # The keywords for which ``Sheath(...)`` reads ``None`` as "use the default".
 _NONE_DEFAULT_KEYWORDS = frozenset(
@@ -339,3 +409,122 @@ def solve(problem: str, *, tools: list | None = None,
                   subagents=subagents, spawn=spawn, behaviors=behaviors,
                   prompt_overrides=prompt_overrides, client_factory=client_factory,
                   subagent_middleware=subagent_middleware).solve(problem, keep=keep)
+
+
+# --- the profile lock -------------------------------------------------------------------------
+
+if TYPE_CHECKING:
+    from .lock import DriftReport, Lock, LockError
+
+
+def _load(path: Profile | str | os.PathLike) -> tuple[Profile, str]:
+    """The profile at ``path`` (or ``path`` itself, loaded) and the folder as messages name it."""
+    from .profiles import Profile, load_profile
+
+    if isinstance(path, Profile):
+        return path, str(path.root)
+    return load_profile(path), os.fspath(path)
+
+
+def _missing_lock_error(folder: str) -> LockError:
+    """The ``LockError`` for a profile folder with no ``sheath.lock``."""
+    from .lock import LOCK_FILE, LockError
+
+    return LockError(f"no {LOCK_FILE} in {folder}; run sheath lock {folder} to create it")
+
+
+def lock_profile(path: Profile | str | os.PathLike, *, probe: bool = False) -> Lock:
+    """Capture the profile folder at ``path`` (or a loaded ``Profile``) in full and write its
+    ``sheath.lock``; return the lock written. The capture builds the agents with recording
+    clients and connects the MCP servers to list their tools; no model is called. With
+    ``probe=True``, one minimal call per configured model records the model ids it answers as
+    (``snapshots``): the only path that calls a model. Without it, the previous lock's
+    snapshots are kept for each model still configured (none if it cannot be read).
+
+    Raises ``ProfileError`` for a profile that cannot be loaded or built, and ``LockError``
+    (naming the server) when an MCP server cannot be connected; nothing is written then."""
+    from .lock import LockError, read_lock, write_lock
+    from .lock_capture import capture_full, probe_models
+
+    profile, _ = _load(path)
+    kept: dict[str, str] = {}
+    if not probe:
+        try:
+            previous = read_lock(profile.root)
+        except LockError:
+            previous = None
+        kept = _kept_snapshots(profile, previous)
+
+    async def capture() -> Lock:
+        lock = await capture_full(profile)
+        snapshots = await probe_models(profile) if probe else kept
+        return dataclasses.replace(lock, snapshots=snapshots)
+
+    lock = asyncio.run(capture())
+    write_lock(profile.root, lock)
+    return lock
+
+
+def check_profile(path: Profile | str | os.PathLike, *, static: bool = False) -> DriftReport:
+    """Compare the profile folder at ``path`` (or a loaded ``Profile``) with its
+    ``sheath.lock``, writing nothing. The full check builds the agents as ``lock_profile``
+    does (no model call); an MCP server that cannot be connected is left out of both sides
+    and listed in ``not_checked`` (its declaration is still compared). With ``static=True``
+    only what the files say is compared: nothing is imported, started or connected.
+
+    Raises ``LockError`` when there is no lock, or it cannot be read; ``ProfileError`` for a
+    profile that cannot be loaded or built."""
+    from .lock import compare, read_lock
+    from .lock_capture import capture_reachable, capture_static
+
+    profile, folder = _load(path)
+    locked = read_lock(profile.root)
+    if locked is None:
+        raise _missing_lock_error(folder)
+    if static:
+        return compare(locked, capture_static(profile), static=True)
+    current, unreachable = asyncio.run(capture_reachable(profile))
+    report = compare(_without_servers(locked, unreachable), current)
+    return dataclasses.replace(report,
+                               not_checked=tuple(f'MCP server "{n}"' for n in unreachable))
+
+
+def diff_profile(path: Profile | str | os.PathLike) -> str:
+    """A unified diff of the profile folder's ``sheath.lock`` against what ``sheath lock``
+    would write now (a fresh full capture, with the snapshots it keeps; ``""`` when they
+    match); writes nothing, calls no model. Raises ``LockError`` when there is no lock, it
+    cannot be read, or an MCP server cannot be connected; ``ProfileError`` for a profile that
+    cannot be loaded or built."""
+    from .lock import diff, read_lock
+    from .lock_capture import capture_full
+
+    profile, folder = _load(path)
+    locked = read_lock(profile.root)
+    if locked is None:
+        raise _missing_lock_error(folder)
+    current = asyncio.run(capture_full(profile))
+    current = dataclasses.replace(current, snapshots=_kept_snapshots(profile, locked))
+    return diff(locked, current)
+
+
+def _kept_snapshots(profile: Profile, previous: Lock | None) -> dict[str, str]:
+    """The snapshots a re-lock without ``--probe`` keeps from ``previous``: those of each
+    model the profile still configures."""
+    if previous is None:
+        return {}
+    from .lock_capture import configured_models
+
+    models = configured_models(profile)
+    return {m: s for m, s in previous.snapshots.items() if m in models}
+
+
+def _without_servers(lock: Lock, names: tuple[str, ...]) -> Lock:
+    """``lock`` without the tools and ``[[mcp]]`` entries of the MCP servers ``names``."""
+    if not names:
+        return lock
+    sources = {f"mcp:{n}" for n in names}
+    agents = tuple(dataclasses.replace(a, tools=tuple(t for t in a.tools
+                                                      if t.source not in sources))
+                   for a in lock.agents)
+    return dataclasses.replace(lock, agents=agents,
+                               mcp=tuple(m for m in lock.mcp if m.name not in names))

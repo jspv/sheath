@@ -326,6 +326,11 @@ def test_http_server_notice_does_not_claim_a_host_program(tmp_path):
     ([SECRET], 0),
     (["serve", "ghp_abcdefghijklmnop"], 1),
     (["--password", "hunter2"], 1),
+    (["run", "-e", "GITHUB_TOKEN=shortsecret1", "img"], 2),
+    (["--header", "Authorization: Bearer hdrsecret2"], 1),
+    (["-H", "X-Custom: hdrsecret2"], 1),
+    (["serve", "Authorization: Bearer hdrsecret2"], 1),
+    (["-c", "API_KEY=inlinesecret3 srv"], 1),
 ])
 def test_stdio_args_credentials_are_noticed(tmp_path, args, index):
     p = _load(tmp_path, '[mcp.s]\ncommand = "uv"\nargs = ' + json.dumps(args) + "\n")
@@ -333,8 +338,57 @@ def test_stdio_args_credentials_are_noticed(tmp_path, args, index):
     assert [n.key for n in found] == [f"mcp.s.args[{index}]"]
     assert "credential" in found[0].message and "env" in found[0].fix
     text = _text(p.notices)
-    for value in (SECRET, "ghp_abcdefghijklmnop", "hunter2"):
+    for value in (SECRET, "ghp_abcdefghijklmnop", "hunter2", "shortsecret1", "hdrsecret2",
+                  "inlinesecret3"):
         assert value not in text
+
+
+def test_plain_args_are_quiet(tmp_path):
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uvx"\nargs = ["-c", "LEVEL=3 srv", "Accept: text/plain", '
+                        '"--port", "8080", "-v", "-p", "8080:80"]\n')
+    assert not [n for n in p.notices if n.key.startswith("mcp.s.args")]
+
+
+def test_env_and_header_flag_values_are_redacted_whatever_the_name(tmp_path):
+    """A deliberate trade: a harmless value after -e or -H is noticed too, so none leaks."""
+    from sheath.profile_tools import _redacted_args
+
+    args = ["-e", "MODE=fast", "-H", "Accept: json", "-eLEVEL=3", "-HAccept: json"]
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uvx"\nargs = ' + json.dumps(args) + "\n")
+    assert [n.key for n in p.notices if n.key.startswith("mcp.s.args")] == [
+        "mcp.s.args[1]", "mcp.s.args[3]", "mcp.s.args[4]", "mcp.s.args[5]"]
+    assert _redacted_args(args) == ["-e", "MODE=***", "-H", "Accept: ***", "-eLEVEL=***",
+                                    "-HAccept: ***"]
+
+
+def test_redacted_args_keep_the_rest_of_the_item():
+    from sheath.profile_tools import _credential_args, _redacted_args
+
+    args = ["run", "-e", "GITHUB_TOKEN=shortsecret1", "--header", "Authorization: Bearer x",
+            "-c", "API_KEY=inlinesecret3 srv", "--token=abc", "--password", "pw", SECRET, "img"]
+    assert _redacted_args(args) == [
+        "run", "-e", "GITHUB_TOKEN=***", "--header", "Authorization: ***",
+        "-c", "API_KEY=*** srv", "--token=***", "--password", "***", "***", "img"]
+    assert _credential_args(args) == [2, 4, 6, 7, 9, 10]
+    assert _redacted_args(["--env=API_KEY=x", "-H", "Bearer x", "--header", "Bearer y",
+                           "--header=Authorization: Bearer z", "-eGITHUB_TOKEN=w",
+                           "-HX-Api-Key:v", "-c", 'TOKEN="a b" srv', "--api-key", "k",
+                           "-e", "MODE=fast", "--port", "8080"]) == [
+        "--env=API_KEY=***", "-H", "***", "--header", "***",
+        "--header=Authorization: ***", "-eGITHUB_TOKEN=***",
+        "-HX-Api-Key: ***", "-c", "TOKEN=*** srv", "--api-key", "***",
+        "-e", "MODE=***", "--port", "8080"]
+    # An item shlex cannot parse: everything after a credential's "=" goes.
+    assert _redacted_args(['TOKEN="a b']) == ["TOKEN=***"]
+    assert _redacted_args(['x TOKEN="a b c']) == ["x TOKEN=***"]
+    padded = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0NTY3ODk=="   # base64, ends in "=="
+    assert _redacted_args(["serve", padded, "--x=sk-abc"]) == ["serve", "***", "--x=***"]
+
+
+def test_url_fragment_credentials_are_noticed(tmp_path):
+    p = _load(tmp_path, '[mcp.s]\nurl = "https://mcp.example/sse#token=fragsecret5"\n')
+    assert [n for n in p.notices if n.key == "mcp.s.url"]
+    assert "fragsecret5" not in _text(p.notices)
 
 
 def test_plain_stdio_args_are_quiet(tmp_path):
@@ -374,3 +428,213 @@ def test_dotenv_names_agree_with_the_build_reader(tmp_path, monkeypatch):
     assert unset == {n for n in names if read(n) is None}
     for value in ("zq-val", "still the value"):
         assert value not in _text(p.notices)
+
+
+# --- final-review redaction gaps ----------------------------------------------------------------
+
+@pytest.mark.parametrize("url, secret", [
+    ("https://fn.example/api/mcp?code=fnkeysecret1", "fnkeysecret1"),          # Azure Functions
+    ("https://mcp.example/x?key=AIzaSyA1234567890abcdefgh", "AIzaSyA1234567890abcdefgh"),
+    ("https://store.example/mcp?sv=2024&sig=sigsecret3%3D", "sigsecret3"),     # Azure SAS
+    ("https://mcp.example/x?Signature=sigsecret4", "sigsecret4"),
+    ("https://mcp.example/x?state=" + "Ab1" * 12, "Ab1" * 12),               # token-shaped
+    ("https://mcp.example/x?q=sk-valuesecret6", "sk-valuesecret6"),            # a key's prefix
+])
+def test_url_query_secrets_by_name_or_shape_are_noticed_and_redacted(tmp_path, url, secret):
+    from sheath.lock_capture import _redact_url, capture_static
+
+    p = _load(tmp_path, f'[mcp.s]\nurl = "{url}"\n')
+    assert [n for n in p.notices if n.key == "mcp.s.url"]
+    assert secret not in _text(p.notices)
+    assert secret not in _redact_url(url)
+    assert secret not in capture_static(p).config["mcp.s.url"]
+
+
+def test_plain_url_query_values_are_kept():
+    from sheath.lock_capture import _redact_url
+
+    url = "https://mcp.example/x?page=2&author=bob&lang=en"
+    assert _redact_url(url) == url
+
+
+@pytest.mark.parametrize("args, expected", [
+    # mixed-case flags
+    (["--Env", "MODE=x"], ["--Env", "MODE=***"]),
+    (["--ENV=MODE=x"], ["--ENV=MODE=***"]),
+    (["--Header", "Accept: x"], ["--Header", "Accept: ***"]),
+    # flags inside one item, split as a shell would
+    (["-c", "curl -H 'Authorization: Bearer x1secret'"],
+     ["-c", "curl -H 'Authorization: ***'"]),
+    (["-c", "run -e MODE=x2secret img"], ["-c", "run -e MODE=*** img"]),
+    (["-c", "srv --password x3secret"], ["-c", "srv --password ***"]),
+    (["-c", "curl -u bob:x4secret https://h"], ["-c", "curl -u bob:*** https://h"]),
+    # more credential words
+    (["--pwd", "x5secret"], ["--pwd", "***"]),
+    (["--bearer=x6secret"], ["--bearer=***"]),
+    (["--userpass", "x7secret"], ["--userpass", "***"]),
+    (["--oauth", "x8secret"], ["--oauth", "***"]),
+    (["OAUTH=x9secret"], ["OAUTH=***"]),
+    # user:password after -u / --user
+    (["-u", "bob:x10secret"], ["-u", "bob:***"]),
+    (["--user=bob:x11secret"], ["--user=bob:***"]),
+    (["--user", "bob:x12secret"], ["--user", "bob:***"]),
+    (["-ubob:x13secret"], ["-ubob:***"]),
+])
+def test_argument_redaction_gaps(tmp_path, args, expected):
+    from sheath.profile_tools import _credential_args, _redacted_args
+
+    assert _redacted_args(args) == expected
+    changed = [i for i, (a, b) in enumerate(zip(args, expected)) if a != b]
+    assert _credential_args(args) == changed
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uv"\nargs = ' + json.dumps(args) + "\n")
+    assert [n.key for n in p.notices if n.key.startswith("mcp.s.args")] == [
+        f"mcp.s.args[{i}]" for i in changed]
+
+
+@pytest.mark.parametrize("args", [
+    ["-u", "server.py"],                       # python -u: unbuffered, no password
+    ["--user", "bob"],
+    ["-c", "echo hello world"],
+    ["-c", "srv --port 8080 -v"],
+])
+def test_argument_redaction_leaves_plain_items(args):
+    from sheath.profile_tools import _redacted_args
+
+    assert _redacted_args(args) == args
+
+
+# --- targeted round: a token as the user part, and -E -----------------------------------------
+
+GHP = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+SKU = "sk-abcdefghijklmnopqrstuvwxyz012345"
+
+
+@pytest.mark.parametrize("args, expected", [
+    (["-u", f"{GHP}:x-oauth-basic"], ["-u", "***"]),       # a token as the user name
+    (["-u", GHP], ["-u", "***"]),
+    (["-u", f"{SKU}:"], ["-u", "***"]),
+    ([f"--user={GHP}:x-oauth-basic"], ["--user=***"]),
+    ([f"-u{GHP}:"], ["-u***"]),
+    (["-c", f"curl -u {GHP}:x https://x"], ["-c", "curl -u *** https://x"]),
+])
+def test_a_token_shaped_user_is_redacted_whole_in_the_lock_and_noticed(tmp_path, args, expected):
+    from sheath.lock_capture import capture_static
+    from sheath.profile_tools import _credential_args, _redacted_args
+
+    assert _redacted_args(args) == expected
+    assert _credential_args(args) == [len(args) - 1]
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uv"\nargs = ' + json.dumps(args) + "\n")
+    assert [n.key for n in p.notices if n.key.startswith("mcp.s.args")] == [
+        f"mcp.s.args[{len(args) - 1}]"]
+    recorded = json.dumps(capture_static(p).config["mcp.s.args"])
+    assert GHP not in recorded and SKU not in recorded
+
+
+@pytest.mark.parametrize("args", [["-E", "server.py"], ["-E", "-m", "srv"],
+                                  ["-Es", "server.py"]])
+def test_python_dash_capital_e_takes_no_value(tmp_path, args):
+    from sheath.profile_tools import _redacted_args
+
+    assert _redacted_args(args) == args
+    p = _load(tmp_path, '[mcp.s]\ncommand = "python"\nargs = ' + json.dumps(args) + "\n")
+    assert not [n for n in p.notices if n.key.startswith("mcp.s.args")]
+
+
+@pytest.mark.parametrize(("args", "expected", "secret"), [
+    (["-u", "API_KEY=shortsecret"], ["-u", "API_KEY=***"], "shortsecret"),
+    (["-u", "--token=shortsecret"], ["-u", "--token=***"], "shortsecret"),
+    (["-u", "--api-key=abc"], ["-u", "--api-key=***"], "abc"),
+    (["--user", "--password=abc"], ["--user", "--password=***"], "abc"),
+    (["--user=API_KEY=shortsecret"], ["--user=API_KEY=***"], "shortsecret"),
+    (["-uAPI_KEY=shortsecret"], ["-uAPI_KEY=***"], "shortsecret"),
+    (["-c", "curl -u 'API_KEY=short' https://x"], ["-c", "curl -u API_KEY=*** https://x"],
+     "short"),
+    (["-u", "DOMAIN\\bob:shortsecret"], ["-u", "DOMAIN\\bob:***"], "shortsecret"),
+    (["-u", "bob:pa://ss"], ["-u", "bob:***"], "pa://ss"),
+])
+def test_an_item_after_a_user_flag_that_is_not_user_password_gets_the_usual_rules(
+        tmp_path, args, expected, secret):
+    from sheath.lock_capture import capture_static
+    from sheath.profile_tools import _credential_args, _redacted_args
+
+    assert _redacted_args(args) == expected
+    assert _credential_args(args) == [len(args) - 1]
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uv"\nargs = ' + json.dumps(args) + "\n")
+    assert [n.key for n in p.notices if n.key.startswith("mcp.s.args")] == [
+        f"mcp.s.args[{len(args) - 1}]"]
+    assert secret not in json.dumps(capture_static(p).config["mcp.s.args"])
+
+
+B64 = "/Zm9vYmFyYmF6cXV4cXV1eHF1dXhxdXV4cXV1eA=="
+
+
+@pytest.mark.parametrize(("args", "expected", "secret"), [
+    (["-u", "x:/pw"], ["-u", "x:***"], "/pw"),
+    (["-u", "x:\\pw"], ["-u", "x:***"], "\\pw"),
+    (["-u", "a:" + B64], ["-u", "a:***"], B64),
+    (["-u", "bob://secret"], ["-u", "bob:***"], "secret"),
+    (["-u", "user:///x"], ["-u", "user:***"], "///x"),
+    (["-u", "/x:secret"], ["-u", "/x:***"], "secret"),
+    (["-u", "user/name:pw"], ["-u", "user/name:***"], "pw"),
+    (["-u", "a/b:secret"], ["-u", "a/b:***"], "secret"),
+    (["--user=/x:secret"], ["--user=/x:***"], "secret"),
+    (["-u/x:secret"], ["-u/x:***"], "secret"),
+    (["-u", "https://bob:pw@host"], ["-u", "https:***"], "pw"),
+    (["--user=https://bob:pw@host"], ["--user=https:***"], "pw"),
+    (["-u", "./srv:8080"], ["-u", "./srv:***"], "8080"),
+    # Fail safe: a path or URL after a user flag is redacted and noticed too.
+    (["-u", "C:\\srv\\server.py"], ["-u", "C:***"], "server.py"),
+    (["-uC:\\srv\\server.py"], ["-uC:***"], "server.py"),
+    (["-u", "https://example.com/mcp"], ["-u", "https:***"], "example.com"),
+    (["-c", "curl -u /x:secret https://x"], ["-c", "curl -u /x:*** https://x"], "secret"),
+    (["-c", "curl -u https://bob:pw@host"], ["-c", "curl -u https:***"], "pw"),
+])
+def test_any_item_with_a_colon_after_a_user_flag_is_user_password(tmp_path, args, expected,
+                                                                  secret):
+    from sheath.lock_capture import capture_static
+    from sheath.profile_tools import _credential_args, _redacted_args
+
+    assert _redacted_args(args) == expected
+    assert _credential_args(args) == [len(args) - 1]
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uv"\nargs = ' + json.dumps(args) + "\n")
+    assert [n.key for n in p.notices if n.key.startswith("mcp.s.args")] == [
+        f"mcp.s.args[{len(args) - 1}]"]
+    assert secret not in json.dumps(capture_static(p).config["mcp.s.args"])
+
+
+@pytest.mark.parametrize(("args", "expected"), [
+    (["https://bob:pw@host"], ["https://***@host"]),
+    (["postgres://u:pw@h/db"], ["postgres://***@h/db"]),
+    (["ftp://bob:pw@h"], ["ftp://***@h"]),
+    (["--url", "https://bob:pw@host"], ["--url", "https://***@host"]),
+    (["--url=https://bob:pw@host"], ["--url=https://***@host"]),
+    (["URL=https://bob:pw@host"], ["URL=https://***@host"]),
+    (["-c", "curl https://bob:pw@host"], ["-c", "curl https://***@host"]),
+    (["-c", "curl 'https://bob:pw@host/a b'"], ["-c", "curl 'https://***@host/a b'"]),
+])
+def test_url_user_info_is_redacted_in_every_item_and_noticed(tmp_path, args, expected):
+    from sheath.lock_capture import capture_static
+    from sheath.profile_tools import _credential_args, _redacted_args
+
+    assert _redacted_args(args) == expected
+    assert _credential_args(args) == [len(args) - 1]
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uv"\nargs = ' + json.dumps(args) + "\n")
+    assert [n.key for n in p.notices if n.key.startswith("mcp.s.args")] == [
+        f"mcp.s.args[{len(args) - 1}]"]
+    assert "pw" not in json.dumps(capture_static(p).config["mcp.s.args"])
+
+
+@pytest.mark.parametrize("args", [
+    ["https://example.com/mcp"], ["--url", "https://host/mcp"], ["--url=https://host/mcp"],
+    ["-c", "curl https://x/a"], ["s3://b/k"], ["file:///x"], ["https://x/a:b@c"],
+    ["/x:secret"], ["user/name:pw"],
+])
+def test_a_url_without_user_info_is_kept_and_not_noticed(tmp_path, args):
+    from sheath.lock_capture import capture_static
+    from sheath.profile_tools import _credential_args, _redacted_args
+
+    assert _redacted_args(args) == args
+    assert _credential_args(args) == []
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uv"\nargs = ' + json.dumps(args) + "\n")
+    assert not [n for n in p.notices if n.key.startswith("mcp.s.args")]
+    assert capture_static(p).config["mcp.s.args"] == args

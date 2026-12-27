@@ -306,6 +306,20 @@ class Session:
         return _bundles.instructions_for(bundles, exclude=self._unavailable_bundles(),
                                          overrides=overrides)
 
+    def harness_fragments(self, *bundles: str, behaviors: Behaviors | None = None,
+                          overrides: PromptOverrides | None = None) -> list[tuple[str, str]]:
+        """``(fragment name, rendered text)`` of every fragment in an agent's harness
+        instructions, in order: core, the selected bundles, then the plan and verify
+        behaviors. ``create_agent`` joins the non-empty ones (a sub-agent's preamble follows)."""
+        behaviors = behaviors or Behaviors()
+        parts = _bundles.instruction_fragments(bundles, exclude=self._unavailable_bundles(),
+                                               overrides=overrides)
+        for flag, fragment in ((behaviors.plan, "behavior.plan"),
+                               (behaviors.verify, "behavior.verify")):
+            if flag:
+                parts.append((fragment, render(fragment, overrides)))
+        return parts
+
     def publish(self, path: str, *, name: str | None = None, description: str | None = None,
                 source: str) -> dict:
         """Validate a workspace file and deliver it to the host's ``on_publish`` callback.
@@ -684,11 +698,8 @@ class Session:
             options["store"] = False
         maf_kwargs["default_options"] = options
         # A fragment a host blanked out (Override(replace="")) leaves no empty paragraph.
-        harness_parts = [self.sheath_instructions(*bundles, overrides=prompt_overrides)]
-        for flag, fragment in ((behaviors.plan, "behavior.plan"),
-                               (behaviors.verify, "behavior.verify")):
-            if flag:
-                harness_parts.append(render(fragment, prompt_overrides))
+        harness_parts = [text for _, text in self.harness_fragments(
+            *bundles, behaviors=behaviors, overrides=prompt_overrides)]
         harness_parts.append(_harness_extra or "")
         harness_instructions = "\n\n".join(p for p in harness_parts if p)
         todo_kwargs: dict[str, Any] = {"disable_todo": True}

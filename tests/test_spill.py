@@ -99,20 +99,14 @@ def test_a_function_tool_reaches_the_model_as_itself(tmp_path):
     from sheath import Sheath
     from sheath.testing import RecordingChatClient, text
 
-    class _Client(RecordingChatClient):
-        def _inner_get_response(self, *, messages, stream, options, **kwargs):
-            self.sent_tools = list(options.get("tools") or [])
-            return super()._inner_get_response(messages=messages, stream=stream,
-                                               options=options, **kwargs)
-
     pct = _pct_tool()
-    client = _Client([text("ok")])
+    client = RecordingChatClient([text("ok")])
     Sheath(SheathConfig(root_dir=tmp_path / "r"), client=client, tools=[pct],
            bundles=("files",)).solve("go")
-    assert client.requests[0].tools["pct"] == "Percent of a part in a whole."
+    (sent,) = [t for t in client.requests[0].tool_list if t.name == "pct"]
+    assert sent.description == "Percent of a part in a whole."
+    assert sent.parameters == json.dumps(pct.parameters(), sort_keys=True, indent=1)
     assert "tool" not in client.requests[0].tools
-    (sent,) = [t for t in client.sent_tools if getattr(t, "name", "") == "pct"]
-    assert sent.parameters() == pct.parameters()
 
 
 def test_a_function_tools_large_return_is_spilled(tmp_path):

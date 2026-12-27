@@ -85,8 +85,9 @@ _DEFAULTS: tuple[Fragment, ...] = (
     ), placeholders=("<trees>",), protective=True),
     Fragment("behavior.plan", (
         "Before you act on a task that takes several steps, plan it: list the steps, the data "
-        "each needs, and how you will check the result. Follow the plan, and revise it when you "
-        "learn something that changes it."
+        "each needs, and how you will check the result. Do not write the plan or a preview of "
+        "your next steps in your replies; your final answer gives only the result. Follow the "
+        "plan, and revise it when you learn something that changes it."
     )),
     Fragment("behavior.todos", (
         "You have a todo list: todos_add, todos_complete, todos_remove, todos_get_remaining and "

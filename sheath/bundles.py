@@ -46,13 +46,18 @@ def tool_names_for(bundles: tuple[str, ...], *, exclude: tuple[str, ...] = ()) -
     return names
 
 
+def instruction_fragments(bundles: tuple[str, ...], *, exclude: tuple[str, ...] = (),
+                          overrides: PromptOverrides | None = None) -> list[tuple[str, str]]:
+    """``(fragment name, rendered text)`` for core and each selected bundle, in order; a
+    blanked-out fragment is kept with its empty text."""
+    names = ["core"] + [f"bundle.{b}" for b in selected_bundles(bundles) if b not in exclude]
+    return [(name, render(name, overrides)) for name in names]
+
+
 def instructions_for(bundles: tuple[str, ...], *, exclude: tuple[str, ...] = (),
                      overrides: PromptOverrides | None = None) -> str:
-    parts = [render("core", overrides)]
-    for b in selected_bundles(bundles):
-        if b not in exclude:
-            parts.append(render(f"bundle.{b}", overrides))
-    return "\n\n".join(p for p in parts if p)
+    parts = instruction_fragments(bundles, exclude=exclude, overrides=overrides)
+    return "\n\n".join(text for _, text in parts if text)
 
 SUBAGENT_INSTRUCTIONS = FRAGMENTS["subagent"].default
 

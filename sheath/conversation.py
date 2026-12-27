@@ -15,6 +15,7 @@ import time
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
 from .config import SheathConfig
+from .lock import SheathDriftWarning
 from .publish import OnPublish
 from .session import Session, _remove_root_locked
 
@@ -35,6 +36,31 @@ _CLOSE_WAIT_S = 30.0
 _CLOSED = "conversation is closed"
 
 
+def final_text(response: Any) -> str:
+    """The run's answer: the text after its last tool result. A model often writes a line
+    beside a tool call ("I'll fetch both pages first"); the framework's ``response.text``
+    joins that narration with the answer, so it is left out here. The scan is by content, not
+    by message: a hosted tool's result can share the answer's message (OpenAI Responses puts
+    web_search_call, code_interpreter_call and mcp_call there), and the text after it in that
+    message is kept. Each message's kept text is joined as the framework joins it. A run with
+    no tool result answers with all of its text."""
+    messages = list(getattr(response, "messages", None) or [])
+    last = (-1, -1)
+    for i, message in enumerate(messages):
+        for j, content in enumerate(message.contents):
+            # function_result, and a hosted tool's (mcp_server_tool_result, ...)
+            if str(getattr(content, "type", "")).endswith("_result"):
+                last = (i, j)
+    parts = []
+    for i, message in enumerate(messages[max(last[0], 0):], start=max(last[0], 0)):
+        after = last[1] if i == last[0] else -1
+        texts = [c.text for c in message.contents[after + 1:]
+                 if getattr(c, "type", None) == "text" and c.text]
+        if texts:
+            parts.append(" ".join(texts))
+    return "\n".join(parts)
+
+
 class Conversation:
     def __init__(self, conv_id: str, session: Session, agent: Any, agent_session: Any,
                  *, reap_on_close: bool = True) -> None:
@@ -46,6 +72,12 @@ class Conversation:
         self.last_activity = time.monotonic()
         self._lock = asyncio.Lock()
         self._closed = False
+        # Raised from the turn once it ends: an escalated lock drift of a sub-agent, which
+        # stopped that sub-agent's task (sheath.lock_runtime).
+        self._deferred_errors: list[BaseException] = []
+        # Applied to a run's error text: a profile-built Sheath's redaction of the secrets
+        # its MCP servers declare.
+        self.redact: Callable[[str], str] | None = None
 
     @classmethod
     async def acreate(cls, *, id: str, config: SheathConfig, client: Any,
@@ -59,7 +91,8 @@ class Conversation:
                       behaviors: Any | None = None,
                       prompt_overrides: Any | None = None,
                       client_factory: Any | None = None,
-                      subagent_middleware: Any | None = None) -> "Conversation":
+                      subagent_middleware: Any | None = None,
+                      _session: Session | None = None) -> "Conversation":
         """Open the workspace, build the agent once, start a MAF conversation thread.
 
         ``agent_instructions`` (the host's domain system prompt) is appended after sheath's
@@ -67,6 +100,9 @@ class Conversation:
         ``agent_kwargs`` are forwarded to ``Session.create_agent``; ``subagents``, ``spawn``,
         ``behaviors``, ``prompt_overrides``, ``client_factory`` and ``subagent_middleware`` likewise, and win over the same keys in
         ``agent_kwargs`` when given.
+
+        ``_session`` is a workspace ``Session`` to use instead of opening one from ``config``;
+        the conversation owns it from then on. The lock capture passes one with no sandbox.
         """
         extra = dict(agent_kwargs or {})
         if subagents is not None:
@@ -81,7 +117,8 @@ class Conversation:
             extra["client_factory"] = client_factory
         if subagent_middleware is not None:
             extra["subagent_middleware"] = subagent_middleware
-        session = Session.create(config, on_publish=on_publish, bundles=bundles)
+        session = (_session if _session is not None
+                   else Session.create(config, on_publish=on_publish, bundles=bundles))
         await session.__aenter__()
         try:
             agent = await session.create_agent(client, agent_instructions=agent_instructions,
@@ -101,18 +138,32 @@ class Conversation:
             if self._closed:   # e.g. queued behind aclose(): the workspace is gone
                 return Result(final_text="", handles={}, files=[],
                               session_dir=self.session.root, error=f"RuntimeError: {_CLOSED}")
-            final_text, error = "", None
+            # Raised from the turn that deferred it, or never: a turn cut short (cancelled,
+            # or raised by the top agent's drift) leaves nothing for the next one.
+            self._deferred_errors.clear()
+            answer, error = "", None
             try:
                 response = await self.agent.run(question, session=self.agent_session)
-                final_text = response.text
+                answer = final_text(response)
+            except SheathDriftWarning:
+                raise   # a host escalated lock drift to an error: it aborts the run
             except Exception as e:  # noqa: BLE001 - surface, don't crash the conversation
                 error = f"{type(e).__name__}: {e}"
+                if self.redact is not None:   # a profile's declared secrets (an HTTP
+                    error = self.redact(error)  # error quotes the URL it requested)
             finally:
                 # Tasks belong to the turn: none keeps running once it ends.
                 await self.session.cancel_subagents()
             self.last_activity = time.monotonic()
-            return Result(final_text=final_text, handles=dict(self.session.handles),
+            self._raise_deferred()
+            return Result(final_text=answer, handles=dict(self.session.handles),
                           files=self.session.artifacts, session_dir=self.session.root, error=error)
+
+    def _raise_deferred(self) -> None:
+        if self._deferred_errors:
+            error = self._deferred_errors[0]
+            self._deferred_errors.clear()
+            raise error
 
     @property
     def busy(self) -> bool:
@@ -131,6 +182,7 @@ class Conversation:
         async with self._lock:
             if self._closed:
                 raise RuntimeError(_CLOSED)
+            self._deferred_errors.clear()   # as in aask: only this turn's are raised
             self.last_activity = time.monotonic()
             try:
                 async with aclosing(agui.agui_event_stream(
@@ -144,6 +196,7 @@ class Conversation:
                     await self.session.cancel_subagents()
                 finally:
                     self.last_activity = time.monotonic()
+            self._raise_deferred()   # the stream ran to its end
 
     @property
     def inputs(self) -> dict[str, "Handle"]:

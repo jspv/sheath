@@ -11,12 +11,13 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
 
 from .paths import PathEscapesRootError, safe_path
 from .profile_tables import Choice, Key, MapOf, Problem, Table, _join
@@ -94,8 +95,12 @@ MCP_KEY = Key(MapOf(Key(MCP_SERVER), name_pattern=_SERVER_NAME,
               doc="MCP servers the agent can use; each is a table named for the server.")
 
 
-_CREDENTIAL_WORDS = frozenset({"token", "secret", "password", "passwd", "auth", "authorization",
-                               "credential", "credentials", "apikey"})
+_CREDENTIAL_WORDS = frozenset({"token", "secret", "password", "passwd", "pwd", "auth",
+                               "authorization", "bearer", "oauth", "userpass", "credential",
+                               "credentials", "apikey"})
+# URL query or fragment parameters that carry a key whatever else they say: Azure Functions'
+# code, Google's key, a signed URL's sig / signature.
+_URL_SECRET_PARAMS = frozenset({"key", "code", "sig", "signature"})
 _CREDENTIAL_PREFIXES = ("sk-", "ghp_", "gho_", "xoxb-", "xoxp-", "AKIA")
 _LONG_TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{32,}")
 
@@ -114,10 +119,54 @@ def _looks_like_credential(name: str, value: str) -> bool:
                 or _LONG_TOKEN.fullmatch(value))
 
 
+def _param_is_credential(name: str, value: str) -> bool:
+    """Whether a URL query or fragment parameter (decoded) carries a credential: by its name
+    (a credential's, or ``key``, ``code``, ``sig``, ``signature``), or by its value's shape."""
+    return (_name_is_credential(name) or name.lower() in _URL_SECRET_PARAMS
+            or _looks_like_credential("", value))
+
+
 def _url_has_credentials(url: str) -> bool:
+    """User info, or a query or fragment parameter that carries a credential
+    (``_param_is_credential``). A credential in the path cannot be told from any other path
+    segment and is not detected."""
     parts = urlsplit(url)
     return bool(parts.username or parts.password
-                or any(_name_is_credential(k) for k, _ in parse_qsl(parts.query)))
+                or any(_param_is_credential(k, v) for k, v in parse_qsl(parts.query))
+                or any(_param_is_credential(k, v) for k, v in parse_qsl(parts.fragment)))
+
+
+def _redact_url(url: str) -> str:
+    """``url`` with its user info shown as ``***`` and the value of each query or fragment
+    parameter that carries a credential (by its name, or its value's shape) replaced by
+    ``***``; anything else as written. Note: a
+    credential in a URL path is not detected; keep secrets in env (or a header)."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "***"
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = "***@" + netloc.rpartition("@")[2]
+    query, fragment = _redact_params(parts.query), _redact_params(parts.fragment)
+    if (netloc, query, fragment) == (parts.netloc, parts.query, parts.fragment):
+        return url
+    return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
+
+
+def _redact_params(text: str) -> str:
+    """``a=1&token=x`` with the value of each parameter that carries a credential (by its
+    name or its value's shape: ``_param_is_credential``) as ``***``."""
+    if not text:
+        return text
+    pairs = [p.partition("=") for p in text.split("&")]
+
+    def secret(k: str, v: str) -> bool:
+        return _param_is_credential(unquote(k.replace("+", " ")), unquote(v.replace("+", " ")))
+
+    if not any(secret(k, v) for k, _, v in pairs):
+        return text
+    return "&".join(k + (sep and "=" + ("***" if secret(k, v) else v)) for k, sep, v in pairs)
 
 
 def _dotenv_names() -> set[str]:
@@ -138,22 +187,159 @@ def _is_local_ref(ref: str) -> bool:
     return module == "tools" or module.startswith("tools.")
 
 
+_HEADER_ITEM = re.compile(r"(?P<name>[A-Za-z0-9_-]+):(?P<space>\s*)(?P<value>\S.*)", re.DOTALL)
+# Each takes a NAME=value / Name: value. Long flags match in any case; short ones only as
+# written (python's -E and -h, help, take no value).
+_VALUE_FLAGS_LONG = ("--env", "--header")
+_VALUE_FLAGS_SHORT = ("-e", "-H")
+# Each takes user[:password]: the part after the first ":" is redacted.
+_USER_FLAGS_LONG = ("--user",)
+_USER_FLAGS_SHORT = ("-u",)
+_BARE_FLAG = re.compile(r"--?[A-Za-z0-9][A-Za-z0-9_-]*")   # a flag alone, nothing joined to it
+_REDACTED = "***"
+_URL_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://.*", re.DOTALL)  # a token: may hold spaces
+
+
+def _is_flag(arg: str, long: tuple[str, ...], short: tuple[str, ...]) -> bool:
+    return arg.lower() in long or arg in short
+
+
+def _redact_userpass(item: str) -> str:
+    """``user:password`` with the password as ``***``; the whole item when the user part is
+    itself a credential (a token given as the user name, as GitHub's ``<token>:x-oauth-basic``
+    is); any other item as it is. Fail safe: any item with a ``:`` and something after it is
+    taken as ``user:password``, a path or a URL too (``C:***``, ``https:***``)."""
+    user, sep, password = item.partition(":")
+    if _looks_like_credential("", user):
+        return _REDACTED
+    return user + ":" + _REDACTED if sep and password else item
+
+
+def _redact_flag_value(item: str) -> str:
+    """The item after an env or header flag: its name kept, its value (after the first ``=`` or
+    ``:``) as ``***``, whatever the name; the whole item when it has no name."""
+    seps = [i for i in (item.find("="), item.find(":")) if i > 0]
+    if not seps:
+        return _REDACTED
+    at = min(seps)
+    if not item[at + 1:].strip():
+        return item              # NAME= with no value carries nothing
+    return item[:at] + ("=" if item[at] == "=" else ": ") + _REDACTED
+
+
+def _redact_token(token: str) -> str | None:
+    """A free token with its credential replaced by ``***``, or ``None`` when it has none: a
+    URL's credentials (``_redact_url``: its user info, a credential parameter's value), as the
+    token or as the value of ``NAME=url``; the value of ``NAME=value`` where the name is a
+    credential's; a token-shaped token; or a token-shaped value."""
+    name, sep, value = token.partition("=")
+    assignment = bool(sep and name and value)
+    if _URL_TOKEN.fullmatch(token) and (red := _redact_url(token)) != token:
+        return red
+    if assignment and _URL_TOKEN.fullmatch(value) and (red := _redact_url(value)) != value:
+        return name + "=" + red
+    if assignment and _name_is_credential(name):
+        return name + "=" + _REDACTED
+    if not token.startswith("-") and _looks_like_credential("", token):
+        return _REDACTED            # before the next test: base64 padding is not an "="
+    if assignment and _looks_like_credential("", value):
+        return name + "=" + _REDACTED
+    return None
+
+
+def _redact_free(item: str) -> str:
+    """An item that follows no value-carrying flag, with each credential token redacted. The
+    item is split as a shell would (``TOKEN="a b"`` is one token, redacted whole), and its
+    tokens get the argument rules, so a flag inside it counts (``-c "curl -H 'Authorization:
+    Bearer x'"``); when it does not parse, by whitespace, and everything after a redacted
+    ``=`` goes."""
+    try:
+        tokens = shlex.split(item, posix=True)
+    except ValueError:
+        out = []
+        for part in re.split(r"(\s+)", item):
+            red = _redact_token(part) if part and not part.isspace() else None
+            if red is not None and red.endswith("=" + _REDACTED):
+                out.append(red)
+                break               # an unbalanced quote may carry the value to the end
+            out.append(part if red is None else red)
+        return "".join(out)
+    if len(tokens) == 1:
+        red = _redact_token(tokens[0])
+        return item if red is None else red
+    reds = _redacted_args(tokens, _free=_token_or_itself)
+    if reds == tokens:
+        return item
+    return " ".join(shlex.quote(t) if r == t else (shlex.quote(r) if re.search(r"\s", r) else r)
+                    for t, r in zip(tokens, reds))
+
+
+def _token_or_itself(token: str) -> str:
+    """One shell token of an item, as a free token: whole, never split again."""
+    red = _redact_token(token)
+    return token if red is None else red
+
+
+def _redacted_args(args: tuple[str, ...] | list[str], *,
+                   _free: Any = None) -> list[str]:
+    """``args`` with every literal credential replaced by ``***``, the rest of its item kept.
+
+    - After a value-carrying flag (``-e``, ``-H``, and ``--env``, ``--header`` in any case) the
+      item's value is redacted whatever its name (``MODE=***``, ``Accept: ***``), the whole
+      item when it has no ``=`` or ``:`` (``-H "Bearer x"``). After ``-u`` or ``--user``, the
+      part after the first ``:`` (``bob:***``), or the whole item when the user part is itself
+      token-shaped (``<token>:x-oauth-basic``). Any item there with a ``:`` counts, a path or
+      a URL too; one without (``API_KEY=x``, ``--token=x``) gets the rules below. After a flag whose name is a credential's
+      (``--password``), the whole item.
+    - A joined ``--flag=rest``, ``-eNAME=value``, ``-HName: value`` or ``-uuser:password`` is
+      treated as ``rest`` after its flag.
+    - Anywhere else: a ``Name: value`` item whose name is a credential's, and each free token
+      (split as a shell would) that is ``NAME=value`` with a credential's name, token-shaped,
+      or has a token-shaped value. A free item of several tokens gets these same rules, token
+      by token (``-c "srv --password x"``).
+
+    A deliberate trade: a harmless value after an env or header flag is redacted and noticed
+    too, so that no secret reaches the lock. ``_credential_args`` notices exactly these."""
+    free = _free or _redact_free
+    return [_redacted_item(arg, args[i - 1] if i else "", free)
+            for i, arg in enumerate(args)]
+
+
+def _redacted_item(arg: str, prev: str, free: Any) -> str:
+    """One item of ``_redacted_args``, given the item before it. An item after a user flag that
+    ``_redact_userpass`` leaves as it is gets the other rules, as any item does."""
+    flag, eq, rest = arg.partition("=")
+    header = _HEADER_ITEM.fullmatch(arg)
+    if _is_flag(prev, _VALUE_FLAGS_LONG, _VALUE_FLAGS_SHORT):
+        return _redact_flag_value(arg)
+    if _is_flag(prev, _USER_FLAGS_LONG, _USER_FLAGS_SHORT):
+        red = _redact_userpass(arg)
+        if red != arg:
+            return red
+    if arg and _BARE_FLAG.fullmatch(prev) and _name_is_credential(prev):
+        return _REDACTED
+    if arg.startswith("--") and eq:
+        if _is_flag(flag, _VALUE_FLAGS_LONG, ()):
+            return flag + "=" + _redact_flag_value(rest)
+        if _is_flag(flag, _USER_FLAGS_LONG, ()):
+            red = _redact_userpass(rest)
+            return flag + "=" + (red if red != rest else _redacted_item(rest, "", free))
+        if _name_is_credential(flag) and rest:
+            return flag + "=" + _REDACTED
+        return flag + "=" + free(rest)
+    if len(arg) > 2 and arg[:2] in _VALUE_FLAGS_SHORT:
+        return arg[:2] + _redact_flag_value(arg[2:])
+    if len(arg) > 2 and arg[:2] in _USER_FLAGS_SHORT:
+        red = _redact_userpass(arg[2:])
+        return arg[:2] + (red if red != arg[2:] else _redacted_item(arg[2:], "", free))
+    if header and _name_is_credential(header["name"]):
+        return header["name"] + ": " + _REDACTED
+    return free(arg)
+
+
 def _credential_args(args: tuple[str, ...] | list[str]) -> list[int]:
-    """Indexes of ``args`` that look like a literal credential: a token-shaped value, the value
-    of ``--name=value`` or of the item after ``--name``, where the name is a credential's."""
-    found = []
-    for i, arg in enumerate(args):
-        name, sep, value = arg.partition("=")
-        if sep and name.startswith("-") and value:
-            hit = _looks_like_credential(name, value)
-        else:
-            prev = args[i - 1] if i else ""
-            flag = prev.startswith("-") and "=" not in prev and _name_is_credential(prev)
-            hit = bool(arg) and not arg.startswith("-") and (
-                flag or _looks_like_credential("", arg))
-        if hit:
-            found.append(i)
-    return found
+    """Indexes of ``args`` that hold a literal credential: those ``_redacted_args`` changes."""
+    return [i for i, (a, b) in enumerate(zip(args, _redacted_args(args))) if a != b]
 
 
 def _check_tool_ref(ref: str, root: Path) -> tuple[str, str] | None:
