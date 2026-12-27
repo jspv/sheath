@@ -26,6 +26,7 @@ def test_live_todos_and_verify(tmp_path):
                 "Create a.txt containing 1, b.txt containing 2, and c.txt containing 3, "
                 "then tell me the sum."
             )
+            # todo_lists[""] is the top agent's (items, next_id) tuple
             return result, list(conv.session.todo_lists.get("", ([],))[0])
         finally:
             await conv.aclose()

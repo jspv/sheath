@@ -27,8 +27,8 @@ loop ends.
   one per task. `verify` with `todos` re-runs the agent with a nudge while todos stay open,
   bounded by `loop_max_iterations` (top agent) or the framework's default passes (sub-agent); a
   host `loop_should_continue` replaces sheath's loop, turns the gate off and warns.
-- **New:** `PromptOverrides` / `Override` / `FRAGMENTS` (with `PromptOverrides.protective_overrides()`) and
-  `prompt_overrides=` in the same places: append to or replace any of 12 named instruction
+- **New:** `PromptOverrides` and `Override` (with `FRAGMENTS`, the list of fragments, and
+  `PromptOverrides.protective_overrides()`) and `prompt_overrides=` in the same places: append to or replace any of 12 named instruction
   fragments, and replace the description of a built-in tool. Overrides are validated (unknown
   names, dropped placeholders, empty descriptions). A spawned sub-agent inherits its creator's
   behaviors and overrides; a declared role uses only its own. Prompt text never changes what
