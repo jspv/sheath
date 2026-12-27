@@ -28,6 +28,7 @@ from agent_framework._sessions import (
     enqueue_messages,
 )
 
+from .behaviors import Behaviors
 from .prompts import FRAGMENTS, PromptOverrides, render
 
 _log = logging.getLogger(__name__)
@@ -154,7 +155,8 @@ class AgentNode:
                  limits: Limits | None = None, message_to: set[str] | None = None,
                  folder: str | None = None, declared: bool = False,
                  client: Any = None, write_to: set[str] | None = None,
-                 prompt_overrides: PromptOverrides | None = None) -> None:
+                 prompt_overrides: PromptOverrides | None = None,
+                 behaviors: Behaviors | None = None) -> None:
         self.name = name
         self.path = path
         self.depth = depth
@@ -186,6 +188,7 @@ class AgentNode:
         self.write_to: set[str] = set(write_to or ())
         self.declared = declared
         self.prompt_overrides = prompt_overrides   # host overrides of its instruction texts
+        self.behaviors = behaviors     # its opt-in behaviors; what the agents it spawns get
         self.client = client           # its own chat client (never shared with another agent)
         self._delegation: Delegation | None = None   # set when registered
 
@@ -932,12 +935,16 @@ class Delegation:
             name=name, path=path, depth=owner.depth + 1, creator=owner,
             description=description, bundles=bundles, tool_objects=handed,
             can_spawn=can_spawn, limits=limits, folder=folder, client=client,
-            message_to=message_to, write_to=write_to)
+            message_to=message_to, write_to=write_to,
+            # What it was created with: its creator's own.
+            prompt_overrides=owner.prompt_overrides, behaviors=owner.behaviors)
         try:
             agent = await sess.create_agent(
                 client, agent_instructions=instructions, bundles=bundles, name=name,
-                _prebuilt_tools=list(handed.values()),
-                _harness_extra=subagent_instructions(path, sorted(node.write_to)),
+                behaviors=node.behaviors, prompt_overrides=node.prompt_overrides,
+                _agent_path=path, _prebuilt_tools=list(handed.values()),
+                _harness_extra=subagent_instructions(path, sorted(node.write_to),
+                                                     node.prompt_overrides),
                 _node=node if can_spawn else None, _message_node=node,
                 middleware=[_ToolActivity(), *middleware_for(self.subagent_middleware, path)])
             # Its own effective budget, on its own client only.

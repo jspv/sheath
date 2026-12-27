@@ -533,13 +533,17 @@ class Session:
         ``client_factory(model)``, so a policy needs a factory. ``None``: no such tool.
 
         ``prompt_overrides`` (a ``PromptOverrides``) replaces or extends the instruction texts
-        and built-in tool descriptions this agent is given; sub-agents are unaffected.
+        and built-in tool descriptions this agent is given.
 
         ``behaviors`` (a ``Behaviors``) turns on opt-in plan, todos and verify instructions; todos
         also gives the agent the todo tools, kept on this session. With verify and todos both on,
         the agent is re-run rather than allowed to finish while it has open todos (bounded by
         ``loop_max_iterations``; a caller's ``loop_should_continue`` turns this off, with a
         warning).
+
+        Neither reaches a declared sub-agent, which takes its own from its ``SubagentSpec``. A
+        spawned sub-agent gets its creator's, and each task of a sub-agent has a todo list of
+        its own.
 
         ``subagent_middleware`` is called with each sub-agent's path (declared and spawned, at
         every depth) and returns that sub-agent's own middleware; the caller's ``middleware``
@@ -611,6 +615,7 @@ class Session:
             top.client = client
             top.bundles = _bundles.selected_bundles(bundles)
             top.prompt_overrides = prompt_overrides
+            top.behaviors = behaviors
             if subagents:
                 await self._build_subagents(client, subagents, top=top, bundles=bundles,
                                             client_factory=client_factory, spawn=spawn)
@@ -774,12 +779,17 @@ class Session:
                                            subtree_allowance=None,
                                            remaining_depth=depth_left if can_spawn else 0),
                              declared=True, client=sub_client, folder=f"agents/{sub_name}",
-                             message_to=set(spec.message_to), write_to=set(grants[sub_name]))
+                             message_to=set(spec.message_to), write_to=set(grants[sub_name]),
+                             # Its own, from its spec: nothing from the top agent.
+                             prompt_overrides=spec.prompt_overrides, behaviors=spec.behaviors)
             agent = await self.create_agent(
                 sub_client, agent_instructions=spec.instructions,
                 tools=expand_tools(spec.tools), bundles=sub_bundles,
                 name=sub_name, _mcp_agent=sub_name,
-                _harness_extra=subagent_instructions(sub_name, grants[sub_name]),
+                behaviors=spec.behaviors, prompt_overrides=spec.prompt_overrides,
+                _agent_path=sub_name,
+                _harness_extra=subagent_instructions(sub_name, grants[sub_name],
+                                                     spec.prompt_overrides),
                 _node=node if can_spawn else None, _message_node=node,
                 middleware=[_ToolActivity(), *mws[sub_name]])
             # The spec's budget, on the sub-agent's own client only.

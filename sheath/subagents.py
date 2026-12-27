@@ -17,9 +17,11 @@ from typing import Any
 from agent_framework import (AgentMiddleware, AgentResponse, FunctionMiddleware, Message,
                              ResponseStream)
 
+from sheath.behaviors import Behaviors
 from sheath.bundles import selected_bundles
 from sheath.config import SheathConfig
 from sheath.delegation import CURRENT_RUN, RunState, attach, detach
+from sheath.prompts import PromptOverrides
 from sheath.status import StatusEvent, bind_agent, report_progress, watch_refusals
 
 _NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
@@ -38,6 +40,8 @@ class SubagentSpec:
     can_spawn: bool = False                  # give it spawn_subagent (needs a SpawnPolicy)
     message_to: tuple[str, ...] = ()         # agents it may message besides its creator
     write_to: tuple[str, ...] = ()           # workspace paths it may write besides its folder
+    behaviors: Behaviors | None = None       # its own opt-in behaviors; none from its creator
+    prompt_overrides: PromptOverrides | None = None   # its own; none from its creator
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -142,6 +146,11 @@ def validate_subagents(
                 f"sub-agent {name!r}: message_to must be a tuple of agent names matching "
                 f"{_NAME_PATTERN}, got {spec.message_to!r}"
             )
+        if spec.behaviors is not None and not isinstance(spec.behaviors, Behaviors):
+            raise TypeError(f"sub-agent {name!r}: behaviors must be a Behaviors")
+        if spec.prompt_overrides is not None and not isinstance(spec.prompt_overrides,
+                                                                PromptOverrides):
+            raise TypeError(f"sub-agent {name!r}: prompt_overrides must be a PromptOverrides")
         if spec.max_round_trips is not None and spec.max_round_trips < 1:
             raise ValueError(
                 f"sub-agent {name!r}: max_round_trips must be >= 1, got {spec.max_round_trips}"
