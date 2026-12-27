@@ -244,15 +244,16 @@ def test_frame_as_json_over_max_bytes():
 
 # --- hostile input -----------------------------------------------------------
 
-def test_cycle_falls_back_to_text():
-    a: list = []
+def test_cycle_is_marked_and_the_rest_kept():
+    a: list = [1]
     a.append(a)
-    d: dict = {}
-    d["d"] = d
-    for obj, text in ((a, "[[...]]"), (d, "{'d': {...}}")):
+    d: dict = {"a": 1}
+    d["self"] = d
+    for obj, value in ((a, [1, "<circular reference>"]),
+                       (d, {"a": 1, "self": "<circular reference>"})):
         n = normalize(obj)
-        assert (n.kind, n.value) == ("text", text)
-        assert "may be incomplete" in n.note
+        assert (n.kind, n.value) == ("json", value)
+        assert n.note == "contains a circular reference; may be incomplete"
 
 
 def test_shared_reference_is_not_a_cycle():
@@ -260,12 +261,14 @@ def test_shared_reference_is_not_a_cycle():
     assert normalize([x, x]).value == [[1], [1]]
 
 
-def test_over_max_depth_falls_back_to_text():
+def test_over_max_depth_is_marked_and_the_rest_kept():
     obj: list = []
     for _ in range(MAX_DEPTH + 5):
         obj = [obj]
     n = normalize({"ok": 1, "deep": obj})
-    assert n.kind == "text" and n.value.startswith("{'ok': 1")
+    assert n.value["ok"] == 1
+    assert "<nested too deeply>" in json.dumps(n.value)
+    assert n.note == "nested more than 100 levels; may be incomplete"
 
 
 def test_generator_that_raises_is_unconvertible():
@@ -277,13 +280,12 @@ def test_generator_that_raises_is_unconvertible():
         normalize(broken())
 
 
-def test_read_generator_shows_its_items_in_the_fallback():
+def test_generator_items_survive_a_cycle():
     a: list = []
     a.append(a)
-    n = normalize(x for x in [1, a, 2])
-    assert (n.kind, n.value) == ("text", "[1, [[...]], 2]")
-    done = normalize([map(str, [1, 2]), a])
-    assert done.value == "[['1', '2'], [[...]]]"
+    mark = ["<circular reference>"]
+    assert normalize(x for x in [1, a, 2]).value == [1, mark, 2]
+    assert normalize([map(str, [1, 2]), a]).value == [["1", "2"], mark]
 
 
 def test_broken_objects():
@@ -364,7 +366,7 @@ def test_extreme_nesting():
         obj = []
         for _ in range(1_000_000):
             obj = [obj]
-    """) in ("text", "Unconvertible")
+    """) == "json"
 
 
 def test_generator_stops_at_the_cap():
@@ -400,7 +402,7 @@ def test_endless_iterators_are_capped(source):
 
 
 SHARED = {
-    "clique": ("text", """
+    "clique": ("json", """
         lists = [[] for _ in range(13)]
         for one in lists:
             one.extend(lists)
@@ -411,17 +413,17 @@ SHARED = {
         for _ in range(99):
             obj = [obj, obj]
     """),
-    "2^150, too deep": ("text", """
+    "2^150, too deep": ("TooLarge", """
         obj = [0]
         for _ in range(150):
             obj = [obj, obj]
     """),
-    "dicts, too deep": ("text", """
+    "dicts, too deep": ("TooLarge", """
         obj = {}
         for _ in range(150):
             obj = {"a": obj, "b": obj}
     """),
-    "dataclasses, too deep": ("text", """
+    "dataclasses, too deep": ("TooLarge", """
         import dataclasses
         @dataclasses.dataclass
         class Node:
@@ -472,7 +474,7 @@ def test_shared_expansion_is_bounded(name):
     unlimited = outcome(body)
     assert unlimited == (f"TooLarge {2**30}" if expected == "TooLarge" else expected)
     capped = outcome(body + "limit = 10_000")
-    assert capped == ("TooLarge 10000" if expected == "TooLarge" else expected)
+    assert capped == ("Unconvertible" if expected == "Unconvertible" else "TooLarge 10000")
 
 
 @pytest.mark.parametrize("limit", [None, 100 * 1024 * 1024])
@@ -492,29 +494,31 @@ def test_repeats_count_towards_max_bytes():
         normalize([row] * 20, max_bytes=1000)
 
 
-def test_large_cyclic_data_is_rendered_in_full():
-    cyclic: list = [[i] for i in range(100_000)]
+def test_large_cyclic_data_is_kept_in_full():
+    data = [[i] for i in range(100_000)]
+    cyclic: list = list(data)
     cyclic.append(cyclic)
-    n = normalize(cyclic)
-    assert n.kind == "text" and n.value.endswith("[99999], [...]]")
+    assert normalize(cyclic).value == [*data, "<circular reference>"]
 
 
-def test_fallback_renders_each_container_once():
-    shared = [1, 2]
-    a: list = [shared, shared, (), ()]
-    a.append(a)
-    assert normalize(a).value == "[[1, 2], <repeated list>, (), (), [...]]"
+def wrap(obj, times):
+    for _ in range(times):
+        obj = [obj]
+    return obj
 
 
 def test_depth_is_counted_through_a_repeat():
-    def wrap(obj, times):
-        for _ in range(times):
-            obj = [obj]
-        return obj
-
     shared = wrap([], 60)
-    assert normalize([shared, wrap(shared, 30)]).kind == "json"
-    assert normalize([shared, wrap(shared, 50)]).kind == "text"
+    assert "deeply" not in json.dumps(normalize([shared, wrap(shared, 30)]).value)
+    n = normalize([shared, wrap(shared, 50)])
+    assert n.value[0] == shared and n.value[1] == wrap("<nested too deeply>", 50)
+
+
+def test_a_truncated_copy_is_not_reused_where_the_whole_value_fits():
+    shared = wrap(["leaf"], 60)
+    n = normalize([wrap(shared, 60), shared])
+    assert "deeply" in json.dumps(n.value[0])
+    assert n.value[1] == shared
 
 
 @pytest.mark.parametrize("make", [
@@ -540,25 +544,41 @@ def test_generator_reusing_a_buffer_keeps_each_value():
     assert normalize(rows()).value == [{"v": [0]}, {"v": [1]}, {"v": [2]}]
 
 
-@pytest.mark.parametrize("obj, text", [
-    (types.SimpleNamespace(a=1), "namespace(a=1)"),
-    (collections.UserDict(a=1), "{'a': 1}"),
-    (types.MappingProxyType({"a": 1}), "{'a': 1}"),
-    (ValueError("boom"), "ValueError('boom')"),
+@pytest.mark.parametrize("obj, value", [
+    (types.SimpleNamespace(a=(1,)), {"a": [1]}),
+    (collections.UserDict(a=1), {"a": 1}),
+    (types.MappingProxyType({"a": 1}), {"a": 1}),
+    (collections.ChainMap({"a": 1}, {"b": 2}), {"a": 1, "b": 2}),
+    (collections.UserList([1, 2]), [1, 2]),
 ])
-def test_unknown_containers_are_rendered(obj, text):
-    assert normalize(obj).value == text
-    assert normalize([obj]).value == [text]
+def test_mapping_like_containers_are_expanded(obj, value):
+    assert normalize(obj).value == value
+    assert normalize([obj]).value == [value]
 
 
-@pytest.mark.parametrize("obj", [
-    (1,), {"a": [1, "b'c", None]}, {1}, set(), frozenset({2}), collections.deque([1]),
-    Point(1, 2), Pair(1, 2),
+def test_exceptions_use_str():
+    n = normalize(ValueError("boom"))
+    assert (n.kind, n.value) == ("text", "boom")
+
+
+@pytest.mark.parametrize("key", [
+    (1,), (), ("a", 2.5, None, True, b"x"), ((1, 2), "b'c"), Pair(1, "a"),
+    frozenset(), frozenset({2}), (dt.date(2026, 1, 2), Color.RED, Decimal("1.5")),
 ])
-def test_fallback_text_matches_str(obj):
-    holder: list = [obj]
-    holder.append(holder)
-    assert normalize(holder).value == str(holder)
+def test_container_keys_are_written_as_python_writes_them(key):
+    assert list(normalize({key: 1}).value) == [str(key)]
+
+
+def test_frozenset_keys_are_in_a_stable_order():
+    assert list(normalize({frozenset({10, 2}): 1}).value) == ["frozenset({2, 10})"]
+    code = ("import json, sys; sys.path.insert(0, sys.argv[1]); import _normalize; "
+            "print(json.dumps(_normalize.normalize("
+            "{(frozenset({'a', 'b', ('c', 1)}),): 1}).value))")
+    runtime = str(Path(_normalize.__file__).parent)
+    out = [subprocess.run([sys.executable, "-c", code, runtime], check=True, text=True,
+                          capture_output=True, env={**os.environ, "PYTHONHASHSEED": seed}).stdout
+           for seed in ("1", "2", "3")]
+    assert len(set(out)) == 1
 
 
 def test_bytes_are_counted_as_encoded():
@@ -724,10 +744,10 @@ def test_files_are_not_consumed(handle):
     assert "may be incomplete" in n.note
 
 
-def test_range_is_not_treated_as_consumed():
+def test_range_inside_a_cycle_keeps_its_values():
     a: list = [range(3)]
     a.append(a)
-    assert normalize(a).value == "[range(0, 3), [...]]"
+    assert normalize(a).value == [[0, 1, 2], "<circular reference>"]
 
 
 class Account(pydantic.BaseModel):
@@ -758,8 +778,8 @@ def test_excluded_and_secret_fields_stay_hidden():
     cyclic: list = [account(), Login("ann", "hunter2")]
     cyclic.append(cyclic)
     n = normalize(cyclic)
-    assert n.kind == "text" and "ann" in n.value
-    assert "hunter2" not in n.value and "s3cret" not in n.value
+    text = json.dumps(n.value)
+    assert "ann" in text and "hunter2" not in text and "s3cret" not in text
 
 
 def redact(_):
@@ -913,6 +933,14 @@ class HoldsIterator(pydantic.BaseModel):
     xs: Iterable[int]
 
 
+@dataclasses.dataclass(frozen=True)
+class Frozen:
+    inner: Any
+
+    def __hash__(self):
+        return 1
+
+
 def secretive():
     one = Annotated_(token="hunter2")
     return {
@@ -944,6 +972,10 @@ def secretive():
         "holds-iterator": HoldsIterator(token="hunter2", xs=[1]),
         "record-scalar": np.array([(account_with_secret(),)], dtype=[("m", object)])[0],
         "enum-key": {Holder_.ONE: 1},
+        "tuple-key": {(Annotated_(token="hunter2"), Frozen(account_with_secret())): 1},
+        "dataclass-key": {Frozen(account_with_secret()): 1},
+        "mappings": collections.ChainMap(collections.UserDict(m=account_with_secret())),
+        "user-list": collections.UserList([account_with_secret()]),
     }
 
 
@@ -1064,8 +1096,7 @@ def test_reused_object_keeps_each_value(box):
                 box.i = i
             yield box
 
-    values = normalize(rows()).value
-    assert len(set(values)) == 3 and not any("repeated" in v for v in values)
+    assert normalize(rows()).value == [{"i": 0}, {"i": 1}, {"i": 2}]
 
 
 # --- dict keys ------------------------------------------------------------------
