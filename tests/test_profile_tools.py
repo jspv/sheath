@@ -343,10 +343,22 @@ def test_stdio_args_credentials_are_noticed(tmp_path, args, index):
         assert value not in text
 
 
-def test_plain_header_and_assignment_args_are_quiet(tmp_path):
-    p = _load(tmp_path, '[mcp.s]\ncommand = "uvx"\n'
-                        'args = ["-e", "MODE=fast", "-c", "LEVEL=3 srv", "Accept: text/plain"]\n')
+def test_plain_args_are_quiet(tmp_path):
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uvx"\nargs = ["-c", "LEVEL=3 srv", "Accept: text/plain", '
+                        '"--port", "8080", "-v", "-p", "8080:80"]\n')
     assert not [n for n in p.notices if n.key.startswith("mcp.s.args")]
+
+
+def test_env_and_header_flag_values_are_redacted_whatever_the_name(tmp_path):
+    """A deliberate trade: a harmless value after -e or -H is noticed too, so none leaks."""
+    from sheath.profile_tools import _redacted_args
+
+    args = ["-e", "MODE=fast", "-H", "Accept: json", "-eLEVEL=3", "-HAccept: json"]
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uvx"\nargs = ' + json.dumps(args) + "\n")
+    assert [n.key for n in p.notices if n.key.startswith("mcp.s.args")] == [
+        "mcp.s.args[1]", "mcp.s.args[3]", "mcp.s.args[4]", "mcp.s.args[5]"]
+    assert _redacted_args(args) == ["-e", "MODE=***", "-H", "Accept: ***", "-eLEVEL=***",
+                                    "-HAccept: ***"]
 
 
 def test_redacted_args_keep_the_rest_of_the_item():
@@ -358,6 +370,17 @@ def test_redacted_args_keep_the_rest_of_the_item():
         "run", "-e", "GITHUB_TOKEN=***", "--header", "Authorization: ***",
         "-c", "API_KEY=*** srv", "--token=***", "--password", "***", "***", "img"]
     assert _credential_args(args) == [2, 4, 6, 7, 9, 10]
+    assert _redacted_args(["--env=API_KEY=x", "-H", "Bearer x", "--header", "Bearer y",
+                           "--header=Authorization: Bearer z", "-eGITHUB_TOKEN=w",
+                           "-HX-Api-Key:v", "-c", 'TOKEN="a b" srv', "--api-key", "k",
+                           "-e", "MODE=fast", "--port", "8080"]) == [
+        "--env=API_KEY=***", "-H", "***", "--header", "***",
+        "--header=Authorization: ***", "-eGITHUB_TOKEN=***",
+        "-HX-Api-Key: ***", "-c", "TOKEN=*** srv", "--api-key", "***",
+        "-e", "MODE=***", "--port", "8080"]
+    # An item shlex cannot parse: everything after a credential's "=" goes.
+    assert _redacted_args(['TOKEN="a b']) == ["TOKEN=***"]
+    assert _redacted_args(['x TOKEN="a b c']) == ["x TOKEN=***"]
     padded = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0NTY3ODk=="   # base64, ends in "=="
     assert _redacted_args(["serve", padded, "--x=sk-abc"]) == ["serve", "***", "--x=***"]
 

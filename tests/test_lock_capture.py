@@ -249,6 +249,32 @@ def test_mcp_args_redaction_is_the_loaders_check():
     assert changed == _credential_args(args) == [1, 5, 6, 8]
 
 
+@pytest.mark.parametrize("args, secret", [
+    (["--env=API_KEY=leak1"], "leak1"),
+    (["-H", "Bearer leak2"], "leak2"),
+    (["--header", "Bearer leak2b"], "leak2b"),
+    (["--header=Authorization: Bearer leak3"], "leak3"),
+    (["-c", 'TOKEN="leak4 more" srv'], "leak4"),
+    (["-eGITHUB_TOKEN=leak5"], "leak5"),
+])
+def test_mcp_arg_secrets_never_reach_the_lock(tmp_path, args, secret):
+    profile = load_profile(write_profile(
+        tmp_path, BASE + '[mcp.s]\ncommand = "srv"\nargs = ' + json.dumps(args) + "\n"))
+    text = lock_to_toml(capture_static(profile))
+    assert secret not in text
+    if secret == "leak4":
+        assert "more" not in text
+    assert [n for n in profile.notices if n.key.startswith("mcp.s.args")]
+
+
+def test_plain_mcp_args_kept_and_quiet(tmp_path):
+    args = ["--port", "8080", "-v", "-p", "8080:80"]
+    profile = load_profile(write_profile(
+        tmp_path, BASE + '[mcp.s]\ncommand = "srv"\nargs = ' + json.dumps(args) + "\n"))
+    assert capture_static(profile).config["mcp.s.args"] == args
+    assert not [n for n in profile.notices if n.key.startswith("mcp.s.args")]
+
+
 def test_url_path_credentials_are_documented():
     from sheath.lock_capture import _redact_url
 

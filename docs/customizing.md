@@ -306,8 +306,9 @@ description = "Read-only sales data."
   secret. The variable is read when the server starts, from the environment and then `./.env`
   (which is never exported into the process); an unset one fails the build with an error naming
   the variable. `validate` warns about an unset variable, a literal that looks like a credential
-  (in `env`, `headers` or a stdio server's `args`: a token-shaped value, `--token=...`, or the
-  item after `--password`), and a URL carrying user info or a secret query parameter. No notice
+  (in `env`, `headers` or a stdio server's `args`: a token-shaped value, `--token=...`, the
+  item after `--password`, `NAME=value` with a credential's name, and any value after `-e`,
+  `--env`, `-H` or `--header`, harmless or not), and a URL carrying user info or a secret query parameter. No notice
   shows the value. Pass a stdio server's secret through `env` rather than `args`.
   Note: a credential in a URL path is not detected; keep secrets in env.
 - **Each conversation gets its own server instance** (the profile wraps every server in

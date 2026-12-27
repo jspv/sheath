@@ -11,6 +11,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -142,14 +143,27 @@ def _is_local_ref(ref: str) -> bool:
 
 
 _HEADER_ITEM = re.compile(r"(?P<name>[A-Za-z0-9_-]+):(?P<space>\s*)(?P<value>\S.*)", re.DOTALL)
-_HEADER_FLAGS = ("--header", "-H")
+_VALUE_FLAGS = ("-e", "--env", "-H", "--header")   # each takes a NAME=value / Name: value
+_BARE_FLAG = re.compile(r"--?[A-Za-z0-9][A-Za-z0-9_-]*")   # a flag alone, nothing joined to it
 _REDACTED = "***"
 
 
-def _redact_token(token: str) -> str:
-    """One whitespace-free token, with a credential in it replaced by ``***``: the value of
-    ``NAME=value`` or ``--name=value`` where the name is a credential's or the value is
-    token-shaped, or the whole token when it is token-shaped itself."""
+def _redact_flag_value(item: str) -> str:
+    """The item after an env or header flag: its name kept, its value (after the first ``=`` or
+    ``:``) as ``***``, whatever the name; the whole item when it has no name."""
+    seps = [i for i in (item.find("="), item.find(":")) if i > 0]
+    if not seps:
+        return _REDACTED
+    at = min(seps)
+    if not item[at + 1:].strip():
+        return item              # NAME= with no value carries nothing
+    return item[:at] + ("=" if item[at] == "=" else ": ") + _REDACTED
+
+
+def _redact_token(token: str) -> str | None:
+    """A free token with its credential replaced by ``***``, or ``None`` when it has none: the
+    value of ``NAME=value`` where the name is a credential's, a token-shaped token, or a
+    token-shaped value."""
     name, sep, value = token.partition("=")
     assignment = bool(sep and name and value)
     if assignment and _name_is_credential(name):
@@ -158,28 +172,69 @@ def _redact_token(token: str) -> str:
         return _REDACTED            # before the next test: base64 padding is not an "="
     if assignment and _looks_like_credential("", value):
         return name + "=" + _REDACTED
-    return token
+    return None
+
+
+def _redact_free(item: str) -> str:
+    """An item that follows no value-carrying flag, with each credential token redacted. The
+    item is split as a shell would (``TOKEN="a b"`` is one token, redacted whole); when it does
+    not parse, by whitespace, and everything after a redacted ``=`` goes."""
+    try:
+        tokens = shlex.split(item, posix=True)
+    except ValueError:
+        out = []
+        for part in re.split(r"(\s+)", item):
+            red = _redact_token(part) if part and not part.isspace() else None
+            if red is not None and red.endswith("=" + _REDACTED):
+                out.append(red)
+                break               # an unbalanced quote may carry the value to the end
+            out.append(part if red is None else red)
+        return "".join(out)
+    reds = [_redact_token(t) for t in tokens]
+    if all(r is None for r in reds):
+        return item
+    if len(tokens) == 1:
+        return reds[0]  # type: ignore[return-value]
+    return " ".join(shlex.quote(t) if r is None else r for t, r in zip(tokens, reds))
 
 
 def _redacted_args(args: tuple[str, ...] | list[str]) -> list[str]:
-    """``args`` with every literal credential replaced by ``***``, keeping the rest of its item
-    (``GITHUB_TOKEN=***``, ``Authorization: ***``). Flagged: the value of a ``Header: value``
-    item after ``--header``/``-H`` or of one whose name is a credential's; the item after a
-    ``--name`` flag that names a credential; and, in each whitespace-separated token of an
-    item, a ``NAME=value`` value whose name is a credential's or that is token-shaped, or a
-    token-shaped token. The lock writes these; ``_credential_args`` notices them."""
+    """``args`` with every literal credential replaced by ``***``, the rest of its item kept.
+
+    - After a value-carrying flag (``-e``, ``--env``, ``-H``, ``--header``) the item's value is
+      redacted whatever its name (``MODE=***``, ``Accept: ***``), the whole item when it has no
+      ``=`` or ``:`` (``-H "Bearer x"``). After a flag whose name is a credential's
+      (``--password``), the whole item.
+    - A joined ``--flag=rest``, ``-eNAME=value`` or ``-HName: value`` is treated as ``rest``
+      after its flag.
+    - Anywhere else: a ``Name: value`` item whose name is a credential's, and each free token
+      (split as a shell would) that is ``NAME=value`` with a credential's name, token-shaped,
+      or has a token-shaped value.
+
+    A deliberate trade: a harmless value after an env or header flag is redacted and noticed
+    too, so that no secret reaches the lock. ``_credential_args`` notices exactly these."""
     out = []
     for i, arg in enumerate(args):
         prev = args[i - 1] if i else ""
+        flag, eq, rest = arg.partition("=")
         header = _HEADER_ITEM.fullmatch(arg)
-        if header and (prev in _HEADER_FLAGS or _name_is_credential(header["name"])):
-            out.append(header["name"] + ":" + (header["space"] or " ") + _REDACTED)
-        elif (arg and not arg.startswith("-") and prev.startswith("-") and "=" not in prev
-              and _name_is_credential(prev)):
+        if prev in _VALUE_FLAGS:
+            out.append(_redact_flag_value(arg))
+        elif arg and _BARE_FLAG.fullmatch(prev) and _name_is_credential(prev):
             out.append(_REDACTED)
+        elif arg.startswith("--") and eq:
+            if flag in _VALUE_FLAGS:
+                out.append(flag + "=" + _redact_flag_value(rest))
+            elif _name_is_credential(flag) and rest:
+                out.append(flag + "=" + _REDACTED)
+            else:
+                out.append(flag + "=" + _redact_free(rest))
+        elif len(arg) > 2 and arg[:2] in ("-e", "-H"):
+            out.append(arg[:2] + _redact_flag_value(arg[2:]))
+        elif header and _name_is_credential(header["name"]):
+            out.append(header["name"] + ": " + _REDACTED)
         else:
-            out.append("".join(part if part.isspace() or not part else _redact_token(part)
-                               for part in re.split(r"(\s+)", arg)))
+            out.append(_redact_free(arg))
     return out
 
 
