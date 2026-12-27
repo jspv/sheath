@@ -312,11 +312,13 @@ def write_lock(folder: str | Path, lock: Lock) -> Path:
 
 # Config keys whose every change is security-relevant. Spawn and a role's write_to count only
 # when they widen, a protective fragment when its text changes; compare() checks those itself.
-# The spec's list, extended: where the model is reached and what the sandbox installs.
+# The spec's list, extended: how and where the model is reached (and with which key's
+# variable), and what the sandbox installs.
 SECURITY_KEYS: frozenset[str] = frozenset({
     "sandbox.backend", "sandbox.network", "sandbox.require_isolation", "sandbox.pip_packages",
     "fetch.allow_private_hosts", "fetch.allowed_schemes",
     "model.store", "model.provider", "model.base_url", "model.azure_endpoint",
+    "model.client_factory", "model.api_key", "sandbox.preinstalled",
 })
 
 DriftKind = Literal["config", "prompt", "tool", "mcp", "code", "model", "version"]

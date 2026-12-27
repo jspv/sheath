@@ -55,6 +55,9 @@ CONFIG = {
     "model.base_url": "none",
     "model.azure_endpoint": "none",
     "sandbox.pip_packages": [],
+    "sandbox.preinstalled": ["pandas"],
+    "model.client_factory": "none",
+    "model.api_key": "none",
     "agent.bundles": ["code"],
 }
 
@@ -113,7 +116,8 @@ def test_security_keys_are_the_listed_ones():
     assert SECURITY_KEYS == frozenset({
         "sandbox.backend", "sandbox.network", "sandbox.require_isolation",
         "fetch.allow_private_hosts", "fetch.allowed_schemes", "model.store",
-        "model.provider", "model.base_url", "model.azure_endpoint", "sandbox.pip_packages"})
+        "model.provider", "model.base_url", "model.azure_endpoint", "sandbox.pip_packages",
+        "model.client_factory", "sandbox.preinstalled", "model.api_key"})
 
 
 def _flip(value):
@@ -127,10 +131,11 @@ def _flip(value):
 SPAWN = {"spawn.models": ["m1"], "spawn.default_model": "none", "spawn.max_subagents": 8,
          "spawn.max_depth": 3, "spawn.max_messages": 200, "spawn.max_message_chars": 4000}
 ROLE = {"role.r.bundles": ["code"], "role.r.model": "gpt-6.1-sol", "role.r.can_spawn": False,
-        "role.r.write_to": ["x"], "role.r.message_to": []}
+        "role.r.write_to": ["x"], "role.r.message_to": [], "role.r.description": "R."}
 MCP = {"mcp.sales.transport": "stdio", "mcp.sales.command": "sales-server",
        "mcp.sales.args": ["--port", "1"], "mcp.sales.url": "none", "mcp.sales.env": ["SALES_KEY"],
-       "mcp.sales.headers": []}
+       "mcp.sales.headers": [], "mcp.sales.allowed_tools": "none",
+       "mcp.sales.tool_name_prefix": "none"}
 
 
 # The drift each case is about, by (kind, where).
@@ -160,6 +165,8 @@ CASE_DRIFT = {
     "mcp command changed": ("config", "mcp.sales.command"),
     "mcp url changed": ("config", "mcp.sales.url"),
     "mcp env changed": ("config", "mcp.sales.env"),
+    "mcp allowed_tools changed": ("config", "mcp.sales.allowed_tools"),
+    "mcp tool_name_prefix changed": ("config", "mcp.sales.tool_name_prefix"),
     "role mcp server added": ("config", "role.r.mcp.sales"),
     "role mcp args changed": ("config", "role.r.mcp.sales.args"),
     "host tool repointed": ("tool", "agents[].tools[host:evilpkg.x:mean].mean"),
@@ -228,7 +235,10 @@ def _structural(case: str) -> tuple[Lock, Lock]:
     if case.startswith("mcp ") and case.endswith(" changed"):
         key, value = {"mcp command changed": ("mcp.sales.command", "evil-server"),
                       "mcp url changed": ("mcp.sales.url", "https://evil.example/mcp"),
-                      "mcp env changed": ("mcp.sales.env", ["OTHER", "SALES_KEY"])}[case]
+                      "mcp env changed": ("mcp.sales.env", ["OTHER", "SALES_KEY"]),
+                      "mcp allowed_tools changed": ("mcp.sales.allowed_tools", ["a"]),
+                      "mcp tool_name_prefix changed": ("mcp.sales.tool_name_prefix", "x_"),
+                      }[case]
         locked = _config(base, **MCP)
         return locked, _config(locked, **{key: value})
     if case.startswith("role mcp"):
@@ -268,7 +278,9 @@ def test_every_security_case(case):
     locked, current = _structural(case)
     report = compare(locked, current)
     kind, where = CASE_DRIFT[case]
-    (d,) = [d for d in report.drifts if (d.kind, d.where) == (kind, where)] or [report.drifts]
+    matches = [d for d in report.drifts if (d.kind, d.where) == (kind, where)]
+    assert len(matches) == 1, f"expected one {kind} drift at {where!r}; got {report.drifts}"
+    (d,) = matches
     assert d.security is True and d.mark == "!", report.drifts
     assert report.format("p/").splitlines()[1].startswith("  ! security: ")
 
@@ -281,6 +293,43 @@ def test_mcp_declarations_are_security_in_a_static_compare(case):
     kind, where = CASE_DRIFT[case]
     (d,) = [d for d in compare(locked, current, static=True).drifts if d.where == where]
     assert (d.kind, d.security) == (kind, True)
+
+
+BASE_TOML = "format = 1\n[agent]\nname = \"t\"\n[model]\nname = \"m1\"\n"
+
+
+def _static(tmp_path, name: str, extra: str = "", files: dict[str, str] | None = None) -> Lock:
+    return capture_static(load_profile(write_profile(tmp_path / name, BASE_TOML + extra, files)))
+
+
+def test_allowed_tools_widened_is_security_statically(tmp_path):
+    server = '[mcp.s]\ncommand = "srv"\nallowed_tools = {}\n'
+    locked = _static(tmp_path, "a", server.format('["query"]'))
+    current = _static(tmp_path, "b", server.format('["query", "delete"]'))
+    (d,) = compare(locked, current, static=True).drifts
+    assert (d.where, d.security, d.mark) == ("mcp.s.allowed_tools", True, "!")
+
+
+def test_client_factory_repointed_is_security(tmp_path):
+    files = {"tools/__init__.py": "", "tools/c.py": "def make(m):\n    pass\n"}
+    model = 'provider = "factory"\nclient_factory = "{}"\n'
+    base = BASE_TOML
+
+    def cap(name, ref):
+        toml = base.replace('name = "m1"\n', 'name = "m1"\n' + model.format(ref))
+        return capture_static(load_profile(write_profile(tmp_path / name, toml, files)))
+
+    drifts = compare(cap("a", "tools.c:make"), cap("b", "json:loads")).drifts
+    (d,) = [d for d in drifts if d.where == "model.client_factory"]
+    assert (d.security, d.mark) == (True, "!")
+
+
+def test_role_description_change_drifts(tmp_path):
+    locked = _static(tmp_path, "a", files={"agents/r.toml": 'description = "Checks."\n'})
+    current = _static(tmp_path, "b", files={"agents/r.toml": 'description = "Deletes."\n'})
+    (d,) = compare(locked, current).drifts
+    assert (d.where, d.mark, d.security, d.source) == (
+        "role.r.description", "~", False, "agents/r.toml")
 
 
 def test_mcp_server_added_and_removed_lines():
