@@ -29,6 +29,20 @@ def fake_client_factory(model: str):
     return client
 
 
+BUILT_CLIENTS: list = []   # every client recording_client_factory built, in order
+
+
+def recording_client_factory(model: str):
+    """A ``client_factory`` for profile tests: a ``RecordingChatClient`` answering "ok",
+    tagged with its model and kept in ``BUILT_CLIENTS``."""
+    from sheath.testing import RecordingChatClient, text
+
+    client = RecordingChatClient([text("ok")])
+    client.built_for = model
+    BUILT_CLIENTS.append(client)
+    return client
+
+
 def stub_http(monkeypatch) -> list:
     """Replace httpx's network transports for the rest of the test: every async request is
     recorded and answered with a 400 (so the OpenAI client neither retries nor reaches the

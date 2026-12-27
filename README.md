@@ -19,7 +19,7 @@ This is **v1: the general substrate**. Specific problems plug in later as user-s
 - **Live status.** Built-in, developer (`report_progress`), and MCP-server progress all stream through one `on_status` feed, `--verbose`, or AG-UI events.
 - **AG-UI / CopilotKit.** Stream answer text, tool-call visibility, and status as AG-UI events; frontend tools, shared state, human-in-the-loop, and multi-turn history all work.
 - **Confined by construction.** One session root holds everything; every model-supplied path passes through a single `safe_path` chokepoint, and the container sandbox tier (real isolation) is the default, and parent-side fetches are filtered against internal address space.
-- **Profiles, pinned.** A profile folder (`sheath.toml` plus Markdown) defines one agent without code, and `sheath lock` pins what it turns into, so every run reports any drift. The guide is [`docs/customizing.md`](docs/customizing.md).
+- **Profiles, pinned and tested.** A profile folder (`sheath.toml` plus Markdown) defines one agent without code, `sheath lock` pins what it turns into, so every run reports any drift, and `sheath test` runs the test cases kept in the folder. The guide is [`docs/customizing.md`](docs/customizing.md).
 
 ## Table of contents
 
@@ -134,6 +134,7 @@ To run with a [profile](#profiles-configure-sheath-without-code) (a folder that 
 uv run sheath init my-agent                # create a starter profile
 uv run sheath validate my-agent            # check it, offline
 uv run sheath run my-agent "<task>"        # run one task with it (-v, --root as above)
+uv run sheath test my-agent                # run its test cases, tests/*.toml (--model, -j, --json)
 uv run sheath lock my-agent                # pin it: write my-agent/sheath.lock (--check, --diff, --static, --probe)
 uv run sheath schema                       # print the JSON Schema for sheath.toml (--role for role files)
 ```
@@ -178,7 +179,7 @@ The quickstarts above and the guides below are each worked examples. Three runna
 |---|---|
 | [`examples/copilotkit/`](https://github.com/jspv/sheath/tree/main/examples/copilotkit) | **Full end-to-end app:** a CopilotKit chat UI + a FastAPI AG-UI backend with an **MCP server** wired in — ask a data question and watch the agent call the MCP tool, spill the result to a handle, and run sandboxed Python to answer |
 | [`examples/agui_server.py`](https://github.com/jspv/sheath/blob/main/examples/agui_server.py) | The minimal AG-UI backend: a FastAPI endpoint that streams a sheath run as SSE |
-| [`examples/profiles/csv-analyst/`](https://github.com/jspv/sheath/tree/main/examples/profiles/csv-analyst) | A working profile: an analyst for CSV files the user supplies, with plan/todos/verify on, one local tool, a tool-description override and its `sheath.lock` |
+| [`examples/profiles/csv-analyst/`](https://github.com/jspv/sheath/tree/main/examples/profiles/csv-analyst) | A working profile: an analyst for CSV files the user supplies, with plan/todos/verify on, one local tool, a tool-description override, its `sheath.lock` and two test cases on a fixture CSV |
 | [Use it as a MAF agent](#use-it-as-a-maf-agent) | Building and driving the agent with the ordinary MAF agent surface (`run` / streaming / threads / workflows) |
 | [Bring your own model client](#bring-your-own-model-client) | Injecting an Azure / Foundry / custom-auth chat client |
 | [Sessions: one-shot vs continuous](#sessions-one-shot-vs-continuous) | Persistent multi-turn conversations with a shared workspace |
@@ -199,6 +200,7 @@ A **profile** is a folder (`sheath.toml` plus Markdown) that defines one agent: 
 sheath init my-agent              # sheath.toml, instructions.md, AGENTS.md, .gitignore, sheath.schema.json
 sheath validate my-agent          # offline: imports no tool code, starts no server, calls no model
 sheath run my-agent "Total EU revenue in 2025, excluding invalid rows?"
+sheath test my-agent              # run the test cases in my-agent/tests/ against the real model
 sheath lock my-agent              # pin what the folder turns into: writes sheath.lock
 ```
 
@@ -233,7 +235,9 @@ result = agent.solve("Total EU revenue in 2025, excluding invalid rows?")
 
 **Pinning a profile.** `sheath lock <dir>` writes `sheath.lock`: the versions, the effective configuration, the full text of every instruction each agent is sent, every tool's description and schema, and a digest of the profile's code. Commit it with the profile. A sheath upgrade that changes a prompt or tool, an MCP server that adds a tool, or an edit to `tools/` then shows up as drift: `sheath lock <dir> --check` exits 1 on it (`--static` checks without starting MCP servers or needing secrets, for CI), `--diff` shows the text, and security-relevant changes are listed first, marked `!`. Every run built from a profile (`sheath run`, `Sheath.from_profile`) compares itself with the lock and reports drift once per conversation as a `SheathDriftWarning` and a status event; drift never stops the run unless the host escalates it with `warnings.filterwarnings("error", category=SheathDriftWarning)`. What the host adds in Python is not locked. How to use it, read a report and run it in CI: [Pinning a profile: sheath.lock](docs/customizing.md#11-pinning-a-profile-sheathlock).
 
-Profile tools are trusted host code: every tool a profile names is imported into the host process and runs outside the sandbox when the model calls it. The full guide, including the instruction fragments, tools, MCP servers, sub-agents, model providers, the lock, the hazards to know and how to move a workload from a coding-agent session, is [`docs/customizing.md`](docs/customizing.md). A worked example is [`examples/profiles/csv-analyst/`](examples/profiles/csv-analyst/).
+**Testing a profile.** A test case is `tests/<name>.toml` in the profile: a task, optional input files from the folder, and deterministic checks on the run (`answer_contains`, `answer_not_contains`, `answer_matches`, `tool_called`, `tool_not_called`, `file_exists`, `handle_kind`); no model grades the answer. `sheath test <dir> [case ...]` runs each case in its own conversation with the real model and tools, and reports pass or fail per check, the answer, the tools used, the lock check's report and the kept workspace. It exits 0 when every case passes, 1 on a failed check and 2 on a run error; `--json` prints one JSON document for a coding agent or CI, `--model` runs the top agent on another model to compare, and `-j N` runs cases at once. Drift is reported, never failed. Tests run the profile for real, tools' side effects included, and cost money. From Python: `sheath.test_profile(...)`. See [Testing a profile: sheath test](docs/customizing.md#12-testing-a-profile-sheath-test).
+
+Profile tools are trusted host code: every tool a profile names is imported into the host process and runs outside the sandbox when the model calls it. The full guide, including the instruction fragments, tools, MCP servers, sub-agents, model providers, the lock, profile tests, the hazards to know and how to move a workload from a coding-agent session, is [`docs/customizing.md`](docs/customizing.md). A worked example is [`examples/profiles/csv-analyst/`](examples/profiles/csv-analyst/).
 
 ### Use it as a MAF agent
 
@@ -859,11 +863,11 @@ sheath/
   prompts.py     named instruction fragments (FRAGMENTS) and PromptOverrides
   behaviors.py   opt-in plan / todos / verify
   profiles.py    load_profile(): a profile folder -> a checked, frozen Profile (offline)
-  profile_*.py   profile key tables, tools/MCP, roles, overrides, JSON Schema, build
+  profile_*.py   profile key tables, tools/MCP, roles, overrides, JSON Schema, build, tests
   lock*.py       sheath.lock: the lock format and comparison, its capture, the run-time check
   templates/profile/  what `sheath init` writes
   api.py         Sheath / solve() / Result / Sheath.from_profile
-  cli.py         thin streaming CLI, plus init / validate / run / lock / schema
+  cli.py         thin streaming CLI, plus init / validate / run / test / lock / schema
 docs/customizing.md  the customization guide (profiles)
 docs/superpowers/  design specs + phased implementation plans
 examples/          runnable samples (minimal AG-UI server; full CopilotKit + MCP app; profiles/)
@@ -873,13 +877,12 @@ tests/             mirror of the package (unit + integration + security tests)
 
 ## Roadmap
 
-**Implemented:** foundation (handles, sandbox, path-jail); the agent loop + tool surface; the `Sheath`/`solve()` API + CLI; web research (Tavily search/extract, Markdown fetch); **document ingestion** (`read_document` via Docling — PDF/spreadsheet → Markdown with tables); **live status updates** (built-in, developer, and MCP tools → an `on_status` feed / `--verbose`); an **AG-UI / CopilotKit** integration (`Sheath.agui_stream`); a **container sandbox tier** (hardened Podman/Docker isolation behind `SandboxExecutor`); a **session lifecycle** model (ephemeral one-shot `solve`; persistent continuous `aopen`/`aask`/`aclose` with optional idle TTL); and **agent profiles** (named instruction fragments with overrides, opt-in plan/todos/verify, a version-controlled profile folder with `sheath init` / `validate` / `run` / `schema` and `Sheath.from_profile`, and the **profile lock**: `sheath lock` and a drift check on every run).
+**Implemented:** foundation (handles, sandbox, path-jail); the agent loop + tool surface; the `Sheath`/`solve()` API + CLI; web research (Tavily search/extract, Markdown fetch); **document ingestion** (`read_document` via Docling — PDF/spreadsheet → Markdown with tables); **live status updates** (built-in, developer, and MCP tools → an `on_status` feed / `--verbose`); an **AG-UI / CopilotKit** integration (`Sheath.agui_stream`); a **container sandbox tier** (hardened Podman/Docker isolation behind `SandboxExecutor`); a **session lifecycle** model (ephemeral one-shot `solve`; persistent continuous `aopen`/`aask`/`aclose` with optional idle TTL); and **agent profiles** (named instruction fragments with overrides, opt-in plan/todos/verify, a version-controlled profile folder with `sheath init` / `validate` / `run` / `schema` and `Sheath.from_profile`, the **profile lock**: `sheath lock` and a drift check on every run, and **profile tests**: `sheath test`).
 
 The **security-hardening phase** (zero-trust handle metadata, container-by-default, egress guard, per-conversation tools) and the **workspace trust zones** work (read-only harness state in the sandbox, per-run exchange directory, bounded tool results and reads) are delivered; see [`docs/ROADMAP.md`](https://github.com/jspv/sheath/blob/main/docs/ROADMAP.md) for residuals.
 
 **Planned** (documented under [`docs/superpowers/`](https://github.com/jspv/sheath/tree/main/docs/superpowers)):
 
-- **Profile tests** — `sheath test` (deterministic test cases kept in the profile, run against the real model).
 - **Micro-VM sandbox tier** — gVisor / Firecracker, behind the same `SandboxExecutor` interface.
 - **MAF skills + memory providers** (v1.1) and a MAF Workflow durability / HITL outer shell.
 

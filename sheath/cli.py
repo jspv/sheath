@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sys
 import warnings
@@ -16,19 +17,21 @@ from .lock import LOCK_FILE, LockError, SheathDriftWarning, compare, read_lock
 from .lock_capture import capture_static
 from .lock_runtime import is_lock_notice
 from .sandbox import SandboxRuntimeUnavailable
-from .profile_schema import profile_schema, role_schema
+from .profile_schema import case_schema, profile_schema, role_schema
+from .profile_tables import Problem
 from .profiles import Profile, ProfileError, load_profile
 from .prompts import FRAGMENTS
 from .status import StatusEvent
 
-SUBCOMMANDS = ("init", "validate", "run", "schema", "lock")
+SUBCOMMANDS = ("init", "validate", "run", "schema", "lock", "test")
 
 _EPILOG = """\
 profile commands (a folder holding sheath.toml):
   sheath init <dir> [--name NAME] [--export-instructions]   create a starter profile
   sheath validate <dir>                                     check a profile offline
   sheath run <dir> "<task>" [-v] [--root R]                 run a task with a profile
-  sheath schema [--role]                                    print the JSON Schema
+  sheath test <dir> [case ...] [--model M] [-j N] [--json]  run a profile's test cases
+  sheath schema [--role | --test]                           print the JSON Schema
   sheath lock <dir> [--check [--static]|--diff|--probe]     pin a profile in sheath.lock
 """
 
@@ -298,11 +301,144 @@ def _cmd_run(argv: list[str], client) -> int:
     return _print_result(result)
 
 
+def _test_status_printer(verbose: bool) -> Callable[[StatusEvent], None] | None:
+    """``sheath test``'s status sink: with ``verbose``, each event but the lock check's (the
+    report carries those, once per case) as ``--verbose`` prints it, on stderr."""
+    if not verbose:
+        return None
+    printer = make_status_printer()
+
+    def on_status(event: StatusEvent) -> None:
+        if not is_lock_notice(event):
+            printer(event)
+
+    return on_status
+
+
+class _UsageError(Exception):
+    pass
+
+
+def _redacted_error(e: BaseException, profile: Profile | None) -> str:
+    """``<Type>: <message>`` with every secret ``profile`` declares redacted; only the type
+    when there is no profile to redact with, or its redactor fails (say less rather than
+    leak)."""
+    from .api import _declared_redactor
+
+    text = f"{type(e).__name__}: {e}"
+    if profile is None:
+        return type(e).__name__
+    try:
+        redact = _declared_redactor(profile)
+        return text if redact is None else redact(text)
+    except Exception:  # noqa: BLE001
+        return type(e).__name__
+
+
+class _ReportingParser(argparse.ArgumentParser):
+    """A parser whose usage errors raise ``_UsageError`` instead of exiting 2, so ``sheath
+    test`` reports them as it reports a bad case file (exit 1; one JSON document with
+    ``--json``) and exit 2 keeps meaning a run error. ``--help`` still exits 0."""
+
+    def error(self, message: str):
+        raise _UsageError(message)
+
+
+def _cmd_test(argv: list[str], client) -> int:
+    p = _ReportingParser(
+        prog="sheath test",
+        description="Run a profile's test cases (tests/<name>.toml). This runs the profile "
+                    "for real: its tools are imported, its MCP servers started and their side "
+                    "effects happen. Exit 0 if every case passes; 1 on a failed check, and "
+                    "also, before any case runs, on a usage error, a profile or case file with "
+                    "errors, an unknown case name or no cases; 2 on a run error (2 wins over "
+                    "1).")
+    p.add_argument("dir")
+    p.add_argument("cases", nargs="*", help="Case names to run (default: all).")
+    p.add_argument("--model", default=None,
+                   help="Run the top agent on this model instead of the profile's.")
+    p.add_argument("-j", "--jobs", type=int, default=1, help="Cases to run at once.")
+    p.add_argument("--json", action="store_true", help="Print the report as JSON.")
+    p.add_argument("--root", default=None, help="Workspace root dir.")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="Print live tool status to stderr as the cases run.")
+    from .profile_tests import test_profile
+
+    def fail(errors: list[dict], lines: list[str], *, as_json: bool | None = None,
+             code: int = 1) -> int:
+        # --json: stdout is one JSON document whatever happens; the text goes to stderr.
+        as_json = args.json if as_json is None else as_json
+        out = sys.stderr if as_json else sys.stdout
+        for line in lines:
+            print(line, file=out)
+        if as_json:
+            shown = None if args is None else args.dir   # null: the command line was not read
+            print(json.dumps({"profile": shown, "errors": errors, "exit_code": code}, indent=2))
+        return code
+
+    args = None
+    try:
+        args = p.parse_args(argv)
+    except _UsageError as e:
+        # A typo in a flag is a usage error (exit 1), not a run error (exit 2).
+        message = f"{e}. Fix: see sheath test --help."
+        # --json, --json=VALUE, or a prefix argparse would take for it (--js, --jso).
+        wants_json = any(a.startswith("--js") and "--json".startswith(a.partition("=")[0])
+                         for a in argv)
+        return fail([{"message": message}], [f"error: {message}"], as_json=wants_json)
+
+    # Profile tools run in this process, so a tool's print() would land on stdout; under
+    # --json, stdout holds only the JSON document, so everything else printed goes to stderr.
+    quiet = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
+    profile = None
+    try:
+        with quiet:
+            # Loaded here only to print its notices. test_profile loads it again from the path,
+            # not this Profile, so the report and the lock notices name the folder as typed.
+            profile = load_profile(args.dir)
+            for notice in profile.notices:
+                print(f"notice: {notice}", file=sys.stderr)
+            with warnings.catch_warnings():
+                # The report carries each case's lock check once; Python's own display of a
+                # SheathDriftWarning would print it a second time.
+                warnings.simplefilter("ignore", SheathDriftWarning)
+                report = test_profile(args.dir, args.cases or None,
+                                      model=args.model, jobs=args.jobs, root_dir=args.root,
+                                      on_status=_test_status_printer(args.verbose),
+                                      _client=client)
+    except ProfileError as e:
+        errors = [{"file": q.file, "key": q.key, "message": q.message, "fix": q.fix}
+                  if isinstance(q, Problem) else {"message": str(q)} for q in e.problems]
+        return fail(errors, [f"error: {q}" for q in e.problems] + [f"{len(e.problems)} error(s)"])
+    except (ValueError, TypeError) as e:
+        return fail([{"message": str(e)}], [f"error: {e}", "1 error(s)"])
+    except Exception as e:
+        if not args.json:
+            raise
+        # --json: still one JSON document. An unexpected failure is a run error (exit 2), its
+        # message redacted of the profile's declared secrets, or cut to its type without them.
+        message = _redacted_error(e, profile)
+        return fail([{"message": message}], [f"error: {message}", "1 error(s)"], code=2)
+    if not report.cases:
+        message = (f"{args.dir} has no test cases. Fix: add tests/<name>.toml (a task and "
+                   "[[check]] tables); see section 12, \"Testing a profile: sheath test\", of "
+                   "docs/customizing.md.")
+        return fail([{"message": message}], [f"error: {message}"])
+    if args.json:
+        print(json.dumps(report.to_json(), indent=2))
+    else:
+        print(report.format(), end="")
+    return report.exit_code
+
+
 def _cmd_schema(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="sheath schema", description="Print a JSON Schema.")
-    p.add_argument("--role", action="store_true", help="The role-file schema.")
+    which = p.add_mutually_exclusive_group()
+    which.add_argument("--role", action="store_true", help="The role-file schema.")
+    which.add_argument("--test", action="store_true", help="The test-case schema.")
     args = p.parse_args(argv)
-    print(json.dumps(role_schema() if args.role else profile_schema(), indent=2))
+    schema = case_schema() if args.test else role_schema() if args.role else profile_schema()
+    print(json.dumps(schema, indent=2))
     return 0
 
 
@@ -318,6 +454,8 @@ def run_cli(argv: list[str] | None = None, client=None) -> int:
             return _cmd_run(rest, client)
         if command == "lock":
             return _cmd_lock(rest)
+        if command == "test":
+            return _cmd_test(rest, client)
         return _cmd_schema(rest)
     args = build_parser().parse_args(argv)
     on_status = make_status_printer() if args.verbose else None

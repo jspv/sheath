@@ -159,7 +159,8 @@ class Sheath:
     @classmethod
     def from_profile(cls, profile: Profile | str | os.PathLike, *,
                      root_dir: str | os.PathLike | None = None, _lock_check: bool = True,
-                     _lock_folder: str | None = None, **kwargs: Any) -> Sheath:
+                     _lock_folder: str | None = None, _lock_warn: bool = True,
+                     _observe: Callable[[str], list] | None = None, **kwargs: Any) -> Sheath:
         """Build a Sheath from a profile folder (loaded with ``load_profile``) or a loaded
         ``Profile``. This imports the tool and client-factory references the profile names.
 
@@ -186,7 +187,16 @@ class Sheath:
         raised once the turn ends. The keywords given here, and a call's own overrides, are
         not locked and never drift: they are named in a ``not locked: ...`` line and what they
         replace is left out of the comparison. ``_lock_check=False`` (the lock capture's) turns the check off;
-        ``_lock_folder`` is the folder as the reports name it (default: as given).
+        ``_lock_folder`` is the folder as the reports name it (default: as given);
+        ``_lock_warn=False`` (the profile test runner's) gives drift as the status event only,
+        never as a ``SheathDriftWarning``, so no warnings filter can make it abort the run.
+
+        ``_observe`` (the profile test runner's tool recorder) is called with each agent's path
+        (``""`` for the top agent) and returns middleware that only watches. The top agent's
+        is added after any host ``middleware``, and each sub-agent's after the host's own
+        ``subagent_middleware``, which it wraps. It is not a host keyword: the lock check never
+        names it, and it turns no comparison off. The top agent's is built once per ``Sheath``
+        and shared by its conversations.
         """
         unknown = sorted(set(kwargs) - _INIT_KEYWORDS)
         if unknown:
@@ -206,7 +216,7 @@ class Sheath:
         if _lock_check:
             from .lock_runtime import LockCheck
 
-            check = LockCheck(profile, folder or str(profile.root), kwargs)
+            check = LockCheck(profile, folder or str(profile.root), kwargs, warn=_lock_warn)
             built = check.tag(built)
         merged = {**built, **kwargs}
         agent_kwargs = _merge_agent_kwargs(built.get("agent_kwargs") or {},
@@ -216,6 +226,8 @@ class Sheath:
         if root_dir is not None:
             merged["config"] = dataclasses.replace(merged.get("config") or SheathConfig(),
                                                    root_dir=Path(root_dir))
+        if _observe is not None:
+            merged = _observed(merged, _observe)
         sheath = cls(**merged)
         sheath._lock_check = check
         sheath._redact = _declared_redactor(profile)
@@ -379,6 +391,27 @@ def _declared_redactor(profile: Profile) -> Callable[[str], str] | None:
     if not servers:
         return None
     return lambda text: redact_declared(text, servers)
+
+
+def _observed(merged: dict[str, Any], observe: Callable[[str], list]) -> dict[str, Any]:
+    """``merged`` (``Sheath`` keywords) with ``observe``'s middleware added: the top agent's
+    after its ``agent_kwargs`` middleware, and each sub-agent's after the host's
+    ``subagent_middleware`` (wrapped, so the host's still runs)."""
+    from .delegation import middleware_for
+
+    host = merged.get("subagent_middleware")
+
+    def subagent_middleware(path: str) -> list:
+        return [*middleware_for(host, path), *observe(path)]
+
+    out = dict(merged)
+    out["subagent_middleware"] = subagent_middleware
+    agent_kwargs = dict(out.get("agent_kwargs") or {})
+    own = agent_kwargs.get("middleware")
+    own = [] if own is None else list(own) if isinstance(own, (list, tuple)) else [own]
+    agent_kwargs["middleware"] = [*own, *observe("")]
+    out["agent_kwargs"] = agent_kwargs
+    return out
 
 
 def _given(**kwargs: Any) -> dict[str, Any]:

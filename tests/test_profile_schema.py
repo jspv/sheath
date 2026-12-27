@@ -317,3 +317,53 @@ def test_docs_name_only_real_commands():
                        _docs(PROFILE_DOCUMENT), _docs(ROLE_DOCUMENT)])
     named = set(re.findall(r"`sheath ([a-z][a-z-]*)", text))
     assert named <= set(SUBCOMMANDS), named - set(SUBCOMMANDS)
+
+
+CASE_VALID = [
+    'task = "t"\n[[check]]\nanswer_contains = "x"\n',
+    'task = "t"\ninputs = ["a.csv"]\ntimeout_s = 5\n[[check]]\nhandle_kind = "json"\n'
+    '[[check]]\ntool_called = "run_python"\n',
+]
+CASE_INVALID = [
+    "",
+    'task = "t"\n',
+    'task = "t"\n[[check]]\nnope = "x"\n',
+    'task = "t"\n[[check]]\n',
+    'task = "t"\n[[check]]\nanswer_contains = "x"\ntool_called = "y"\n',
+    'task = ""\n[[check]]\nanswer_contains = "x"\n',
+    'task = "t"\nextra = 1\n[[check]]\nanswer_contains = "x"\n',
+    'task = "t"\n[[check]]\nhandle_kind = "xml"\n',
+    'task = "t"\ntimeout_s = "x"\n[[check]]\nanswer_contains = "x"\n',
+]
+
+
+def _case_loads(tmp_path, text: str):
+    from sheath.profile_tests import load_cases
+    root = write_profile(tmp_path, BASE, {"tests/c.toml": text, "a.csv": "x"})
+    return load_cases(root)
+
+
+@pytest.mark.parametrize("text", CASE_VALID)
+def test_case_schema_agrees_valid(tmp_path, text):
+    from sheath.profile_schema import case_schema
+    _case_loads(tmp_path, text)
+    assert _accepts(case_schema(), text)
+
+
+@pytest.mark.parametrize("text", CASE_INVALID)
+def test_case_schema_agrees_invalid(tmp_path, text):
+    from sheath.profile_schema import case_schema
+    with pytest.raises(ProfileError):
+        _case_loads(tmp_path, text)
+    assert not _accepts(case_schema(), text)
+
+
+def test_case_schema_is_valid_and_documented():
+    from sheath.profile_schema import case_schema
+    schema = case_schema()
+    jsonschema.Draft202012Validator.check_schema(schema)
+    assert set(schema["properties"]) == {"task", "inputs", "timeout_s", "check"}
+    assert set(schema["properties"]["check"]["items"]["properties"]) == {
+        "answer_contains", "answer_not_contains", "answer_matches", "tool_called",
+        "tool_not_called", "file_exists", "handle_kind"}
+    assert all(sub.get("description") for sub in schema["properties"].values())

@@ -20,7 +20,10 @@ holds no report text) and is raised out of the run once the turn ends. Either ag
 stopped for the conversation: each later request of it is stopped the same way (the top
 agent's raises the warning again). Any other failure of the check is a one-line status event,
 ``sheath: the lock check failed: <reason>`` (any secret the profile's MCP servers declare
-redacted), and the run goes on; the static drift is still reported.
+redacted), and the run goes on; the static drift is still reported. A check built with
+``warn=False`` (the profile test runner's, through ``Sheath.from_profile(_lock_warn=False)``)
+reports drift through the status event only, never as a ``SheathDriftWarning``, so no
+warnings filter can make it abort the run.
 
 Host additions are not locked, and never reported as drift. The ``from_profile`` keywords
 the host supplied are named once per ``Sheath``, and a call's own overrides (``asolve``,
@@ -144,9 +147,13 @@ class LockCheck:
     """The lock check of one ``Sheath``. Building it never raises: a lock that cannot be
     read, or a capture that fails, becomes the check-failure line, given once."""
 
-    def __init__(self, profile: Any, folder: str, host: Mapping[str, Any]) -> None:
+    def __init__(self, profile: Any, folder: str, host: Mapping[str, Any], *,
+                 warn: bool = True) -> None:
         self.profile = profile
         self.folder = folder
+        # False (the profile test runner's): drift is given as the status event only, never
+        # as a SheathDriftWarning, so a host's warnings filter cannot turn it into an error.
+        self.warn = warn
         self.delivering = _delivering(profile)
         self.not_locked = host_additions(host, deliver=bool(self.delivering))
         self.tools_replaced = "tools" in host
@@ -399,7 +406,7 @@ class _ConversationCheck:
             if not text:
                 return
             self.emit(text)
-            if report.has_drift:
+            if report.has_drift and self.check.warn:
                 warnings.warn(text, SheathDriftWarning, stacklevel=2)
         except SheathDriftWarning:
             raise

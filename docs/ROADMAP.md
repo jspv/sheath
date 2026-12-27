@@ -13,6 +13,7 @@ Design: [`2026-12-26-agent-profiles-design.md`](superpowers/specs/2026-12-26-age
 Plan for piece 1: [`2026-12-26-prompt-fragments-and-behaviors.md`](superpowers/plans/2026-12-26-prompt-fragments-and-behaviors.md).
 Plan for piece 2: [`2026-12-26-profile-folder-loader-cli.md`](superpowers/plans/2026-12-26-profile-folder-loader-cli.md).
 Plan for piece 3: [`2026-12-26-profile-lock.md`](superpowers/plans/2026-12-26-profile-lock.md).
+Plan for piece 4: [`2026-12-27-profile-tests.md`](superpowers/plans/2026-12-27-profile-tests.md).
 - **Piece 1, prompt fragments and behaviors: delivered on `feat/prompt-fragments-behaviors`**
   (named instruction fragments with overrides; opt-in plan, todos and verify).
 - **Piece 2, the profile folder: delivered on `feat/profiles`** (`load_profile`,
@@ -30,8 +31,13 @@ Plan for piece 3: [`2026-12-26-profile-lock.md`](superpowers/plans/2026-12-26-pr
   and `headers` are redacted on a best-effort basis, and a token in a URL path cannot be
   detected; an MCP server script inside the profile folder (outside `tools/`) gets no digest,
   so the lock pins its declaration and listed tools but not its code.
-- Piece 4, profile tests (`sheath test`) and the coding-agent guide's test loop: next. The
-  guide's session-migration and hazards sections shipped with piece 2.
+- **Piece 4, profile tests: delivered on `feat/profile-tests`** (`tests/<name>.toml` cases
+  with deterministic checks; `sheath test` with `--model`, `-j` and `--json`; `test_profile` /
+  `atest_profile`; the guide's section 12, the `AGENTS.md` test loop and the example's two
+  cases). Known gaps: `timeout_s` bounds the model run only, so a hung MCP server start or a
+  slow build is not cut off, and a sync tool call already running (`run_python`) runs past it
+  until its own timeout; `--model` covers the top agent only; checks are deterministic, so an
+  answer is judged by the text it contains, not by its meaning.
 
 ## Delivered
 
