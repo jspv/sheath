@@ -4,8 +4,7 @@
 opens no network connection. It returns a frozen ``Profile``, or raises ``ProfileError`` listing
 every problem it found, each naming the file, the dotted key and the fix.
 
-``PROFILE_TABLES`` (with ``TOP_LEVEL_KEYS``) is the one description of what ``sheath.toml`` may
-contain. The loader checks against it and the JSON Schema is generated from it, so the two cannot
+``PROFILE_DOCUMENT`` is the one description of what ``sheath.toml`` may contain. The loader checks against it and the JSON Schema is generated from it, so the two cannot
 disagree. The config tables are derived from the config dataclasses, so a field added to one is
 accepted without editing this module.
 """
@@ -16,6 +15,7 @@ import dataclasses
 import datetime
 import difflib
 import json
+import math
 import os
 import re
 import tomllib
@@ -55,7 +55,8 @@ class Problem:
     fix: str
 
     def __str__(self) -> str:
-        return f"{self.file}: {self.key}: {self.message} Fix: {self.fix}"
+        where = f"{self.file}: {self.key}" if self.key else self.file
+        return f"{where}: {self.message} Fix: {self.fix}"
 
 
 class ProfileError(ValueError):
@@ -102,6 +103,12 @@ class Profile:
 
 
 # --- the key table ---------------------------------------------------------------------------
+#
+# A file's shape is a ``Table``. Each ``Key`` has a form: a Python annotation for a value
+# (``str``, ``int``, ``float``, ``bool``, a ``Literal`` of strings or integers,
+# ``tuple[X, ...]`` for a TOML array of those, ``X | None`` for a key that may be left out, as
+# TOML has no null), a ``Table`` (fixed keys), a ``MapOf`` (keys the author names, every value
+# of one form), or a ``Choice`` (any one of several forms).
 
 class _NoDefault:
     def __repr__(self) -> str:
@@ -113,28 +120,48 @@ NO_DEFAULT: Any = _NoDefault()   # a Key with no default to show (required, or c
 
 @dataclass(frozen=True)
 class Key:
-    """One key of a table. ``type`` is a Python annotation: ``str``, ``int``, ``float``,
-    ``bool``, a ``Literal`` of strings or integers, ``tuple[X, ...]`` (a TOML array) of those, or
-    ``X | None`` (TOML has no null, so ``None`` only means the key may be left out)."""
+    """One key. ``pattern`` (a regex matched in full) applies to a string value, or to every
+    string of an array. ``nonempty`` refuses an empty array. ``fix`` replaces the generic fix
+    for a missing or invalid value."""
 
     type: Any
     required: bool = False
     default: Any = NO_DEFAULT
-    pattern: str | None = None           # a regex a string value must match in full
+    pattern: str | None = None
     pattern_hint: str = ""               # the pattern in words, for errors
+    nonempty: bool = False
+    fix: str = ""
     doc: str = ""
 
 
 @dataclass(frozen=True)
 class Table:
-    """One ``[table]`` of ``sheath.toml``. ``target`` is the dataclass its keys come from, if
-    any. ``forbidden`` maps keys a profile must never set to the fix that says where they go."""
+    """A table with fixed keys. ``target`` is the dataclass its keys come from, if any.
+    ``forbidden`` maps keys a profile must never set to the fix that says where they go."""
 
     keys: Mapping[str, Key]
-    required: bool = False
     doc: str = ""
     target: type | None = None
     forbidden: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class MapOf:
+    """A table whose keys the author names (``[mcp.<name>]``, ``env = { NAME = ... }``), each
+    name matching ``name_pattern`` and each value checked against ``value``."""
+
+    value: Key
+    name_pattern: str | None = None
+    name_hint: str = ""
+    doc: str = ""
+
+
+@dataclass(frozen=True)
+class Choice:
+    """A value of any one of ``forms``: annotations, plus at most one ``Table`` or ``MapOf``,
+    which a TOML table is checked against."""
+
+    forms: tuple[Any, ...]
 
 
 def _strip_optional(tp: Any) -> Any:
@@ -182,45 +209,49 @@ def _dataclass_keys(cls: type, *, exclude: tuple[str, ...] = (),
 _REF_PATTERN = r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*"
 _REF_HINT = 'a "module:attr" reference, such as "mypkg.clients:make_client"'
 
-TOP_LEVEL_KEYS: Mapping[str, Key] = MappingProxyType({
+PROFILE_DOCUMENT = Table(doc="A sheath profile (sheath.toml).", keys={
     "format": Key(Literal[SUPPORTED_FORMAT], required=True,
-                  doc=f"The profile format; this version of sheath reads {SUPPORTED_FORMAT}."),
-})
-
-PROFILE_TABLES: Mapping[str, Table] = MappingProxyType({
-    "agent": Table(required=True, doc="The agent this profile describes.", keys={
+                  doc=f"The profile format; this version of sheath reads {SUPPORTED_FORMAT}.",
+                  fix=f"set `format = {SUPPORTED_FORMAT}` at the top of sheath.toml, the format "
+                      "this version of sheath reads (upgrade sheath for a newer one)."),
+    "agent": Key(required=True, type=Table(doc="The agent this profile describes.", keys={
         "name": Key(str, required=True, doc="The agent's name."),
         "description": Key(str, default="", doc="What the agent is for."),
         "instructions": Key(str, default=DEFAULT_INSTRUCTIONS,
                             doc="The domain prompt: a Markdown file, relative to the folder."),
         "bundles": Key(tuple[Literal[tuple(BUNDLE_TOOL_NAMES)], ...], default=DEFAULT_BUNDLES,
-                       doc="The tool bundles the agent gets."),
-    }),
-    "model": Table(required=True, target=ModelSpec,
-                   doc="The model, and how its chat client is built.",
-                   keys=_dataclass_keys(ModelSpec, changes={
-                       "client_factory": {"pattern": _REF_PATTERN, "pattern_hint": _REF_HINT}})),
-    "behaviors": Table(target=Behaviors, doc="Opt-in agent behaviors.",
-                       keys=_dataclass_keys(Behaviors)),
-    "limits": Table(target=SheathConfig, doc="SheathConfig fields.",
-                    keys=_dataclass_keys(SheathConfig, exclude=(
-                        "model", "root_dir", "cleanup", "sandbox", "fetch", "search",
-                        "documents"))),
-    "sandbox": Table(target=SandboxConfig, doc="SandboxConfig fields: how run_python runs.",
-                     keys=_dataclass_keys(SandboxConfig)),
-    "fetch": Table(target=FetchConfig, doc="FetchConfig fields.",
-                   keys=_dataclass_keys(FetchConfig)),
-    "search": Table(target=SearchConfig, doc="SearchConfig fields.",
-                    keys=_dataclass_keys(SearchConfig, exclude=("api_key",)),
-                    forbidden={"api_key": "remove it and set TAVILY_API_KEY in the environment "
-                                          "or in .env instead."}),
-    "documents": Table(target=DocumentConfig, doc="DocumentConfig fields.",
-                       keys=_dataclass_keys(DocumentConfig)),
-    "spawn": Table(target=SpawnPolicy,
-                   doc="SpawnPolicy fields: bounds on sub-agents the model creates; omit the "
-                       "table for no spawning.",
-                   keys=_dataclass_keys(SpawnPolicy)),
+                       nonempty=True, doc="The tool bundles the agent gets."),
+    })),
+    "model": Key(required=True, type=Table(
+        target=ModelSpec, doc="The model, and how its chat client is built.",
+        keys=_dataclass_keys(ModelSpec, changes={
+            "client_factory": {"pattern": _REF_PATTERN, "pattern_hint": _REF_HINT}}))),
+    "behaviors": Key(Table(target=Behaviors, doc="Opt-in agent behaviors.",
+                           keys=_dataclass_keys(Behaviors))),
+    "limits": Key(Table(target=SheathConfig, doc="SheathConfig fields.",
+                        keys=_dataclass_keys(SheathConfig, exclude=(
+                            "model", "root_dir", "cleanup", "sandbox", "fetch", "search",
+                            "documents")))),
+    "sandbox": Key(Table(target=SandboxConfig, doc="SandboxConfig fields: how run_python runs.",
+                         keys=_dataclass_keys(SandboxConfig))),
+    "fetch": Key(Table(target=FetchConfig, doc="FetchConfig fields.",
+                       keys=_dataclass_keys(FetchConfig))),
+    "search": Key(Table(target=SearchConfig, doc="SearchConfig fields.",
+                        keys=_dataclass_keys(SearchConfig, exclude=("api_key",)),
+                        forbidden={"api_key": "remove it and set TAVILY_API_KEY in the "
+                                              "environment or in .env instead."})),
+    "documents": Key(Table(target=DocumentConfig, doc="DocumentConfig fields.",
+                           keys=_dataclass_keys(DocumentConfig))),
+    "spawn": Key(Table(target=SpawnPolicy,
+                       doc="SpawnPolicy fields: bounds on sub-agents the model creates; omit the "
+                           "table for no spawning.",
+                       keys=_dataclass_keys(SpawnPolicy))),
 })
+
+# The top-level tables of sheath.toml, by name (a view of PROFILE_DOCUMENT).
+PROFILE_TABLES: Mapping[str, Table] = MappingProxyType(
+    {name: key.type for name, key in PROFILE_DOCUMENT.keys.items()
+     if isinstance(key.type, Table)})
 
 # The tables whose values become SheathConfig's nested configs (field name == table name).
 _CONFIG_PARTS = ("sandbox", "fetch", "search", "documents")
@@ -248,12 +279,17 @@ def _choices(values: typing.Iterable[Any]) -> str:
     return ", ".join(_toml_value(v) for v in values)
 
 
-def _describe(tp: Any, *, plural: bool = False) -> str:
-    tp = _strip_optional(tp)
+def _describe(form: Any, *, plural: bool = False) -> str:
+    if isinstance(form, Key):
+        return _describe(form.type, plural=plural)
+    if isinstance(form, (Table, MapOf)):
+        return "tables" if plural else "a table"
+    if isinstance(form, Choice):
+        return " or ".join(_describe(f, plural=plural) for f in form.forms)
+    tp = _strip_optional(form)
     origin = typing.get_origin(tp)
     if origin is Literal:
-        return "values from: " + _choices(typing.get_args(tp)) if plural else \
-            "one of: " + _choices(typing.get_args(tp))
+        return ("values from: " if plural else "one of: ") + _choices(typing.get_args(tp))
     if origin is tuple:
         return "an array of " + _describe(typing.get_args(tp)[0], plural=True)
     return _NOUNS[tp][1 if plural else 0]
@@ -279,9 +315,9 @@ def _kind(value: Any) -> str:
 
 
 def _coerce(value: Any, tp: Any) -> tuple[Any, str | None]:
-    """``(converted, None)`` when ``value`` fits ``tp``, else ``(None, message)``. Arrays become
-    tuples, an integer becomes a float where a float is declared, and a boolean is never taken
-    for a number."""
+    """``(converted, None)`` when ``value`` fits the annotation ``tp``, else ``(None, message)``.
+    Arrays become tuples, an integer becomes a float where a float is declared, a boolean is
+    never taken for a number, and a float must be finite (``inf`` would lift a limit)."""
     tp = _strip_optional(tp)
     origin = typing.get_origin(tp)
     if origin is Literal:
@@ -308,6 +344,8 @@ def _coerce(value: Any, tp: Any) -> tuple[Any, str | None]:
         ok = isinstance(value, int) and not isinstance(value, bool)
     elif tp is float:
         ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+        if ok and not math.isfinite(value):
+            return None, "expected a finite number; got inf or nan."
         value = float(value) if ok else value
     else:
         ok = isinstance(value, tp)
@@ -317,6 +355,10 @@ def _coerce(value: Any, tp: Any) -> tuple[Any, str | None]:
 
 
 def _type_fix(name: str, key: Key) -> str:
+    if key.fix:
+        return key.fix
+    if isinstance(key.type, (Table, MapOf, Choice)):
+        return f"use {_describe(key.type)}."
     tp = _strip_optional(key.type)
     item = typing.get_args(tp)[0] if typing.get_origin(tp) is tuple else tp
     if typing.get_origin(item) is Literal:
@@ -327,41 +369,179 @@ def _type_fix(name: str, key: Key) -> str:
     return f"set it to {_describe(tp)}{example}."
 
 
-def _where(table: str) -> str:
-    return f"in [{table}]" if table else "at the top level (before any [table])"
+def _key_text(name: str) -> str:
+    """A key as TOML writes it in a dotted key: bare when it can be, else quoted."""
+    return name if re.fullmatch(r"[A-Za-z0-9_-]+", name) else json.dumps(name)
 
 
-def _known_keys(table: str) -> list[str]:
-    if table:
-        return list(PROFILE_TABLES[table].keys)
-    return [*TOP_LEVEL_KEYS, *PROFILE_TABLES]
+def _join(prefix: str, name: str) -> str:
+    return f"{prefix}.{_key_text(name)}" if prefix else _key_text(name)
 
 
-def _unknown_key_fix(name: str, table: str) -> str:
-    """Point at the key that was probably meant: the same key in another table, else the
-    closest key in this table, else the closest key in another table; then list this table's
-    keys."""
-    known = _known_keys(table)
-    listing = f"Known keys {_where(table)}: {', '.join(known)}."
-    others = {t: _known_keys(t) for t in ("", *PROFILE_TABLES) if t != table}
-    exact = [t for t, keys in others.items() if name in keys]
-    if exact:
-        return (f'"{name}" belongs {" or ".join(_where(t) for t in exact)}; move it there. '
-                f"{listing}")
+def _where(path: str) -> str:
+    return f"in [{path}]" if path else "at the top level (before any [table])"
+
+
+def _table_set(root: Table) -> dict[str, Table]:
+    """The tables of a file that unknown-key suggestions search, by display path: the top
+    level (``""``), each table under it, and each named table (``mcp.<name>``)."""
+    tables = {"": root}
+    for name, key in root.keys.items():
+        if isinstance(key.type, Table):
+            tables[name] = key.type
+        elif isinstance(key.type, MapOf) and isinstance(key.type.value.type, Table):
+            tables[f"{name}.<name>"] = key.type.value.type
+    return tables
+
+
+def _unknown_key_fix(name: str, table: Table, tables: Mapping[str, Table]) -> str:
+    """Point at the key that was probably meant: the same key in another table of the file,
+    else the closest key in this table, else the closest key in another table; then list this
+    table's keys. A table outside ``tables`` (an inline table) gets only its own keys."""
+    path = next((p for p, t in tables.items() if t is table), None)
+    known = list(table.keys)
+    listing = (f"Known keys {_where(path)}: {', '.join(known)}." if path is not None
+               else f"Known keys: {', '.join(known)}.")
     close = difflib.get_close_matches(name, known, n=1, cutoff=0.6)
+    if path is None:
+        return f'did you mean "{close[0]}"? {listing}' if close else f"remove it. {listing}"
+    others = {p: t for p, t in tables.items() if p != path}
+    exact = [(p, t.keys[name]) for p, t in others.items() if name in t.keys]
+    if exact:
+        p, key = exact[0]
+        if isinstance(key.type, (Table, MapOf)):
+            return f'"{name}" is a table: put it under [{_join(p, name)}]. {listing}'
+        return (f'"{name}" belongs {" or ".join(_where(p) for p, _ in exact)}; move it there. '
+                f"{listing}")
     if close:
         return f'did you mean "{close[0]}"? {listing}'
-    elsewhere = [k for keys in others.values() for k in keys]
+    elsewhere = [k for t in others.values() for k in t.keys]
     close = difflib.get_close_matches(name, elsewhere, n=1, cutoff=0.6)
     if close:
-        tables = [t for t, keys in others.items() if close[0] in keys]
-        return (f'did you mean "{close[0]}" {" or ".join(_where(t) for t in tables)}? '
+        found = [p for p, t in others.items() if close[0] in t.keys]
+        return (f'did you mean "{close[0]}" {" or ".join(_where(p) for p in found)}? '
                 f"{listing}")
     return f"remove it. {listing}"
 
 
 def _sentence(text: str) -> str:
     return text if text.endswith((".", "?", "!")) else text + "."
+
+
+class _Checker:
+    """Checks TOML values against the key table, collecting every problem."""
+
+    def __init__(self) -> None:
+        self.problems: list[Problem] = []
+        self.bad: set[tuple[str, str]] = set()   # (file, top-level key) with a problem
+
+    def problem(self, key: str, message: str, fix: str, *, file: str = PROFILE_FILE) -> None:
+        self.problems.append(Problem(file, key, message, fix))
+        self.bad.add((file, key.split(".", 1)[0]))
+
+    def check_document(self, doc: Mapping[str, Any], root: Table, *, file: str) -> dict:
+        return self.check_table("", doc, root, file=file, tables=_table_set(root))
+
+    def check_table(self, prefix: str, raw: Mapping[str, Any], table: Table, *, file: str,
+                    tables: Mapping[str, Table]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for name, value in raw.items():
+            dotted = _join(prefix, name)
+            if name in table.forbidden:
+                self.problem(dotted, "cannot be set in a profile.", table.forbidden[name],
+                             file=file)
+                continue
+            key = table.keys.get(name)
+            if key is None:
+                self.problem(dotted, "unknown key.", _unknown_key_fix(name, table, tables),
+                             file=file)
+                continue
+            ok, converted = self.check_value(value, key, dotted, name, file=file, tables=tables)
+            if ok:
+                out[name] = converted
+        for name, key in table.keys.items():
+            if key.required and name not in raw:
+                dotted = _join(prefix, name)
+                if key.fix:
+                    fix = key.fix
+                elif isinstance(key.type, Table):
+                    needed = ", ".join(k for k, sub in key.type.keys.items() if sub.required)
+                    fix = f"add a [{dotted}] table" + (f" with {needed}." if needed else ".")
+                else:
+                    fix = f"add {name} ({_describe(key)}) {_where(prefix)}."
+                what = "table" if isinstance(key.type, (Table, MapOf)) else "key"
+                self.problem(dotted, f"missing required {what}.", fix, file=file)
+        return out
+
+    def check_value(self, value: Any, key: Key, dotted: str, name: str, *, file: str,
+                    tables: Mapping[str, Table]) -> tuple[bool, Any]:
+        form = key.type
+        if isinstance(form, Choice):
+            nested = [f for f in form.forms if isinstance(f, (Table, MapOf))]
+            if isinstance(value, dict) and nested:
+                form = nested[0]
+            else:
+                for alternative in form.forms:
+                    if not isinstance(alternative, (Table, MapOf)) and \
+                            _coerce(value, alternative)[1] is None:
+                        form = alternative
+                        break
+                else:
+                    self.problem(dotted, f"expected {_describe(form)}; got {_kind(value)}.",
+                                 _type_fix(name, key), file=file)
+                    return False, None
+        if isinstance(form, Table):
+            if not isinstance(value, dict):
+                self.problem(dotted, f"expected a table; got {_kind(value)}.",
+                             f"write it as a [{dotted}] table.", file=file)
+                return False, None
+            return True, self.check_table(dotted, value, form, file=file, tables=tables)
+        if isinstance(form, MapOf):
+            if not isinstance(value, dict):
+                self.problem(dotted, f"expected a table; got {_kind(value)}.",
+                             f"write it as a table of {_describe(form.value, plural=True)}.",
+                             file=file)
+                return False, None
+            out = {}
+            for item_name, item in value.items():
+                item_dotted = _join(dotted, item_name)
+                if form.name_pattern is not None and \
+                        not re.fullmatch(form.name_pattern, item_name):
+                    self.problem(item_dotted, "is not a valid name.",
+                                 f"use {form.name_hint or 'another name'}.", file=file)
+                    continue
+                ok, converted = self.check_value(item, form.value, item_dotted, item_name,
+                                                 file=file, tables=tables)
+                if ok:
+                    out[item_name] = converted
+            return True, out
+        converted, error = _coerce(value, form)
+        if error is not None:
+            self.problem(dotted, error, _type_fix(name, key), file=file)
+            return False, None
+        if key.pattern is not None:
+            strings = converted if isinstance(converted, tuple) else (converted,)
+            for i, s in enumerate(strings, start=1):
+                if isinstance(s, str) and not re.fullmatch(key.pattern, s):
+                    where = f"item {i}: " if isinstance(converted, tuple) else ""
+                    self.problem(dotted, f"{where}is not {key.pattern_hint}.",
+                                 f"write it as {key.pattern_hint}.", file=file)
+                    return False, None
+        if key.nonempty and converted == ():
+            fix = (f"omit the key for the default, or list the {name} you want."
+                   if key.default is not NO_DEFAULT else f"list at least one of the {name}.")
+            self.problem(dotted, "is empty.", fix, file=file)
+            return False, None
+        return True, converted
+
+
+def check_document(doc: Mapping[str, Any], root: Table, *, file: str
+                   ) -> tuple[dict[str, Any], list[Problem]]:
+    """Check a parsed TOML document against ``root``: ``(valid values, problems)``. Problems
+    name ``file``. Only the values that passed are returned."""
+    checker = _Checker()
+    values = checker.check_document(doc, root, file=file)
+    return values, checker.problems
 
 
 # --- the loader ------------------------------------------------------------------------------
@@ -378,18 +558,13 @@ def load_profile(path: str | os.PathLike) -> Profile:
     return _Loader(root).load()
 
 
-class _Loader:
+class _Loader(_Checker):
     def __init__(self, root: Path) -> None:
+        super().__init__()
         self.root = root
-        self.problems: list[Problem] = []
         self.notices: list[Problem] = []
         self.raw: dict[str, Any] = {}
-        self.values: dict[str, dict[str, Any]] = {}
-        self.bad_tables: set[str] = set()
-
-    def problem(self, key: str, message: str, fix: str, *, file: str = PROFILE_FILE) -> None:
-        self.problems.append(Problem(file, key, message, fix))
-        self.bad_tables.add(key.split(".", 1)[0])
+        self.values: dict[str, Any] = {}
 
     def notice(self, key: str, message: str, fix: str, *, file: str = PROFILE_FILE) -> None:
         self.notices.append(Problem(file, key, message, fix))
@@ -472,65 +647,7 @@ class _Loader:
         text = self.read_text(target)
         return None if text is None else text.rstrip("\n")
 
-    # -- checking tables --
-
-    def check_document(self, doc: dict[str, Any]) -> None:
-        for name, value in doc.items():
-            if name == "format":
-                self.check_format(value)
-            elif name not in PROFILE_TABLES:
-                self.problem(name, "unknown key.", _unknown_key_fix(name, ""))
-            elif not isinstance(value, dict):
-                self.problem(name, f"expected a table; got {_kind(value)}.",
-                             f"write it as a [{name}] table.")
-            else:
-                self.values[name] = self.check_table(name, value, PROFILE_TABLES[name])
-        if "format" not in doc:
-            self.problem("format", "missing required key.",
-                         f"add `format = {SUPPORTED_FORMAT}` as the first line of sheath.toml.")
-        for name, table in PROFILE_TABLES.items():
-            if table.required and name not in doc:
-                needed = ", ".join(k for k, key in table.keys.items() if key.required)
-                self.problem(name, f"missing required table [{name}].",
-                             f"add a [{name}] table with {needed}.")
-
-    def check_format(self, value: Any) -> None:
-        _, error = _coerce(value, TOP_LEVEL_KEYS["format"].type)
-        if error is None:
-            return
-        fix = f"set `format = {SUPPORTED_FORMAT}`, the format this version of sheath reads"
-        if isinstance(value, int) and not isinstance(value, bool):
-            self.problem("format", f"unsupported format {value}.",
-                         f"{fix}, or upgrade sheath if the profile needs a newer one.")
-        else:
-            self.problem("format", f"expected the integer {SUPPORTED_FORMAT}; got "
-                                   f"{_kind(value)}.", f"{fix}.")
-
-    def check_table(self, name: str, raw: dict[str, Any], table: Table) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for key, value in raw.items():
-            dotted = f"{name}.{key}"
-            if key in table.forbidden:
-                self.problem(dotted, "cannot be set in a profile.", table.forbidden[key])
-                continue
-            spec = table.keys.get(key)
-            if spec is None:
-                self.problem(dotted, "unknown key.", _unknown_key_fix(key, name))
-                continue
-            converted, error = _coerce(value, spec.type)
-            if error is not None:
-                self.problem(dotted, error, _type_fix(key, spec))
-                continue
-            if spec.pattern is not None and not re.fullmatch(spec.pattern, converted):
-                self.problem(dotted, f"is not {spec.pattern_hint}.",
-                             f"write it as {spec.pattern_hint}.")
-                continue
-            out[key] = converted
-        for key, spec in table.keys.items():
-            if spec.required and key not in raw:
-                self.problem(f"{name}.{key}", "missing required key.",
-                             f"add {key} ({_describe(spec.type)}) to the [{name}] table.")
-        return out
+    # -- rules across keys --
 
     def check_model(self) -> None:
         present = set(self.raw.get("model") or ())
@@ -555,7 +672,7 @@ class _Loader:
 
     def construct(self, name: str, cls: type, values: Mapping[str, Any]) -> Any:
         """``cls(**values)``; a constructor's error becomes a problem on the table."""
-        if name in self.bad_tables:
+        if (PROFILE_FILE, name) in self.bad:
             return None
         try:
             return cls(**values)
@@ -611,7 +728,7 @@ class _Loader:
         if doc is None:
             raise self.fail()
         self.raw = doc
-        self.check_document(doc)
+        self.values = self.check_document(doc, PROFILE_DOCUMENT, file=PROFILE_FILE)
         self.check_model()
 
         agent = self.values.get("agent", {})
