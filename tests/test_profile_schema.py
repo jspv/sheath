@@ -255,3 +255,33 @@ def test_jsonschema_not_imported_by_sheath():
     code = "import sys, sheath.profile_schema; print('jsonschema' in sys.modules)"
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert out.stdout.strip() == "False"
+
+
+def test_schemas_are_deterministic_and_independent():
+    import json
+    for fn in (profile_schema, role_schema):
+        assert fn() == fn()
+        assert json.dumps(fn()) == json.dumps(fn())
+        first = fn()
+        first["title"] = "mutated"
+        first.setdefault("properties", {}).clear()
+        assert fn() != first
+        assert fn()["properties"]
+
+
+def test_field_docs_name_real_config_fields():
+    import dataclasses
+
+    from sheath import profile_schema as module
+    from sheath.behaviors import Behaviors
+    from sheath.config import DocumentConfig, FetchConfig, SandboxConfig, SearchConfig, SheathConfig
+    from sheath.profiles import ModelSpec
+    from sheath.subagents import SpawnPolicy
+
+    classes = {c.__name__: c for c in (
+        Behaviors, DocumentConfig, FetchConfig, ModelSpec, SandboxConfig, SearchConfig,
+        SheathConfig, SpawnPolicy)}
+    for key in module._FIELD_DOCS:
+        cls, _, name = key.partition(".")
+        assert cls in classes, key
+        assert name in {f.name for f in dataclasses.fields(classes[cls])}, key
