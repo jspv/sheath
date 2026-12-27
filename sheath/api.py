@@ -154,7 +154,14 @@ class Sheath:
         ``root_dir`` sets ``config.root_dir``. Any ``Sheath(...)`` keyword in ``kwargs``
         replaces the profile's value (the profile's is then never built), except
         ``agent_kwargs``, which merges over the profile's key by key (``default_options`` one
-        level down). Raises ``ProfileError`` for a profile that cannot be loaded or built.
+        level down). ``client_factory=`` without ``client=`` replaces only the factory (used
+        for sub-agents); the main client is still built from the profile's ``[model]``,
+        just as ``Sheath`` keeps the two apart. Raises ``ProfileError`` for a profile that
+        cannot be loaded or built.
+
+        Profile tools are trusted host code: every reference is imported in this process, and
+        any callable it names becomes a tool the model can call, running outside the sandbox.
+        Build only from profiles whose code you would run yourself.
         """
         unknown = sorted(set(kwargs) - _INIT_KEYWORDS)
         if unknown:

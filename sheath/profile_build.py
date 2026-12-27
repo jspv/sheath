@@ -2,9 +2,9 @@
 
 This is the only place a profile's code runs: the tool references and the client factory it
 names are imported here, and nothing else. MCP servers become ``tool_factory`` builds, so each
-conversation gets its own server, and their ``{ env = "NAME" }`` values are read only when a
-server is built (from ``os.environ``, then ``./.env``, which is never exported). No
-``ProfileError`` raised here contains a resolved value.
+conversation gets its own server. Their ``{ env = "NAME" }`` values, and the model's
+``api_key``, are read only when a server or client is built (from ``os.environ``, then
+``./.env``, which is never exported). No ``ProfileError`` raised here contains a resolved value.
 """
 
 from __future__ import annotations
@@ -61,8 +61,23 @@ def _build(profile: Profile, *, skip: Collection[str]) -> dict[str, Any]:
         if "client_factory" not in skip:
             kwargs["client_factory"] = factory
         if "client" not in skip:
-            kwargs["client"] = factory(profile.model.name)
+            kwargs["client"] = _first_client(factory, profile.model)
     return {k: v for k, v in kwargs.items() if k not in skip}
+
+
+def _first_client(factory: Callable[[str], Any], model: ModelSpec) -> Any:
+    """``factory(model.name)``; an error from a user's factory becomes a ``ProfileError``
+    (the built-in factories raise their own, with no key in them)."""
+    try:
+        return factory(model.name)
+    except ProfileError:
+        raise
+    except (Exception, SystemExit) as e:
+        raise ProfileError([Problem(
+            PROFILE_FILE, "model.client_factory",
+            f"{json.dumps(model.client_factory)} failed to build a client: "
+            f"{type(e).__name__}: {e}",
+            "fix the factory, or check the environment it reads.")]) from e
 
 
 # --- tools ------------------------------------------------------------------------------------
@@ -103,21 +118,34 @@ def _import_tool(root: Path, ref: str, *, file: str, key: str) -> Any:
 
 def _resolve(root: Path, ref: str, *, file: str, key: str) -> Any:
     """The object a ``module:attr`` reference names. ``tools.*`` is the profile's own package,
-    loaded under a private name; anything else is imported normally."""
+    loaded under a name private to the folder; anything else is imported normally. A failed
+    import of the profile's package leaves none of it in ``sys.modules``, so a retry starts
+    clean."""
     module_name, _, attr = ref.partition(":")
+    local = module_name == "tools" or module_name.startswith("tools.")
+    private = _private_name(root)
     try:
-        if module_name == "tools" or module_name.startswith("tools."):
-            package = _tools_package(root, file=file, key=key)
+        if local:
+            package = _tools_package(root, private, file=file, key=key)
             rest = module_name[len("tools"):]
-            module = package if not rest else importlib.import_module(package.__name__ + rest)
+            module = package if not rest else importlib.import_module(private + rest)
         else:
             module = importlib.import_module(module_name)
-    except ProfileError:
-        raise
-    except Exception as e:
+    except BaseException as e:
+        if local:
+            _forget(private)
+        if isinstance(e, ProfileError) or not isinstance(e, (Exception, SystemExit)):
+            raise
         raise ProfileError([Problem(
             file, key, f"{json.dumps(ref)} failed to import: {type(e).__name__}: {e}",
             "fix the error in the module, or remove the reference.")]) from e
+    if local:
+        outside = _loaded_outside(root, private)
+        if outside is not None:
+            _forget(private)
+            raise ProfileError([Problem(
+                file, key, f"{json.dumps(ref)} loaded {outside} from outside the profile folder.",
+                "keep every module of tools/ inside the profile folder (no links out of it).")])
     try:
         return getattr(module, attr)
     except AttributeError:
@@ -126,12 +154,39 @@ def _resolve(root: Path, ref: str, *, file: str, key: str) -> Any:
             "correct the name after the colon.")]) from None
 
 
-def _tools_package(root: Path, *, file: str, key: str) -> ModuleType:
-    """The profile's ``tools/`` package, under a name private to this profile folder.
-    ``sys.path`` is not changed; modules inside it import each other relatively."""
-    name = _PACKAGE_PREFIX + hashlib.sha256(str(root).encode()).hexdigest()[:12]
-    if name in sys.modules:
-        return sys.modules[name]
+def _private_name(root: Path) -> str:
+    return _PACKAGE_PREFIX + hashlib.sha256(str(root).encode()).hexdigest()[:12]
+
+
+def _under(private: str) -> list[str]:
+    return [n for n in list(sys.modules) if n == private or n.startswith(private + ".")]
+
+
+def _forget(private: str) -> None:
+    for name in _under(private):
+        sys.modules.pop(name, None)
+
+
+def _loaded_outside(root: Path, private: str) -> str | None:
+    """The first module of the profile's package (as ``tools.<x>``) whose file is outside the
+    profile folder, or ``None``."""
+    for name in _under(private):
+        module = sys.modules.get(name)
+        file = getattr(module, "__file__", None)
+        places = [file] if file else list(getattr(module, "__path__", None) or ())
+        for place in places:
+            try:
+                safe_path(root, place)
+            except PathEscapesRootError:
+                return "tools" + name[len(private):]
+    return None
+
+
+def _tools_package(root: Path, private: str, *, file: str, key: str) -> ModuleType:
+    """The profile's ``tools/`` package, under ``private``. ``sys.path`` is not changed;
+    modules inside it import each other relatively."""
+    if private in sys.modules:
+        return sys.modules[private]
     try:
         init = safe_path(root, "tools/__init__.py")
     except PathEscapesRootError:
@@ -139,21 +194,34 @@ def _tools_package(root: Path, *, file: str, key: str) -> ModuleType:
                                     "folder.", "keep tools/ inside the profile folder (no links "
                                     "out of it).")]) from None
     spec = importlib.util.spec_from_file_location(
-        name, init, submodule_search_locations=[str(init.parent)])
+        private, init, submodule_search_locations=[str(init.parent)])
     if spec is None or spec.loader is None:
         raise ProfileError([Problem(file, key, "the tools package cannot be loaded.",
                                     "create tools/__init__.py (it may be empty).")])
     module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    try:
-        spec.loader.exec_module(module)
-    except BaseException:
-        del sys.modules[name]
-        raise
+    sys.modules[private] = module
+    spec.loader.exec_module(module)
     return module
 
 
 # --- MCP servers ------------------------------------------------------------------------------
+
+class _EnvReader:
+    """Reads a variable from ``os.environ``, then ``./.env`` (parsed at most once, never
+    exported). ``None`` when neither sets it."""
+
+    def __init__(self) -> None:
+        self._dotenv: dict[str, str | None] | None = None
+
+    def __call__(self, name: str) -> str | None:
+        found = os.environ.get(name)
+        if found is None:
+            if self._dotenv is None:
+                from dotenv import dotenv_values
+                self._dotenv = dotenv_values(".env")
+            found = self._dotenv.get(name)
+        return found
+
 
 def _mcp_factory(spec: McpSpec, *, file: str) -> ToolFactory:
     """A ``tool_factory`` building a fresh tool for the server per conversation; its secrets
@@ -162,19 +230,13 @@ def _mcp_factory(spec: McpSpec, *, file: str) -> ToolFactory:
         from agent_framework import MCPStdioTool, MCPStreamableHTTPTool
 
         missing: list[Problem] = []
-        dotenv: dict[str, str | None] | None = None
+        read = _EnvReader()
 
         def resolve(table: str, entries: Mapping[str, str | EnvRef]) -> dict[str, str]:
-            nonlocal dotenv
             out: dict[str, str] = {}
             for entry, value in entries.items():
                 if isinstance(value, EnvRef):
-                    found = os.environ.get(value.name)
-                    if found is None:
-                        if dotenv is None:
-                            from dotenv import dotenv_values
-                            dotenv = dotenv_values(".env")
-                        found = dotenv.get(value.name)
+                    found = read(value.name)
                     if found is None:
                         missing.append(Problem(
                             file, _join(_join(_join("mcp", spec.name), table), entry),
@@ -190,7 +252,8 @@ def _mcp_factory(spec: McpSpec, *, file: str) -> ToolFactory:
         if missing:
             raise ProfileError(missing)
         options: dict[str, Any] = {
-            k: v for k, v in (("allowed_tools", spec.allowed_tools),
+            k: v for k, v in (("allowed_tools", None if spec.allowed_tools is None
+                               else list(spec.allowed_tools)),
                               ("tool_name_prefix", spec.tool_name_prefix),
                               ("request_timeout", spec.request_timeout),
                               ("description", spec.description)) if v is not None}
@@ -223,16 +286,40 @@ def _client_factory(root: Path, model: ModelSpec) -> Callable[[str], Any] | None
                 "function.", "name a function that takes a model name and returns a chat "
                 "client.")])
         return factory
-    if model.provider == "openai" and model.base_url is None:
-        return None
+    if model.provider == "openai" and model.base_url is None and model.api_key is None:
+        return None   # the default client: OpenAI, OPENAI_API_KEY from the environment
+    options: dict[str, Any] = {}
     if model.provider == "openai":
-        options: dict[str, Any] = {"base_url": model.base_url}
+        if model.base_url is not None:
+            options["base_url"] = model.base_url
     else:
-        options = {"azure_endpoint": model.azure_endpoint}
+        options["azure_endpoint"] = model.azure_endpoint
         if model.api_version is not None:
             options["api_version"] = model.api_version
+    api_key = model.api_key
 
     def factory(name: str) -> Any:
         from agent_framework.openai import OpenAIChatClient
-        return OpenAIChatClient(model=name, env_file_path=".env", **options)
+
+        kwargs: dict[str, Any] = {"model": name, **options}
+        key = None
+        if api_key is not None:
+            key = _EnvReader()(api_key.name)
+            if key is None:
+                raise ProfileError([Problem(
+                    PROFILE_FILE, "model.api_key",
+                    f"{api_key.name} is not set; the model's API key is read from it.",
+                    f"export {api_key.name}, or add it to ./.env.")])
+            kwargs["api_key"] = key
+        if Path(".env").is_file():
+            kwargs["env_file_path"] = ".env"   # OpenAIChatClient requires the file it is given
+        try:
+            return OpenAIChatClient(**kwargs)
+        except Exception as e:
+            message = f"{type(e).__name__}: {e}"
+            if key:
+                message = message.replace(key, "[redacted]")
+            raise ProfileError([Problem(
+                PROFILE_FILE, "model", f"the chat client could not be built: {message}",
+                "check the [model] settings and the environment.")]) from None
     return factory

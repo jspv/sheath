@@ -118,6 +118,48 @@ def test_import_error_reported(tmp_path):
     assert "RuntimeError" in message and "boom" in message
 
 
+def _private_modules() -> list[str]:
+    return [n for n in sys.modules if n.startswith("_sheath_profile_")]
+
+
+def test_system_exit_at_import(tmp_path):
+    folder = _profile(tmp_path, '[tools]\npython = ["tools.stats:mean"]\n', {
+        "tools/__init__.py": "", "tools/stats.py": "import sys\nsys.exit(3)\n"})
+    before = _private_modules()
+    with pytest.raises(ProfileError) as err:
+        build_sheath_kwargs(load_profile(folder))
+    file, key, message = _problem(err)
+    assert (file, key) == ("sheath.toml", "tools.python[0]") and "SystemExit" in message
+    assert _private_modules() == before
+
+
+def test_retry_after_failed_import(tmp_path):
+    folder = _profile(tmp_path, '[tools]\npython = ["tools.stats:mean"]\n', {
+        **TOOLS_FILES, "tools/__init__.py": "from . import _fmt\n",
+        "tools/stats.py": "from ._fmt import fmt\nraise RuntimeError('boom')\n"})
+    before = _private_modules()
+    with pytest.raises(ProfileError):
+        build_sheath_kwargs(load_profile(folder))
+    assert _private_modules() == before   # the package and _fmt are gone too
+    (folder / "tools" / "stats.py").write_text(TOOLS_FILES["tools/stats.py"], encoding="utf-8")
+    (tool,) = build_sheath_kwargs(load_profile(folder))["tools"]
+    assert tool([1, 3]) == "mean=2.0"
+
+
+def test_helper_symlinked_out_of_the_folder_is_refused(tmp_path):
+    outside = tmp_path / "outside_fmt.py"
+    outside.write_text("def fmt(x):\n    return str(x)\n", encoding="utf-8")
+    files = {k: v for k, v in TOOLS_FILES.items() if k != "tools/_fmt.py"}
+    folder = _profile(tmp_path, '[tools]\npython = ["tools.stats:mean"]\n', files)
+    (folder / "tools" / "_fmt.py").symlink_to(outside)
+    before = _private_modules()
+    with pytest.raises(ProfileError) as err:
+        build_sheath_kwargs(load_profile(folder))
+    file, key, message = _problem(err)
+    assert (file, key) == ("sheath.toml", "tools.python[0]") and "outside" in message
+    assert _private_modules() == before
+
+
 def test_non_tool_attribute(tmp_path):
     folder = _profile(tmp_path, '[tools]\npython = ["json:__name__"]\n')
     with pytest.raises(ProfileError) as err:
@@ -165,20 +207,28 @@ def test_mcp_is_a_factory_per_conversation(tmp_path):
     assert one.env is None   # unset keys are not passed
 
 
+SENTINEL = "SENTINEL-value-7f3a9c"
+
+
 def test_mcp_env_resolved_at_build(tmp_path, monkeypatch):
     monkeypatch.delenv("SHEATH_TEST_TOKEN", raising=False)
+    monkeypatch.delenv("SHEATH_TEST_OTHER", raising=False)
     profile = load_profile(_profile(tmp_path, STDIO + 'env = { T = { env = "SHEATH_TEST_TOKEN" }'
-                                    ', MODE = "plain" }\n'))
+                                    ', O = { env = "SHEATH_TEST_OTHER" }, MODE = "plain" }\n'))
     (factory,) = build_sheath_kwargs(profile)["tools"]
     monkeypatch.setenv("SHEATH_TEST_TOKEN", "v1")
-    assert factory.build().env == {"T": "v1", "MODE": "plain"}
+    monkeypatch.setenv("SHEATH_TEST_OTHER", "v2")
+    assert factory.build().env == {"T": "v1", "O": "v2", "MODE": "plain"}
 
-    monkeypatch.delenv("SHEATH_TEST_TOKEN")
+    # One entry resolves (to a sentinel), another is missing: the error shows neither value.
+    monkeypatch.setenv("SHEATH_TEST_TOKEN", SENTINEL)
+    monkeypatch.delenv("SHEATH_TEST_OTHER")
     with pytest.raises(ProfileError) as err:
         factory.build()
     file, key, message = _problem(err)
-    assert (file, key) == ("sheath.toml", "mcp.progress.env.T")
-    assert "SHEATH_TEST_TOKEN" in message and "v1" not in str(err.value)
+    assert (file, key) == ("sheath.toml", "mcp.progress.env.O")
+    assert "SHEATH_TEST_OTHER" in message
+    assert SENTINEL not in str(err.value) and "plain" not in str(err.value)
 
 
 def test_mcp_env_from_dotenv_is_not_exported(tmp_path, monkeypatch):
@@ -192,10 +242,11 @@ def test_mcp_env_from_dotenv_is_not_exported(tmp_path, monkeypatch):
 
 def test_mcp_http_headers_and_options(tmp_path, monkeypatch):
     monkeypatch.setenv("SHEATH_TEST_TOKEN", "secret-value")
+    monkeypatch.setenv("SHEATH_TEST_OTHER", SENTINEL)
     profile = load_profile(_profile(tmp_path, """\
 [mcp.remote]
 url = "https://mcp.example.com/mcp"
-headers = { Authorization = { env = "SHEATH_TEST_TOKEN" }, X-Team = "data" }
+headers = { Authorization = { env = "SHEATH_TEST_TOKEN" }, X-Other = { env = "SHEATH_TEST_OTHER" }, X-Team = "data-team" }
 allowed_tools = ["a", "b"]
 tool_name_prefix = "r"
 request_timeout = 12
@@ -205,14 +256,26 @@ description = "Remote tools."
     built = factory.build()
     assert isinstance(built, MCPStreamableHTTPTool)
     assert built.url == "https://mcp.example.com/mcp"
-    assert built.allowed_tools == ["a", "b"] or tuple(built.allowed_tools) == ("a", "b")
+    assert built.allowed_tools == ["a", "b"]
     assert built.description == "Remote tools."
+    assert built.tool_name_prefix == "r"
+    assert built.request_timeout == 12
 
     monkeypatch.delenv("SHEATH_TEST_TOKEN")
     with pytest.raises(ProfileError) as err:
         factory.build()
     assert _problem(err)[1] == "mcp.remote.headers.Authorization"
-    assert "secret-value" not in str(err.value)
+    for value in ("secret-value", SENTINEL, "data-team"):
+        assert value not in str(err.value)
+
+
+def test_mcp_stdio_options_reach_the_tool(tmp_path):
+    profile = load_profile(_profile(tmp_path, STDIO + 'allowed_tools = ["slow"]\n'
+                                    'tool_name_prefix = "p"\nrequest_timeout = 7\n'))
+    built = build_sheath_kwargs(profile)["tools"][0].build()
+    assert built.allowed_tools == ["slow"]
+    assert built.tool_name_prefix == "p"
+    assert built.request_timeout == 7
 
 
 def test_mcp_http_headers_reach_the_tool(tmp_path, monkeypatch):
@@ -259,26 +322,125 @@ def test_factory_provider_not_callable(tmp_path):
     assert _problem(err)[:2] == ("sheath.toml", "model.client_factory")
 
 
+class _FakeOpenAI:
+    """Stands in for OpenAIChatClient, recording its keyword arguments."""
+
+    calls: list[dict] = []
+
+    def __init__(self, **kwargs):
+        type(self).calls.append(kwargs)
+        self.model = kwargs.get("model")
+
+
+@pytest.fixture
+def fake_openai(monkeypatch):
+    import agent_framework.openai
+
+    _FakeOpenAI.calls = []
+    monkeypatch.setattr(agent_framework.openai, "OpenAIChatClient", _FakeOpenAI)
+    return _FakeOpenAI.calls
+
+
+def _model(tmp_path, lines: str) -> Path:
+    return _profile(tmp_path, base=BASE.replace('name = "m1"\n', f'name = "m1"\n{lines}\n'))
+
+
+BASE_URL = 'base_url = "http://localhost:1234/v1"\napi_key = { env = "SHEATH_TEST_KEY" }'
+AZURE = ('provider = "azure_openai"\nazure_endpoint = "https://res.openai.azure.com"\n'
+         'api_key = { env = "SHEATH_TEST_KEY" }')
+
+
 def test_openai_base_url(tmp_path, monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    Path(".env").write_text("", encoding="utf-8")   # env_file_path=".env" requires the file
-    folder = _profile(tmp_path, base=BASE.replace(
-        'name = "m1"\n', 'name = "m1"\nbase_url = "http://localhost:1234/v1"\n'))
-    kwargs = build_sheath_kwargs(load_profile(folder))
-    assert kwargs["client"].model == "m1"
-    assert "localhost:1234" in str(kwargs["client"].client.base_url)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-default")
+    monkeypatch.setenv("SHEATH_TEST_KEY", "sk-endpoint")
+    kwargs = build_sheath_kwargs(load_profile(_model(tmp_path, BASE_URL)))
+    client = kwargs["client"]
+    assert client.model == "m1"
+    assert "localhost:1234" in str(client.client.base_url)
+    assert client.client.api_key == "sk-endpoint"   # the named key, not OPENAI_API_KEY
     assert kwargs["client_factory"]("m2").model == "m2"
 
 
 def test_azure_provider(tmp_path, monkeypatch):
-    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "az-test")
-    Path(".env").write_text("", encoding="utf-8")
-    folder = _profile(tmp_path, base=BASE.replace(
-        'name = "m1"\n', 'name = "m1"\nprovider = "azure_openai"\n'
-                         'azure_endpoint = "https://res.openai.azure.com"\n'))
-    kwargs = build_sheath_kwargs(load_profile(folder))
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "az-default")
+    monkeypatch.setenv("SHEATH_TEST_KEY", "az-endpoint")
+    kwargs = build_sheath_kwargs(load_profile(_model(tmp_path, AZURE)))
     assert kwargs["client"].model == "m1"
     assert "res.openai.azure.com" in str(kwargs["client"].client.base_url)
+    assert kwargs["client"].client.api_key == "az-endpoint"
+
+
+@pytest.mark.parametrize("with_dotenv", [False, True], ids=["no-dotenv", "dotenv"])
+def test_env_file_only_when_present(tmp_path, monkeypatch, fake_openai, with_dotenv):
+    monkeypatch.setenv("SHEATH_TEST_KEY", "k")
+    if with_dotenv:
+        Path(".env").write_text("", encoding="utf-8")
+    build_sheath_kwargs(load_profile(_model(tmp_path, BASE_URL)))
+    (call,) = fake_openai
+    assert call == {"model": "m1", "base_url": "http://localhost:1234/v1", "api_key": "k",
+                    **({"env_file_path": ".env"} if with_dotenv else {})}
+
+
+def test_azure_call(tmp_path, monkeypatch, fake_openai):
+    monkeypatch.setenv("SHEATH_TEST_KEY", "k")
+    build_sheath_kwargs(load_profile(_model(tmp_path, AZURE + '\napi_version = "2024-10-21"')))
+    assert fake_openai == [{"model": "m1", "azure_endpoint": "https://res.openai.azure.com",
+                            "api_version": "2024-10-21", "api_key": "k"}]
+
+
+def test_default_endpoint_with_own_key(tmp_path, monkeypatch, fake_openai):
+    monkeypatch.setenv("SHEATH_TEST_KEY", "mine")
+    kwargs = build_sheath_kwargs(load_profile(_model(tmp_path,
+                                                     'api_key = { env = "SHEATH_TEST_KEY" }')))
+    assert fake_openai == [{"model": "m1", "api_key": "mine"}]
+    assert callable(kwargs["client_factory"])
+
+
+def test_api_key_from_dotenv(tmp_path, monkeypatch, fake_openai):
+    monkeypatch.delenv("SHEATH_TEST_KEY", raising=False)
+    Path(".env").write_text("SHEATH_TEST_KEY=from-file\n", encoding="utf-8")
+    build_sheath_kwargs(load_profile(_model(tmp_path, BASE_URL)))
+    assert fake_openai[0]["api_key"] == "from-file"
+    assert "SHEATH_TEST_KEY" not in __import__("os").environ
+
+
+def test_api_key_missing(tmp_path, monkeypatch, fake_openai):
+    monkeypatch.delenv("SHEATH_TEST_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", SENTINEL)
+    with pytest.raises(ProfileError) as err:
+        build_sheath_kwargs(load_profile(_model(tmp_path, BASE_URL)))
+    file, key, message = _problem(err)
+    assert (file, key) == ("sheath.toml", "model.api_key") and "SHEATH_TEST_KEY" in message
+    assert SENTINEL not in str(err.value) and fake_openai == []
+
+
+def test_client_construction_error(tmp_path, monkeypatch):
+    import agent_framework.openai
+
+    def broken(**kwargs):
+        raise ValueError(f"cannot use key {kwargs['api_key']}")
+
+    monkeypatch.setattr(agent_framework.openai, "OpenAIChatClient", broken)
+    monkeypatch.setenv("SHEATH_TEST_KEY", SENTINEL)
+    with pytest.raises(ProfileError) as err:
+        build_sheath_kwargs(load_profile(_model(tmp_path, BASE_URL)))
+    file, key, message = _problem(err)
+    assert (file, key) == ("sheath.toml", "model") and "ValueError" in message
+    assert SENTINEL not in str(err.value)
+
+
+def test_user_factory_error(tmp_path, monkeypatch):
+    def broken(model):
+        raise RuntimeError("no client today")
+
+    monkeypatch.setattr(profile_helpers, "fake_client_factory", broken)
+    folder = _model(tmp_path, 'provider = "factory"\n'
+                              'client_factory = "profile_helpers:fake_client_factory"')
+    with pytest.raises(ProfileError) as err:
+        build_sheath_kwargs(load_profile(folder))
+    file, key, message = _problem(err)
+    assert (file, key) == ("sheath.toml", "model.client_factory")
+    assert "RuntimeError" in message and "no client today" in message
 
 
 def test_caller_client_skips_building_one(tmp_path, monkeypatch):

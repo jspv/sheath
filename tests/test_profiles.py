@@ -11,7 +11,7 @@ from profile_helpers import write_profile
 from sheath.behaviors import Behaviors
 from sheath.config import (DocumentConfig, FetchConfig, SandboxConfig, SearchConfig,
                            SheathConfig)
-from sheath.profiles import (PROFILE_DOCUMENT, PROFILE_TABLES, Choice, Key, MapOf,
+from sheath.profiles import (EnvRef, PROFILE_DOCUMENT, PROFILE_TABLES, Choice, Key, MapOf,
                              ModelSpec, Problem, ProfileError, Table, check_document,
                              load_profile)
 from sheath.subagents import SpawnPolicy
@@ -254,15 +254,19 @@ def test_provider_rules(tmp_path, model, key):
 
 
 @pytest.mark.parametrize(("model", "expected"), [
-    ('base_url = "http://localhost:8000/v1"\nstore = true',
-     ModelSpec(name="gpt-6.1-sol", base_url="http://localhost:8000/v1", store=True)),
-    ('provider = "azure_openai"\nazure_endpoint = "https://x"\napi_version = "2024-10-21"',
+    ('base_url = "http://localhost:8000/v1"\nstore = true\napi_key = { env = "LOCAL_KEY" }',
+     ModelSpec(name="gpt-6.1-sol", base_url="http://localhost:8000/v1", store=True,
+               api_key=EnvRef("LOCAL_KEY"))),
+    ('provider = "azure_openai"\nazure_endpoint = "https://x"\napi_version = "2024-10-21"\n'
+     'api_key = { env = "AZ_KEY" }',
      ModelSpec(name="gpt-6.1-sol", provider="azure_openai", azure_endpoint="https://x",
-               api_version="2024-10-21")),
+               api_version="2024-10-21", api_key=EnvRef("AZ_KEY"))),
+    ('api_key = { env = "MY_OPENAI_KEY" }',
+     ModelSpec(name="gpt-6.1-sol", api_key=EnvRef("MY_OPENAI_KEY"))),
     ('provider = "factory"\nclient_factory = "mypkg.clients:make_client"',
      ModelSpec(name="gpt-6.1-sol", provider="factory",
                client_factory="mypkg.clients:make_client")),
-], ids=["openai", "azure", "factory"])
+], ids=["openai", "azure", "factory", "openai-own-key"])
 def test_provider_valid(tmp_path, model, expected):
     assert load_profile(write_profile(tmp_path, _toml(model=model))).model == expected
 
@@ -589,3 +593,70 @@ def test_named_table_with_a_problem_is_dropped_whole():
         {"items": {"good": {"a": "x"}, "bad": {"a": "x", "b": 3}}}, root, file="f.toml")
     assert values == {"items": {"good": {"a": "x"}}}
     assert [p.key for p in problems] == ["items.bad.b"]
+
+
+# --- the model endpoint and its key ----------------------------------------------------------
+
+SENTINEL = "sk-SENTINEL-0123456789abcdef0123456789"
+
+
+@pytest.mark.parametrize(("model", "key"), [
+    ('base_url = "https://api.example.com/v1"', "model.api_key"),
+    ('provider = "azure_openai"\nazure_endpoint = "https://x.openai.azure.com"', "model.api_key"),
+    ('provider = "azure_openai"\napi_key = { env = "AZ_KEY" }', "model.azure_endpoint"),
+    (f'api_key = "{SENTINEL}"', "model.api_key"),
+    (f'base_url = "https://api.example.com/v1"\napi_key = "{SENTINEL}"', "model.api_key"),
+    ('provider = "factory"\nclient_factory = "json:loads"\napi_key = { env = "K" }',
+     "model.api_key"),
+    ('base_url = "ftp://api.example.com/v1"\napi_key = { env = "K" }', "model.base_url"),
+    ('base_url = "http://[::1"\napi_key = { env = "K" }', "model.base_url"),
+], ids=["base-url-without-key", "azure-without-key", "azure-without-endpoint", "literal-key",
+        "literal-key-with-base-url", "key-with-factory", "base-url-scheme", "base-url-malformed"])
+def test_endpoint_rules(tmp_path, model, key):
+    err = _errors(tmp_path, _toml(model=model))
+    assert len(_on(err, key)) == 1
+    assert SENTINEL not in str(err) and "[::1" not in str(err)
+
+
+def _endpoint_notices(tmp_path, model: str) -> list[Problem]:
+    p = load_profile(write_profile(tmp_path, _toml(model=model)))
+    return [n for n in p.notices if n.key.startswith("model.")]
+
+
+def test_endpoint_notice_names_the_host_only(tmp_path):
+    (notice,) = _endpoint_notices(tmp_path, 'base_url = "https://u:pw@api.example.com:8443/v1'
+                                            '?token=abc"\napi_key = { env = "EX_KEY" }')
+    assert notice.key == "model.base_url"
+    assert "the key in EX_KEY is sent to https://api.example.com" in notice.message
+    for leaked in ("pw", "u:", "8443", "/v1", "token", "abc"):
+        assert leaked not in str(notice)
+
+
+def test_azure_endpoint_notice(tmp_path):
+    (notice,) = _endpoint_notices(
+        tmp_path, 'provider = "azure_openai"\nazure_endpoint = "https://res.openai.azure.com/"\n'
+                  'api_key = { env = "AZ_KEY" }')
+    assert notice.key == "model.azure_endpoint"
+    assert "the key in AZ_KEY is sent to https://res.openai.azure.com" in notice.message
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "[::1]"])
+def test_local_http_endpoint_is_not_unencrypted(tmp_path, host):
+    notices = _endpoint_notices(tmp_path, f'base_url = "http://{host}:8000/v1"\n'
+                                          'api_key = { env = "K" }')
+    assert len(notices) == 1 and "unencrypted" not in str(notices[0])
+
+
+def test_remote_http_endpoint_is_unencrypted(tmp_path):
+    notices = _endpoint_notices(tmp_path, 'base_url = "http://gpu-box.lan:8000/v1"\n'
+                                          'api_key = { env = "K" }')
+    assert [n.key for n in notices] == ["model.base_url", "model.base_url"]
+    assert "sent unencrypted" in notices[1].message and "gpu-box.lan" in notices[1].message
+
+
+def test_default_endpoint_has_no_notice(tmp_path):
+    assert _endpoint_notices(tmp_path, 'api_key = { env = "K" }') == []
+
+
+def test_api_key_is_in_the_model_table():
+    assert "api_key" in PROFILE_TABLES["model"].keys

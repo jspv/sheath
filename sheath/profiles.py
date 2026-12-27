@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from .behaviors import Behaviors
 from .bundles import BUNDLE_TOOL_NAMES
@@ -33,7 +34,8 @@ from .profile_tables import (NO_DEFAULT, Choice, Key, MapOf, Problem, Table, _Ch
                              _coerce, _dataclass_keys, _describe, _join, _kind, _sentence,
                              _where, check_document)
 from .profile_tools import (_REF_HINT, _REF_PATTERN, MCP_KEY, MCP_SERVER, TOOLS_KEY,  # noqa: F401
-                            TOOLS_TABLE, EnvRef, McpSpec, parse_tools_and_mcp)
+                            TOOLS_TABLE, ENV_REF_TABLE, EnvRef, McpSpec,
+                            parse_tools_and_mcp)
 from .prompts import Override, PromptOverrides
 from .subagents import SpawnPolicy, validate_spawn_policy
 
@@ -42,6 +44,9 @@ SUPPORTED_FORMAT = 1
 DEFAULT_INSTRUCTIONS = "instructions.md"
 DEFAULT_BUNDLES = ("code", "files", "web")
 RESERVED_FOLDERS = ("skills",)
+_API_KEY_FIX = ('write it as api_key = { env = "NAME" }, and set NAME in the environment or in '
+                "./.env; a key is never written into the file.")
+_LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 
 
 class ProfileError(ValueError):
@@ -65,6 +70,7 @@ class ModelSpec:
     api_version: str | None = None
     client_factory: str | None = None   # "module:attr", with provider = "factory"
     store: bool = False                 # provider-side storage of responses
+    api_key: EnvRef | None = None       # the variable holding the key; required off OpenAI
 
 
 @dataclass(frozen=True)
@@ -102,8 +108,11 @@ PROFILE_DOCUMENT = Table(doc="A sheath profile (sheath.toml).", keys={
     })),
     "model": Key(required=True, type=Table(
         target=ModelSpec, doc="The model, and how its chat client is built.",
-        keys=_dataclass_keys(ModelSpec, changes={
-            "client_factory": {"pattern": _REF_PATTERN, "pattern_hint": _REF_HINT}}))),
+        keys={**_dataclass_keys(ModelSpec, exclude=("api_key",), changes={
+            "client_factory": {"pattern": _REF_PATTERN, "pattern_hint": _REF_HINT}}),
+              "api_key": Key(Choice((ENV_REF_TABLE,)), fix=_API_KEY_FIX,
+                             doc='The environment variable holding the API key, as '
+                                 '{ env = "NAME" }; required with base_url or azure_openai.')})),
     "behaviors": BEHAVIORS_KEY,
     "limits": Key(Table(target=SheathConfig, doc="SheathConfig fields.",
                         keys=_dataclass_keys(SheathConfig, exclude=(
@@ -150,6 +159,19 @@ def load_profile(path: str | os.PathLike) -> Profile:
                                     "pass the profile folder (the one holding sheath.toml), or "
                                     "create one with `sheath init <dir>`.")])
     return _Loader(root).load()
+
+
+def _endpoint(url: str) -> tuple[str, str] | None:
+    """``(scheme, host)`` of an http(s) URL with a host, else ``None``. Only these two parts
+    are ever shown: never the user info, port, path or query."""
+    try:
+        parts = urlsplit(url)
+        scheme, host = parts.scheme.lower(), parts.hostname
+    except ValueError:
+        return None
+    if scheme not in ("http", "https") or not host:
+        return None
+    return scheme, host
 
 
 class _Loader(_RoleLoader):
@@ -326,6 +348,22 @@ class _Loader(_RoleLoader):
                              f'applies only with provider = "{needs}"; provider is '
                              f'"{provider}".',
                              f'set provider = "{needs}", or remove {key}.')
+        if provider == "azure_openai" and "azure_endpoint" not in present:
+            self.problem("model.azure_endpoint", 'missing; provider = "azure_openai" requires it.',
+                         "add azure_endpoint, the https URL of your Azure OpenAI resource.")
+        for key in ("base_url", "azure_endpoint"):
+            if key in values and provider == only[key] and _endpoint(values[key]) is None:
+                self.problem(f"model.{key}", "must be an http or https URL with a host.",
+                             "write a URL such as https://host/v1.")
+        if provider == "factory" and "api_key" in present:
+            self.problem("model.api_key", 'does not apply with provider = "factory"; the factory '
+                         "builds its own client.", "remove api_key.")
+        elif "api_key" not in present and (provider == "azure_openai" or "base_url" in present):
+            self.problem("model.api_key",
+                         "missing; a model endpoint other than OpenAI's needs the key named, so "
+                         "that OPENAI_API_KEY is never sent to it.",
+                         'add api_key = { env = "NAME" }, naming the variable that holds the key '
+                         "for this endpoint.")
 
     # -- building --
 
@@ -363,6 +401,18 @@ class _Loader(_RoleLoader):
         return policy
 
     def collect_notices(self) -> None:
+        model = self.values.get("model", {})
+        for key in ("base_url", "azure_endpoint"):
+            if key not in model or "api_key" not in model:
+                continue
+            scheme, host = _endpoint(model[key])
+            shown = f"{scheme}://[{host}]" if ":" in host else f"{scheme}://{host}"
+            self.notice(f"model.{key}",
+                        f"the key in {model['api_key']['env']} is sent to {shown}.",
+                        "use this endpoint only if you trust it with that key.")
+            if scheme == "http" and host not in _LOCAL_HOSTS:
+                self.notice(f"model.{key}", f"the key and every request to {shown} are sent "
+                            "unencrypted.", "use an https URL.")
         sandbox = self.values.get("sandbox", {})
         if sandbox.get("backend") == "local":
             self.notice("sandbox.backend", "code runs on the host without isolation.",
@@ -410,7 +460,10 @@ class _Loader(_RoleLoader):
         self.problems.extend(found)
         self.notices.extend(notices)
 
-        model = self.construct("model", ModelSpec, self.values.get("model", {}))
+        model_values = dict(self.values.get("model", {}))
+        if "api_key" in model_values:
+            model_values["api_key"] = EnvRef(model_values["api_key"]["env"])
+        model = self.construct("model", ModelSpec, model_values)
         behaviors = self.construct("behaviors", Behaviors, self.values.get("behaviors", {}))
         roles = self.load_roles()
         config = self.build_config(model.name if model is not None else None)

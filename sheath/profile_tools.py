@@ -60,11 +60,12 @@ _REF_HINT = 'a "module:attr" reference, such as "mypkg.clients:make_client"'
 
 _SERVER_NAME = r"[A-Za-z][A-Za-z0-9_-]{0,63}"
 _SECRET_FIX = 'write it as a string, or as { env = "NAME" } to read it from the environment.'
-_SECRET_VALUE = Key(Choice((str, Table(keys={
+# ``{ env = "NAME" }``: a value read from the environment (or ./.env) when it is needed.
+ENV_REF_TABLE = Table(doc="A value read from the environment, or from ./.env.", keys={
     "env": Key(str, required=True, pattern=r"[A-Za-z_][A-Za-z0-9_]*",
                pattern_hint="an environment variable name (letters, digits and _)",
-               doc="The environment variable to read.")}))),
-    fix=_SECRET_FIX)
+               doc="The environment variable to read.")})
+_SECRET_VALUE = Key(Choice((str, ENV_REF_TABLE)), fix=_SECRET_FIX)
 
 MCP_SERVER = Table(doc="An MCP server: set command (stdio) or url (streamable HTTP).", keys={
     "command": Key(str, doc="The program that starts a stdio server."),
