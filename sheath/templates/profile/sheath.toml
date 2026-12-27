@@ -32,7 +32,7 @@ verify = false
 # timeout_s = 20
 
 # [tools]
-# python = ["tools.my_tools:lookup"]   # the tools/ package in this folder
+# python = ["tools.my_tools:lookup"]   # needs tools/__init__.py and tools/my_tools.py here
 
 # [mcp.example]
 # command = "uvx"

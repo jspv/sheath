@@ -85,7 +85,7 @@ def _cmd_init(argv: list[str]) -> int:
         return 1
     name = args.name or d.resolve().name
     files = {
-        "sheath.toml": _template("sheath.toml").replace("{{name}}", json.dumps(name)[1:-1]),
+        "sheath.toml": _template("sheath.toml").replace("{{name}}", json.dumps(name, ensure_ascii=False)[1:-1]),
         "instructions.md": _template("instructions.md"),
         "AGENTS.md": _template("AGENTS.md"),
         ".gitignore": _template("gitignore"),

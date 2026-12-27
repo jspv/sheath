@@ -132,3 +132,95 @@ def test_help_lists_subcommands(capsys):
     out = capsys.readouterr().out
     for word in ("init", "validate", "run", "schema"):
         assert word in out
+
+
+def test_init_name_with_non_bmp_and_quotes(tmp_path):
+    name = 'bot \U0001F600 "q" \\x'
+    d = tmp_path / "prof"
+    assert run_cli(["init", str(d), "--name", name]) == 0
+    assert "\\ud83d" not in (d / "sheath.toml").read_text().lower()
+    assert load_profile(d).name == name
+
+
+def test_run_notices_go_to_stderr(tmp_path, capsys):
+    d = _init(tmp_path)
+    with (d / "sheath.toml").open("a") as f:
+        f.write('\n[sandbox]\nbackend = "local"\n')
+    capsys.readouterr()
+    run_cli(["run", str(d), "go", "--root", str(tmp_path / "r")],
+            client=StubChatClient([text("ok")]))
+    cap = capsys.readouterr()
+    assert "notice: " in cap.err and "notice: " not in cap.out
+
+
+def test_validate_missing_directory(tmp_path, capsys):
+    assert run_cli(["validate", str(tmp_path / "nope")]) == 1
+    assert "error: " in capsys.readouterr().out
+
+
+def test_export_instructions_notice_for_core(tmp_path):
+    p = load_profile(_init(tmp_path, "--export-instructions"))
+    assert any("instructions/core.md" in n.file and "safety statement" in n.message
+               for n in p.notices)
+
+
+def test_agents_md_names_exactly_the_protective_fragments(tmp_path):
+    import re
+    body = (_init(tmp_path) / "AGENTS.md").read_text()
+    named = set(re.findall(r"`([a-z_.]+)`", body)) & set(FRAGMENTS)
+    assert named == {n for n, f in FRAGMENTS.items() if f.protective}
+
+
+def test_agents_md_covers_the_guidance(tmp_path):
+    body = (_init(tmp_path) / "AGENTS.md").read_text()
+    for phrase in ("offline", "notice:", "scratch", "sheath schema >", "costs money",
+                   "container runtime", ".sheath/"):
+        assert phrase in body
+
+
+def _template_blocks() -> list[list[str]]:
+    """Each commented example block of the template: lines after '# ' with a header line."""
+    from importlib import resources
+    lines = (resources.files("sheath") / "templates" / "profile" / "sheath.toml"
+             ).read_text(encoding="utf-8").splitlines()
+    blocks: list[list[str]] = []
+    cur: list[str] = []
+    for line in lines:
+        if line.startswith("# [") or (cur and line.startswith("# ") and "=" in line
+                                      and not line.startswith("# A ")):
+            if line.startswith("# [") and cur:
+                blocks.append(cur)
+                cur = []
+            cur.append(line[2:])
+        elif cur and not line.strip():
+            blocks.append(cur)
+            cur = []
+    if cur:
+        blocks.append(cur)
+    return blocks
+
+
+def test_template_has_example_blocks():
+    heads = {b[0] for b in _template_blocks()}
+    assert {"[limits]", "[sandbox]", "[fetch]", "[tools]", "[mcp.example]", "[spawn]",
+            "[instructions.override]", "[tool_descriptions]"} <= heads
+
+
+def _load_with(tmp_path, blocks):
+    d = _init(tmp_path)
+    (d / "tools").mkdir()
+    (d / "tools" / "__init__.py").write_text("")
+    (d / "tools" / "my_tools.py").write_text("def lookup(q: str) -> str:\n    return q\n")
+    with (d / "sheath.toml").open("a") as f:
+        f.write("\n" + "\n\n".join("\n".join(b) for b in blocks) + "\n")
+    return d
+
+
+def test_each_template_example_loads(tmp_path_factory):
+    for block in _template_blocks():
+        d = _load_with(tmp_path_factory.mktemp("one"), [block])
+        load_profile(d)  # must not raise; notices are allowed
+
+
+def test_all_template_examples_together_load(tmp_path):
+    load_profile(_load_with(tmp_path, _template_blocks()))
