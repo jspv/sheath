@@ -23,10 +23,10 @@ This folder defines one sheath agent. It is meant to be edited by a person or a 
 
   ```toml
   task = "What is the total of the revenue column?"
-  inputs = ["fixtures/sales.csv"]
+  inputs = ["fixtures/data.csv"]
 
   [[check]]
-  answer_contains = "1250"      # computed from fixtures/sales.csv; say how in a comment
+  answer_contains = "1250"      # computed from fixtures/data.csv; say how in a comment
   ```
 
   `sheath init` writes no `tests/` folder; write the first case from a task whose answer you

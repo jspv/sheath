@@ -975,7 +975,8 @@ The exit code:
 
 - **0**: every case passed.
 - **1**: a check failed. Also 1, before any case runs, when the profile or a case file has
-  errors, a named case does not exist, the profile has no cases, or a flag is invalid (`-j 0`).
+  errors, a named case does not exist, the profile has no cases, or the command line is wrong
+  (an unknown flag, `-j abc` or `-j 0`, no folder).
 - **2**: a run error in any case (the model call failed, the run timed out, building the agent
   raised). 2 wins over 1.
 
@@ -1024,9 +1025,10 @@ happens; notices and error lines go to stderr. A run gives the report: `profile`
 `model_override`, `exit_code`, and `cases`, each with `name`, `passed`, `checks` (`kind`,
 `value`, `passed`, `detail`), `final_text`, `tools_used` (`[agent, tool]` pairs; agent `null`
 is the top agent), `drift` (the lock notices, or `null`), `workspace`, `error` and `seconds`.
-When the cases cannot run (a case file with errors, an unknown case, no cases), it gives
-`{"profile": ..., "errors": [...], "exit_code": 1}`; each error has `file`, `key`, `message`
-and `fix` when it came from a file, or `message` alone.
+When the cases cannot run (a wrong command line, a case file with errors, an unknown case, no
+cases), it gives `{"profile": ..., "errors": [...], "exit_code": 1}`; each error has `file`,
+`key`, `message` and `fix` when it came from a file, or `message` alone. `profile` is `null`
+when the command line could not be read.
 
 **`--model NAME`** runs the top agent on another model, to compare models on the same cases.
 It covers the top agent only: roles in `agents/` and spawned agents keep the model they have.

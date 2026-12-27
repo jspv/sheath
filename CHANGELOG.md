@@ -148,8 +148,8 @@ loop ends.
 - **New:** `sheath test <dir> [case ...] [--model NAME] [-j N] [--json] [-v] [--root DIR]` runs
   each case in its own conversation with the real model and tools, keeps each workspace, and
   reports pass or fail per check, the answer, the tools used, the lock check's notices and the
-  workspace. Exit 0 all pass, 1 a failed check (and for case-file errors, unknown cases or no
-  cases), 2 a run error; 2 wins. With `--json`, stdout is exactly one JSON document, error
+  workspace. Exit 0 all pass, 1 a failed check (and for usage errors, case-file errors, unknown
+  cases or no cases), 2 a run error; 2 wins. With `--json`, stdout is exactly one JSON document, error
   paths included. `--model` replaces the top agent's model only (roles keep theirs), and the
   report says so. Drift is reported, never failed, even when a host escalates
   `SheathDriftWarning`. One case's error or timeout does not stop the others.

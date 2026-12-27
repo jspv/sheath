@@ -314,8 +314,21 @@ def _test_status_printer(verbose: bool) -> Callable[[StatusEvent], None] | None:
     return on_status
 
 
+class _UsageError(Exception):
+    pass
+
+
+class _ReportingParser(argparse.ArgumentParser):
+    """A parser whose usage errors raise ``_UsageError`` instead of exiting 2, so ``sheath
+    test`` reports them as it reports a bad case file (exit 1; one JSON document with
+    ``--json``) and exit 2 keeps meaning a run error. ``--help`` still exits 0."""
+
+    def error(self, message: str):
+        raise _UsageError(message)
+
+
 def _cmd_test(argv: list[str], client) -> int:
-    p = argparse.ArgumentParser(
+    p = _ReportingParser(
         prog="sheath test",
         description="Run a profile's test cases (tests/<name>.toml). This runs the profile "
                     "for real: its tools are imported, its MCP servers started and their side "
@@ -330,17 +343,28 @@ def _cmd_test(argv: list[str], client) -> int:
     p.add_argument("--root", default=None, help="Workspace root dir.")
     p.add_argument("-v", "--verbose", action="store_true",
                    help="Print live tool status to stderr as the cases run.")
-    args = p.parse_args(argv)
     from .profile_tests import test_profile
 
-    def fail(errors: list[dict], lines: list[str]) -> int:
+    def fail(errors: list[dict], lines: list[str], *, as_json: bool | None = None) -> int:
         # --json: stdout is one JSON document whatever happens; the text goes to stderr.
-        out = sys.stderr if args.json else sys.stdout
+        as_json = args.json if as_json is None else as_json
+        out = sys.stderr if as_json else sys.stdout
         for line in lines:
             print(line, file=out)
-        if args.json:
-            print(json.dumps({"profile": args.dir, "errors": errors, "exit_code": 1}, indent=2))
+        if as_json:
+            shown = None if args is None else args.dir   # null: the command line was not read
+            print(json.dumps({"profile": shown, "errors": errors, "exit_code": 1}, indent=2))
         return 1
+
+    args = None
+    try:
+        args = p.parse_args(argv)
+    except _UsageError as e:
+        # A typo in a flag is a usage error (exit 1), not a run error (exit 2).
+        message = f"{e}. Fix: see sheath test --help."
+        # --json, or a prefix argparse would take for it (--js, --jso).
+        wants_json = any(a.startswith("--js") and "--json".startswith(a) for a in argv)
+        return fail([{"message": message}], [f"error: {message}"], as_json=wants_json)
 
     try:
         profile = load_profile(args.dir)

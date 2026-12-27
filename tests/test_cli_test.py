@@ -193,3 +193,38 @@ def test_cli_test_json_build_time_value_error(tmp_path, capsys):
     errors, cap = _json_error(capsys, d, "-j", "0")
     assert errors == [{"message": errors[0]["message"]}] and "jobs" in errors[0]["message"]
     assert "1 error(s)" in cap.err
+
+
+def _usage_args(d: Path) -> list[list[str]]:
+    return [[str(d), "-j", "abc"], [str(d), "--bogus"], []]
+
+
+@pytest.mark.parametrize("which", ["bad-jobs", "unknown-flag", "no-dir"])
+def test_cli_test_json_usage_error_is_one_json_document(tmp_path, capsys, which):
+    d = _profile(tmp_path, {"a": _case("a", "42")})
+    args = dict(zip(["bad-jobs", "unknown-flag", "no-dir"], _usage_args(d)))[which]
+    capsys.readouterr()
+    code = run_cli(["test", *args, "--json"], client=StubChatClient([text("42")]))
+    cap = capsys.readouterr()
+    assert code == 1, cap
+    doc = json.loads(cap.out)   # stdout is exactly one JSON document
+    assert doc["exit_code"] == 1 and doc["errors"] and "message" in doc["errors"][0]
+    assert "error:" in cap.err and "error:" not in cap.out
+
+
+@pytest.mark.parametrize("which", ["bad-jobs", "unknown-flag", "no-dir"])
+def test_cli_test_usage_error_exits_1(tmp_path, capsys, which):
+    d = _profile(tmp_path, {"a": _case("a", "42")})
+    args = dict(zip(["bad-jobs", "unknown-flag", "no-dir"], _usage_args(d)))[which]
+    capsys.readouterr()
+    code = run_cli(["test", *args], client=StubChatClient([text("42")]))
+    cap = capsys.readouterr()
+    assert code == 1, cap
+    assert any(line.startswith("error: ") for line in cap.out.splitlines()), cap
+
+
+def test_cli_test_help_still_exits_0(capsys):
+    with pytest.raises(SystemExit) as exc:
+        run_cli(["test", "--help"])
+    assert exc.value.code == 0
+    assert "sheath test" in capsys.readouterr().out

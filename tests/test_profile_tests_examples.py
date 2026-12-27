@@ -171,3 +171,11 @@ def test_init_writes_no_tests_folder(tmp_path):
                          ids=lambda p: p.relative_to(REPO).as_posix())
 def test_docs_name_no_vendor(path):
     assert not VENDOR.search(path.read_text(encoding="utf-8"))
+
+
+def test_agents_md_sample_case_names_no_real_fixture():
+    # The sample is hypothetical: a file it names in the example would contradict its figure.
+    body = TEMPLATE_AGENTS.read_text(encoding="utf-8")
+    named = re.findall(r'inputs = \["([^"]+)"\]', body)
+    assert named
+    assert not any((EXAMPLE / path).exists() for path in named)
