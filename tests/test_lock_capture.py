@@ -637,6 +637,20 @@ def test_full_host_tool_schema(tmp_path):
     assert mean.parameters == json.dumps(schema, sort_keys=True, indent=1)
 
 
+def test_full_framework_tool_by_its_own_name(tmp_path):
+    lock = _full(tmp_path, '[tools]\npython = ["tools.fw:pct"]\n', {
+        "tools/__init__.py": "",
+        "tools/fw.py": ("from agent_framework import tool\n\n\n"
+                        "@tool(name=\"pct\", description=\"Percent of a part.\")\n"
+                        "def pct(part: float, whole: float) -> str:\n"
+                        "    return str(100 * part / whole)\n")})
+    pct = _tool(_agent(lock), "pct")
+    assert pct.source == "host:tools.fw:pct"
+    assert pct.description == "Percent of a part."
+    assert set(json.loads(pct.parameters)["properties"]) == {"part", "whole"}
+    assert "tool" not in {t.name for t in _agent(lock).tools}
+
+
 def test_full_mcp_tools_and_server(tmp_path):
     lock = _full(tmp_path, STDIO)
     slow = _tool(_agent(lock), "slow")

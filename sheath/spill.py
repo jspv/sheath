@@ -9,6 +9,8 @@ tools are NOT given this parser -- they already manage their own output.
 
 from __future__ import annotations
 
+import copy
+
 import json
 from typing import Any, Callable
 
@@ -128,7 +130,13 @@ def make_spill_parser(session: Session, tool_name: str) -> Callable[[Any], list[
 
 
 def spill_tool(session: Session, fn: Callable) -> FunctionTool:
-    """Wrap a plain developer callable as a FunctionTool whose return is spilled."""
+    """A FunctionTool whose return is spilled. A plain callable is wrapped under its own name
+    and docstring. An agent-framework ``FunctionTool`` is copied with its name, description,
+    schema and function kept; the copy's parser spills (after the tool's own parser, when it
+    has one, turns the return into text). The original is left untouched, and the copy's
+    ``sheath_origin`` names it."""
+    if isinstance(fn, FunctionTool):
+        return _spilling_copy(session, fn)
     name = getattr(fn, "__name__", "tool")
     return FunctionTool(
         func=fn,
@@ -136,6 +144,23 @@ def spill_tool(session: Session, fn: Callable) -> FunctionTool:
         description=(fn.__doc__ or "").strip(),
         result_parser=make_spill_parser(session, name),
     )
+
+
+def _spilling_copy(session: Session, tool: FunctionTool) -> FunctionTool:
+    spill = make_spill_parser(session, tool.name)
+    own = tool.result_parser
+    parser: Any = spill
+    if callable(own):
+        def parser(result: Any) -> Any:
+            parsed = own(result)
+            # Text is spilled like any return; content items are passed on as they are.
+            return spill(parsed) if isinstance(parsed, str) else parsed
+    elif own is not None:     # SKIP_PARSING: the tool asked for its raw return
+        parser = own
+    out = copy.copy(tool)
+    out.result_parser = parser
+    out.sheath_origin = tool
+    return out
 
 
 def looks_like_mcp(tool: Any) -> bool:

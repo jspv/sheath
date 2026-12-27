@@ -553,7 +553,9 @@ def _sent(request: Any, owned: list[tuple[str, Any]]) -> _Sent:
             plain.add(source)
     tools, found = [], set()
     for t in request.tool_list:
+        # A profile function tool is sent as sheath's spilling copy, which names it.
         source = (by_tool.get(id(t.tool))
+                  or by_tool.get(id(getattr(t.tool, "sheath_origin", None)))
                   or by_func.get(id(getattr(t.tool, "func", None)), "builtin"))
         found.add(source)
         tools.append(ToolLock(t.name, source, t.description, t.parameters))

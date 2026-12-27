@@ -86,6 +86,13 @@ loop ends.
   path). `sheath run` does the same. Without `--root`, workspaces accumulate under
   `./.sheath/runs/`; delete old ones with `rm -rf .sheath/runs`.
 
+### Fixed
+- **Fix:** an agent-framework `FunctionTool` given as a tool (for example a `@tool`-decorated
+  function, in `tools=` or a profile's `[tools]`) now reaches the model under its own name,
+  description and parameter schema, and runs as itself (its own result parser first); sheath
+  only adds the spill of a large return. Before, it was sent as `tool`, described by the
+  framework's class docstring.
+
 ## 0.5.0 — 2026-12-26
 
 ### Agent Framework 1.29 and MCP SDK 2.x
