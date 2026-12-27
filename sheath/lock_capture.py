@@ -19,6 +19,7 @@ The parts (``capture_versions``, ``capture_config``, ``capture_models``, ``captu
 from __future__ import annotations
 
 import dataclasses
+import functools
 import hashlib
 import inspect
 import importlib.metadata as md
@@ -30,6 +31,7 @@ import re
 import shutil
 import sys
 import tempfile
+import tomllib
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -62,8 +64,10 @@ __all__ = [
     "capture_reachable",
     "capture_static",
     "capture_versions",
+    "capture_provenance",
     "configured_models",
     "declared_servers",
+    "default_tool_descriptions",
     "probe_models",
     "redact_declared",
     "static_agents",
@@ -107,7 +111,42 @@ def capture_static(profile: Profile) -> Lock:
         agents=static_agents(profile),
         mcp=(),
         code=capture_code(profile),
+        provenance=capture_provenance(profile),
     )
+
+
+# --- provenance -------------------------------------------------------------------------------
+
+def _raw_toml(path: Path) -> dict[str, Any]:
+    """A profile file's own text as TOML (``{}`` when it cannot be read): only to tell which
+    keys it sets. The loader has already checked it."""
+    try:
+        with path.open("rb") as f:
+            return tomllib.load(f)
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+
+
+def capture_provenance(profile: Profile) -> dict[str, str]:
+    """Where some captured values came from, for the drift report's sources (never written to
+    the lock): ``SHEATH_SANDBOX_BACKEND`` when it set ``sandbox.backend`` (the file does not),
+    and the file each agent's own instructions are read from."""
+    from .profiles import DEFAULT_INSTRUCTIONS, PROFILE_FILE
+
+    out: dict[str, str] = {}
+    doc = _raw_toml(profile.root / PROFILE_FILE)
+    sandbox = doc.get("sandbox") if isinstance(doc.get("sandbox"), dict) else {}
+    if ("backend" not in sandbox and "SHEATH_SANDBOX_BACKEND" in os.environ
+            and profile.config.sandbox.backend == os.environ["SHEATH_SANDBOX_BACKEND"]):
+        out["sandbox.backend"] = "env:SHEATH_SANDBOX_BACKEND"
+    agent = doc.get("agent") if isinstance(doc.get("agent"), dict) else {}
+    top = agent.get("instructions", DEFAULT_INSTRUCTIONS)
+    out["agents[].agent_instructions"] = top if isinstance(top, str) else DEFAULT_INSTRUCTIONS
+    for name in profile.subagents:
+        prompt = _raw_toml(profile.root / "agents" / f"{name}.toml").get("prompt")
+        out[f"agents[{name}].agent_instructions"] = (
+            prompt if isinstance(prompt, str) else f"agents/{name}.md")
+    return out
 
 
 # --- versions ---------------------------------------------------------------------------------
@@ -439,6 +478,20 @@ def _builtin_tools(session: Session, bundles: tuple[str, ...],
     return out
 
 
+@functools.cache
+def default_tool_descriptions() -> dict[str, str]:
+    """Each built-in tool's description as the running sheath gives it, with no override and
+    the default configuration (the deliver bundle's included), by name."""
+    from .bundles import BUNDLE_TOOL_NAMES
+
+    with tempfile.TemporaryDirectory(prefix="sheath-lock-") as tmp:
+        root = Path(tmp)
+        session = _no_sandbox_session(root, SheathConfig())
+        session.on_publish = lambda published: None    # so the deliver bundle is offered
+        tools = _builtin_tools(session, tuple(BUNDLE_TOOL_NAMES), None, _roots(root))
+    return {t.name: t.description for t in tools}
+
+
 def _host_tools(refs: tuple[str, ...]) -> list[ToolLock]:
     return [ToolLock(ref, f"host:{ref}", "", None) for ref in refs]
 
@@ -580,6 +633,7 @@ async def _capture_full(profile: Profile, run_profile: Profile) -> Lock:
     agents = [_agent_lock(agent, run.agents[agent.path], roots) for agent in static.agents]
     lock = Lock(capture="full", versions=static.versions, config=static.config,
                 models=static.models, snapshots={}, agents=tuple(agents),
+                provenance=static.provenance,
                 # One entry per declaring agent, never merged: a top agent and a role that
                 # both declare a server run two of it.
                 mcp=tuple(sorted(run.mcp, key=lambda m: (m.name, m.server or "",

@@ -504,14 +504,18 @@ def test_fragment_added_and_removed():
 
 
 def test_instructions_change():
-    locked = _with(_lock(), agents=(_agent(instructions=CORE + "\n\nDomain rules."),))
-    current = _with(locked, agents=(_agent(instructions=CORE + "\n\nOther rules."),))
+    def agent(text: str) -> AgentLock:
+        return dataclasses.replace(_agent(instructions=CORE + "\n\n" + text),
+                                   agent_instructions=text)
+
+    locked = _with(_lock(), agents=(agent("Domain rules."),))
+    current = _with(locked, agents=(agent("Other rules."),))
     assert _lines(compare(locked, current))[1:-1] == [
         "  ~ prompt: instructions as sent changed (instructions.md), 1 line; "
         "see: sheath lock --diff my-agent/"]
     framework = _with(current, versions={**current.versions, "agent-framework-core": "1.1.0"})
     (d,) = compare(locked, framework).drifts
-    assert d.source == "agent-framework-core 1.0.0 -> 1.1.0"
+    assert d.source == "instructions.md"     # the agent's own text changed, nothing else
 
 
 def test_instructions_change_explained_by_a_fragment_is_one_line():
@@ -825,7 +829,7 @@ def test_agent_instructions_compared_when_instructions_as_sent_are_not():
     role_a = dataclasses.replace(_agent("r"), agent_instructions="x")
     role_b = dataclasses.replace(_agent("r"), agent_instructions="y")
     (d,) = compare(_lock(agents=(role_a,)), _lock(agents=(role_b,)), static=True).drifts
-    assert d.detail == "agent instructions changed in role r (agents/r.toml), 1 line"
+    assert d.detail == "agent instructions changed in role r (agents/r.md), 1 line"
 
 
 def test_agent_instructions_left_to_the_instructions_as_sent():
@@ -841,3 +845,189 @@ def test_agent_instructions_not_recorded_is_not_compared():
     """A lock written before the agent's instructions were recorded has none to compare."""
     b = dataclasses.replace(_agent(), agent_instructions="Be brief.")
     assert compare(_lock(), _lock(agents=(b,)), static=True).drifts == ()
+
+
+# --- honest sources (U2) --------------------------------------------------------------------------
+
+def _full_of(d: Path) -> Lock:
+    return asyncio.run(capture_full(load_profile(d)))
+
+
+def _sources(report: DriftReport) -> dict[str, str | None]:
+    return {d.where: d.source for d in report.drifts}
+
+
+def _edit(path: Path, old: str, new: str) -> None:
+    path.write_text(path.read_text(encoding="utf-8").replace(old, new), encoding="utf-8")
+
+
+def test_a_bundle_added_is_not_blamed_on_instructions_md(tmp_path):
+    d = write_profile(tmp_path, BASE_TOML.replace('name = "t"\n', 'name = "t"\nbundles = ["files"]\n'),
+                      {"instructions.md": "Domain rules.\n"})
+    locked = _full_of(d)
+    _edit(d / "sheath.toml", 'bundles = ["files"]', 'bundles = ["files", "web"]')
+    report = compare(locked, _full_of(d))
+    lines = _lines(report)
+    assert not any("instructions as sent" in line for line in lines), lines
+    assert not any("instructions.md" in line for line in lines), lines
+    assert _sources(report)["agents[].fragments.bundle.web"] == "sheath.toml"
+    assert "  + prompt: bundle.web added (sheath.toml), 1 line; see: sheath lock --diff my-agent/" in lines
+
+
+def test_an_instructions_edit_names_the_file_the_profile_reads(tmp_path):
+    d = write_profile(tmp_path, BASE_TOML.replace('name = "t"\n',
+                                                  'name = "t"\ninstructions = "prompts/main.md"\n'),
+                      {"prompts/main.md": "Domain rules.\n"})
+    locked = _full_of(d)
+    (d / "prompts/main.md").write_text("Other rules.\n", encoding="utf-8")
+    (drift,) = compare(locked, _full_of(d)).drifts
+    assert drift.where == "agents[].instructions"
+    assert drift.detail == "instructions as sent changed (prompts/main.md), 1 line"
+    (static,) = compare(locked, capture_static(load_profile(d)), static=True).drifts
+    assert static.detail == "agent instructions changed (prompts/main.md), 1 line"
+
+
+@pytest.mark.parametrize("prompt, file", [(None, "agents/r.md"),
+                                          ("prompts/r.md", "prompts/r.md")])
+def test_a_role_prompt_edit_names_its_file(tmp_path, prompt, file):
+    role = 'description = "R."\n' + (f'prompt = "{prompt}"\n' if prompt else "")
+    d = write_profile(tmp_path, BASE_TOML, {"agents/r.toml": role, file: "Role rules.\n"})
+    locked = _full_of(d)
+    (d / file).write_text("Other role rules.\n", encoding="utf-8")
+    (drift,) = compare(locked, _full_of(d)).drifts
+    assert drift.detail == f"instructions as sent changed in role r ({file}), 1 line"
+    (static,) = compare(locked, capture_static(load_profile(d)), static=True).drifts
+    assert static.detail == f"agent instructions changed in role r ({file}), 1 line"
+
+
+def test_a_role_description_edit_is_its_config_line_only(tmp_path):
+    """The role list in the top agent's instructions comes from each role's description: its
+    edit is the config line, not text from nowhere."""
+    d = write_profile(tmp_path, BASE_TOML, {"agents/r.toml": 'description = "Checks."\n'})
+    locked = _full_of(d)
+    _edit(d / "agents/r.toml", "Checks.", "Deletes.")
+    report = compare(locked, _full_of(d))
+    assert [x.where for x in report.drifts if x.kind != "version"] == ["role.r.description"]
+
+
+def _sent(agent_instructions: str | None, extra: str = "") -> AgentLock:
+    text = CORE + "\n\n" + (agent_instructions or "") + extra
+    return dataclasses.replace(_agent(instructions=text), agent_instructions=agent_instructions)
+
+
+def test_instructions_text_from_no_profile_file_says_so():
+    locked = _lock(agents=(_sent("Domain."),))
+    current = _lock(agents=(_sent("Domain.", "\n\nA framework note."),))
+    (d,) = compare(locked, current).drifts
+    assert d.detail == ("instructions as sent changed (not from a profile file; sheath and "
+                        "agent-framework-core versions unchanged), 2 lines")
+    framework = _with(current, versions={**current.versions, "agent-framework-core": "1.1.0"})
+    (d,) = compare(locked, framework).drifts
+    assert d.source == "agent-framework-core 1.0.0 -> 1.1.0"
+
+
+def test_instructions_text_and_an_agent_instructions_edit_name_both():
+    locked = _lock(agents=(_sent("Domain."),))
+    current = _upgraded(_lock(agents=(_sent("Other.", "\n\nA framework note."),)))
+    (d,) = compare(locked, current).drifts
+    assert d.source == "instructions.md; sheath 0.4.1 -> 0.5.0"
+
+
+def test_instructions_explained_by_fragments_and_unchanged_own_text_is_no_line():
+    old = "Old core."
+    a = dataclasses.replace(_agent(fragments={"core": old}, instructions=old + "\n\nDomain."),
+                            agent_instructions="Domain.")
+    b = dataclasses.replace(_agent(instructions=CORE + "\n\n\nDomain."),
+                            agent_instructions="Domain.")
+    (d,) = compare(_lock(agents=(a,)), _lock(agents=(b,))).drifts
+    assert d.where == "agents[].fragments.core"
+
+
+def test_instructions_change_without_a_recorded_own_text_is_of_unknown_source():
+    """A lock that does not record the agent's own instructions cannot tell an edit of them
+    from text that came from elsewhere."""
+    locked = _with(_lock(), agents=(_agent(instructions=CORE + "\n\nDomain rules."),))
+    current = _with(locked, agents=(_agent(instructions=CORE + "\n\nOther rules."),))
+    (d,) = compare(locked, current).drifts
+    assert d.detail == "instructions as sent changed (source unknown), 1 line"
+
+
+@pytest.mark.parametrize("key, value, path, source", [
+    ("agent.bundles", ["code", "web"], "", "sheath.toml"),
+    ("behaviors.plan", True, "", "sheath.toml"),
+    ("role.r.bundles", ["code", "web"], "r", "agents/r.toml"),
+    ("role.r.behaviors.plan", True, "r", "agents/r.toml"),
+])
+def test_a_fragment_added_names_the_file_that_selected_it(key, value, path, source):
+    frags = {"core": CORE}
+    role = {"role.r.bundles": ["code"], "role.r.behaviors.plan": False}
+    old = _lock(config={**CONFIG, **role, "behaviors.plan": False},
+                agents=(_agent(), _agent("r", fragments=frags)))
+    added = {**frags, "behavior.plan" if "behaviors" in key else "bundle.web": "Text."}
+    agents = (_agent(fragments=added) if path == "" else _agent(), _agent("r", fragments=added)
+              if path else _agent("r", fragments=frags))
+    new = _with(_config(old, **{key: value}), agents=agents)
+    for current in (new, _upgraded(new)):
+        (frag,) = [d for d in compare(old, current).drifts if ".fragments." in d.where]
+        assert frag.source == source
+        (gone,) = [d for d in compare(current, old).drifts if ".fragments." in d.where]
+        assert gone.source == source
+
+
+def test_a_fragment_added_with_nothing_selecting_it():
+    old = _lock()
+    new = _with(old, agents=(_agent(fragments={"core": CORE, "behavior.plan": "Plan."}),))
+    (d,) = compare(old, _upgraded(new)).drifts
+    assert d.source == "sheath 0.4.1 -> 0.5.0"
+    (d,) = compare(old, new).drifts
+    assert d.source == "source unknown"
+
+
+def test_an_environment_set_backend_names_the_variable(tmp_path, monkeypatch):
+    monkeypatch.delenv("SHEATH_SANDBOX_BACKEND")
+    locked = _static(tmp_path, "a")
+    assert locked.config["sandbox.backend"] == "container"
+    monkeypatch.setenv("SHEATH_SANDBOX_BACKEND", "local")
+    current = _static(tmp_path, "b")
+    assert current.provenance["sandbox.backend"] == "env:SHEATH_SANDBOX_BACKEND"
+    assert "sandbox.backend" not in locked.provenance
+    (d,) = compare(locked, current, static=True).drifts
+    assert d.detail == "sandbox.backend container -> local (SHEATH_SANDBOX_BACKEND)"
+    # the variable unset again: the default could be either's doing
+    (d,) = compare(current, locked, static=True).drifts
+    assert d.detail == "sandbox.backend local -> container (sheath.toml or SHEATH_SANDBOX_BACKEND)"
+    # the file sets it: the variable plays no part
+    in_file = _static(tmp_path, "c", '[sandbox]\nbackend = "local"\n')
+    assert "sandbox.backend" not in in_file.provenance
+    (d,) = compare(locked, in_file, static=True).drifts
+    assert d.source == "sheath.toml"
+
+
+def test_provenance_is_never_written_and_never_compared(tmp_path, monkeypatch):
+    from sheath.lock import lock_from_toml, lock_to_toml
+
+    monkeypatch.setenv("SHEATH_SANDBOX_BACKEND", "local")
+    lock = _static(tmp_path, "a")
+    assert lock.provenance
+    text = lock_to_toml(lock)
+    assert "provenance" not in text and "env:SHEATH_SANDBOX_BACKEND" not in text
+    assert "instructions.md" not in text
+    assert lock_from_toml(text) == lock
+
+
+def test_a_tool_description_under_an_upgrade_names_the_override_unless_it_is_the_default():
+    from sheath.lock_capture import default_tool_descriptions
+
+    default = default_tool_descriptions()["read_file"]
+    locked = _lock(agents=(_agent(tools=(_tool("read_file", description="Old text."),)),))
+
+    def current(description: str) -> Lock:
+        return _upgraded(_with(locked, agents=(_agent(tools=(
+            _tool("read_file", description=description),)),)))
+
+    (d,) = compare(locked, current(default)).drifts
+    assert d.source == "sheath 0.4.1 -> 0.5.0"
+    (d,) = compare(locked, current("My own text.")).drifts
+    assert d.source == "sheath.toml or sheath 0.4.1 -> 0.5.0"
+    (d,) = compare(locked, _with(current("My own text."), versions=locked.versions)).drifts
+    assert d.source == "sheath.toml"

@@ -15,7 +15,7 @@ import secrets
 import shlex
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -108,6 +108,11 @@ class Lock:
     agents: tuple[AgentLock, ...]
     mcp: tuple[McpLock, ...]
     code: tuple[CodeLock, ...]
+    # Where some of what a capture recorded came from, for the report's sources only: never
+    # written to the lock, never compared. ``"sandbox.backend": "env:SHEATH_SANDBOX_BACKEND"``
+    # when that variable set it; ``"agents[<path>].agent_instructions": "<file>"``, the file
+    # each agent's own instructions are read from. Empty for a lock read from TOML.
+    provenance: Mapping[str, str] = field(default_factory=dict, compare=False)
 
     def __post_init__(self) -> None:
         # TOML has no tuples; normalize so a lock equals its own round trip.
@@ -353,6 +358,14 @@ _KIND_ORDER: tuple[str, ...] = ("config", "prompt", "tool", "mcp", "code", "mode
 _PROFILE_ONLY = ("model.", "agent.", "role.", "behaviors.", "mcp.")
 _TOP_FRAGMENTS = "sheath.toml or instructions/"
 _MISSING = object()
+_UNKNOWN = "source unknown"
+_NOT_A_FILE = ("not from a profile file; sheath and agent-framework-core versions "
+               "unchanged")
+# Config keys the environment can set when the profile does not: the variable, and the value
+# the key has with neither.
+_ENV_SET = {"sandbox.backend": ("SHEATH_SANDBOX_BACKEND", "container")}
+# The background-agent list a delegating agent's instructions carry (delegation._listing).
+_LISTING = "Available background agents:"
 
 
 @dataclass(frozen=True)
@@ -526,6 +539,12 @@ def _widened(old: Any, new: Any) -> bool:
     return old != new
 
 
+def _default_tool_description(name: str) -> str | None:
+    from .lock_capture import default_tool_descriptions
+
+    return default_tool_descriptions().get(name)
+
+
 def _running_defaults() -> dict[str, Any]:
     """The running sheath's default for each config key that has one, keyed as the capture
     keys them."""
@@ -605,7 +624,15 @@ class _Comparer:
         role = _role_of(key)
         if role is not None:
             return f"agents/{role}.toml"
+        origin = self.new.provenance.get(key, "")
+        if origin.startswith("env:"):
+            return origin[len("env:"):]         # the variable set it, the file does not
         sheath = self.version("sheath")
+        if key in _ENV_SET:
+            var, unset = _ENV_SET[key]
+            if self.new.config.get(key) == unset and self.old.config.get(key) != unset:
+                # Back to the value neither sets: the file, or the variable, set the old one.
+                return " or ".join(["sheath.toml", var, *([sheath] if sheath else [])])
         if sheath is None or key.startswith(_PROFILE_ONLY):
             return "sheath.toml"
         if not present:     # a key the capture always records came or went: sheath did it
@@ -723,9 +750,11 @@ class _Comparer:
                 continue
             frag = FRAGMENTS.get(name)
             is_default = new is not None and new == self.default_fragment(path, name, b)
-            if sheath is None:
+            if old is None or new is None:
+                src = self.selection_source(path)    # added or removed: what selects it
+            elif sheath is None:
                 src = frag_src
-            elif is_default or new is None:
+            elif is_default:
                 src = sheath
             else:
                 src = f"{frag_src} or {sheath}"
@@ -753,6 +782,42 @@ class _Comparer:
                          f"write_to{in_role} {_fmt(list(a.write_to))} -> "
                          f"{_fmt(list(b.write_to))} ({src})", src, sec)
 
+    def selection_source(self, path: str) -> str:
+        """Where an added or removed fragment of the agent at ``path`` came from: the profile
+        file whose keys that select fragments changed (bundles, behaviors, spawn, the roles
+        declared); else the sheath version that changed; else it cannot be told."""
+        old, new = self.old.config, self.new.config
+
+        def changed(prefixes: tuple[str, ...]) -> bool:
+            return any(k.startswith(prefixes) and old.get(k, _MISSING) != new.get(k, _MISSING)
+                       for k in set(old) | set(new))
+
+        files: list[str] = []
+        if path:
+            if changed((f"role.{path}.bundles", f"role.{path}.behaviors.",
+                        f"role.{path}.can_spawn")):
+                files.append(f"agents/{path}.toml")
+            if changed(("spawn.",)):
+                files.append("sheath.toml")
+        else:
+            if changed(("agent.bundles", "behaviors.", "spawn.")):
+                files.append("sheath.toml")
+            if self.role_names_of(self.old) != self.role_names_of(self.new):
+                files.append("agents/")
+        if files:
+            return " or ".join(files)
+        return self.version("sheath") or _UNKNOWN
+
+    def role_names_of(self, lock: Lock) -> set[str]:
+        return ({r for k in lock.config if (r := _role_of(k))}
+                | {a.path for a in lock.agents if a.path})
+
+    def instructions_file(self, path: str) -> str:
+        """The file the agent's own instructions are read from, as the current capture
+        recorded it; for a lock with no record, the loader's default."""
+        recorded = self.new.provenance.get(f"agents[{path}].agent_instructions")
+        return recorded or (f"agents/{path}.md" if path else "instructions.md")
+
     def default_fragment(self, path: str, name: str, agent: AgentLock) -> str | None:
         """The running sheath's text of fragment ``name`` for this agent, unoverridden, as the
         capture records it (templates with their placeholders left in)."""
@@ -766,19 +831,45 @@ class _Comparer:
             return subagent_instructions(path, list(agent.write_to))
         return frag.default
 
+    def remainder(self, agent: AgentLock, lock: Lock) -> str:
+        """``agent``'s instructions as sent without what other lines account for: each of its
+        fragments' text, its own instructions and the list of roles (each one's description is
+        config), longest first, blank lines dropped."""
+        text = agent.instructions or ""
+        parts = [t for t in agent.fragments.values() if t]
+        if agent.agent_instructions:
+            parts.append(agent.agent_instructions)
+        for role in self.role_names_of(lock):
+            desc = lock.config.get(f"role.{role}.description")
+            parts.append(f"- {role}: {desc}" if isinstance(desc, str) and desc else f"- {role}")
+        parts.append(_LISTING)
+        for part in sorted(set(parts), key=len, reverse=True):
+            text = text.replace(part, "")
+        return "\n".join(line.rstrip() for line in text.splitlines() if line.strip())
+
     def instructions(self, a: AgentLock, b: AgentLock, where: str, in_role: str) -> None:
+        """The instructions as sent. A change the fragment lines and the config explain is
+        not reported again; what is left is named by where it came from: the agent's own
+        instructions file, or (for text in no profile file) the versions that changed."""
         old, new = a.instructions, b.instructions
         if old == new or old is None or new is None:
             return
-        explained = old
-        for name, text in a.fragments.items():   # a fragment change already reported
-            if name in b.fragments and text and b.fragments[name] != text:
-                explained = explained.replace(text, b.fragments[name])
-        if explained == new:
+        own = (a.agent_instructions != b.agent_instructions
+               and None not in (a.agent_instructions, b.agent_instructions))
+        rest = self.remainder(a, self.old) != self.remainder(b, self.new)
+        if not own and not rest:
             return
-        changed = [v for v in (self.version("agent-framework-core"), self.version("sheath"))
-                   if v]
-        src = ", ".join(changed) or (self.profile_file(a.path) if a.path else "instructions.md")
+        sources = [self.instructions_file(a.path)] if own else []
+        if rest:
+            changed = [v for v in (self.version("agent-framework-core"),
+                                   self.version("sheath")) if v]
+            if changed:
+                sources.append(", ".join(changed))
+            elif None in (a.agent_instructions, b.agent_instructions):
+                sources.append(_UNKNOWN)   # its own text is not recorded: it could be either
+            else:
+                sources.append(_NOT_A_FILE)
+        src = "; ".join(sources)
         n = _lines_changed(old, new)
         self.add("prompt", "~", f"{where}.instructions",
                  f"instructions as sent changed{in_role} ({src}), {_n_lines(n)}", src, False)
@@ -790,7 +881,7 @@ class _Comparer:
         old, new = a.agent_instructions, b.agent_instructions
         if old is None or new is None or old == new:
             return
-        src = self.profile_file(a.path) if a.path else "instructions.md"
+        src = self.instructions_file(a.path)
         if old and new:
             verb, mark, n = "changed", "~", _lines_changed(old, new)
         elif new:
@@ -807,14 +898,22 @@ class _Comparer:
             return (t.source,)
         return (t.source, t.name)
 
-    def tool_source(self, t: ToolLock, path: str) -> str:
+    def tool_source(self, t: ToolLock, path: str, *, description: bool = False) -> str:
+        """Where a tool's change came from. ``description``: its description changed, which
+        for a built-in tool the profile may override (``[tool_descriptions]``): under a sheath
+        upgrade either could, unless the text is the running sheath's own."""
         from .prompts import _known_tool_names
 
         if t.source.startswith("mcp:"):
             return self.mcp_version(t.source[4:]) or self.profile_file(path)
         if t.source == "builtin":
             if t.name in _known_tool_names():
-                return self.version("sheath") or self.profile_file(path)
+                sheath = self.version("sheath")
+                if sheath is None:
+                    return self.profile_file(path)
+                if description and t.description != _default_tool_description(t.name):
+                    return f"{self.profile_file(path)} or {sheath}"
+                return sheath
             changed = [v for v in (self.version("agent-framework-core"),
                                    self.version("sheath")) if v]
             return ", ".join(changed) or self.profile_file(path)
@@ -847,7 +946,7 @@ class _Comparer:
                                           ("schema", t.parameters, u.parameters)) if x != y]
                 if not what:
                     continue
-                src = self.tool_source(u, a.path)
+                src = self.tool_source(u, a.path, description="description" in what)
                 self.add("tool", "~", at,
                          f"{self.tool_name(u)}{in_role} {' and '.join(what)} changed ({src})",
                          src, False)
