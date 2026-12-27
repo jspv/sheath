@@ -390,8 +390,9 @@ def _fragments(session: Session, bundles: tuple[str, ...], behaviors: Behaviors 
 
 
 def static_agents(profile: Profile) -> tuple[AgentLock, ...]:
-    """The top agent and each declared role, with their rendered fragments (after overrides)
-    and their tools: built-in ones in full, host tools by reference, MCP servers not listed."""
+    """The top agent and each declared role, with their rendered fragments (after overrides),
+    their own instructions (``""`` for none) and their tools: built-in ones in full, host
+    tools by reference, MCP servers not listed."""
     spawn = profile.spawn
     with _offline_session(profile) as session:
         roots = _roots(session.root)
@@ -409,7 +410,7 @@ def static_agents(profile: Profile) -> tuple[AgentLock, ...]:
             instructions=None,
             tools=_by_name(_builtin_tools(session, profile.bundles, ov, roots)
                            + _host_tools(profile.tools)),
-            write_to=())]
+            write_to=(), agent_instructions=profile.agent_instructions or "")]
         top = session.delegation.top(profile.name)
         for name, role in profile.subagents.items():
             bundles = role.bundles or profile.bundles
@@ -427,7 +428,7 @@ def static_agents(profile: Profile) -> tuple[AgentLock, ...]:
                 instructions=None,
                 tools=_by_name(_builtin_tools(session, bundles, rov, roots)
                                + _host_tools(role.tools)),
-                write_to=tuple(grants)))
+                write_to=tuple(grants), agent_instructions=role.instructions or ""))
     return tuple(sorted(agents, key=lambda a: a.path))
 
 
@@ -531,7 +532,8 @@ def _agent_lock(static: AgentLock, sent: _Sent, roots: tuple[str, ...]) -> Agent
              for t in sent.tools]
     return AgentLock(path=static.path, fragments=static.fragments,
                      instructions=_scrub(sent.instructions, roots),
-                     tools=_by_name(tools), write_to=static.write_to)
+                     tools=_by_name(tools), write_to=static.write_to,
+                     agent_instructions=static.agent_instructions)
 
 
 async def _run_capture(profile: Profile, root: Path) -> _Run:

@@ -355,6 +355,45 @@ def test_host_subagents_not_drift(tmp_path):
     assert _sheath_events(run.events) == ["not locked: subagents, client, client_factory"]
 
 
+def _host_config():
+    from sheath.config import SheathConfig
+
+    return SheathConfig(tool_loop_max_iterations=3)
+
+
+def test_host_config_still_sees_an_instructions_edit(tmp_path):
+    d = _locked(tmp_path)
+    _edit_prompt(d)
+    run = _run(d, config=_host_config())
+    (report,) = run.warnings
+    assert "  ~ prompt: agent instructions changed (instructions.md), 1 line" in report
+
+
+def test_host_config_still_sees_a_tool_description_override_edit(tmp_path):
+    d = _locked(tmp_path, '[tool_descriptions]\nread_file = "Reads a file."\n')
+    toml = (d / "sheath.toml").read_text(encoding="utf-8")
+    (d / "sheath.toml").write_text(toml.replace("Reads a file.", "Reads any file."),
+                                   encoding="utf-8")
+    run = _run(d, config=_host_config())
+    (report,) = run.warnings
+    assert "read_file description changed" in report
+
+
+def test_host_config_and_a_bundle_added_is_security(tmp_path):
+    d = _profile(tmp_path)
+    toml = (d / "sheath.toml").read_text(encoding="utf-8")
+    (d / "sheath.toml").write_text(toml.replace('name = "t"\n', 'name = "t"\nbundles = ["files"]\n'),
+                                   encoding="utf-8")
+    lock_profile(d)
+    (d / "sheath.toml").write_text(toml.replace('name = "t"\n',
+                                                'name = "t"\nbundles = ["files", "code"]\n'),
+                                   encoding="utf-8")
+    run = _run(d, config=_host_config())
+    (report,) = run.warnings
+    assert '  ! security: agent.bundles ["files"] -> ["files", "code"] (sheath.toml)' in report
+    assert "! security: tool run_python added" in report
+
+
 def test_not_locked_names_every_host_keyword(tmp_path):
     d = _locked(tmp_path)
     run = _run(d, client_factory=lambda m: StubChatClient([text("r")]),
@@ -451,6 +490,39 @@ def test_role_drift_escalated_raises_after_the_turn(tmp_path):
     assert len(top.requests) >= 4     # the turn went on past the failed task
     assert not any(DRIFT_HEADER in t or "in role helper" in t for t in sent)
     assert any("sub-agent stopped: profile drift (see the lock report)" in t for t in sent)
+
+
+def test_role_retry_under_escalation_is_stopped_too(tmp_path):
+    """Once a role's escalated drift has stopped it, every later request of that role in the
+    conversation is stopped as well (a second task on it, or a continued one); the report is
+    given once."""
+    d = _locked(tmp_path, files={"agents/helper.toml": HELPER})
+    (d / "agents/helper.toml").write_text(
+        HELPER + '[instructions.override]\nsubagent = { append = "Report in a table." }\n',
+        encoding="utf-8")
+    results = tool_call("background_agents_get_task_results", {"task_id": 1}, "g1")
+    start2 = tool_call("background_agents_start_task",
+                       {"agent_name": "helper", "input": "again", "description": "h2"}, "s2")
+    wait2 = tool_call("background_agents_wait_for_first_completion", {"task_ids": [2]}, "w2")
+    cont = tool_call("background_agents_continue_task", {"task_id": 1, "text": "more"}, "c1")
+    wait1 = tool_call("background_agents_wait_for_first_completion", {"task_ids": [1]}, "w3")
+    top = RecordingChatClient([_start("helper"), _wait(), results, start2, wait2, cont, wait1,
+                               text("ok")])
+    role_clients: list = []
+    events: list = []
+
+    def factory(model: str):
+        role_clients.append(RecordingChatClient([text("role done")]))
+        return role_clients[-1]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", SheathDriftWarning)
+        sheath = Sheath.from_profile(d, client=top, client_factory=factory,
+                                     on_status=events.append)
+        with pytest.raises(SheathDriftWarning, match="in role helper"):
+            sheath.solve("go")
+    assert role_clients and [len(c.requests) for c in role_clients] == [0] * len(role_clients)
+    assert len(_reports(events)) == 1
 
 
 def test_profile_python_tool_clean(tmp_path):

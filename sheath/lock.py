@@ -80,6 +80,9 @@ class AgentLock:
     instructions: str | None
     tools: tuple[ToolLock, ...]
     write_to: tuple[str, ...]
+    # The agent's own instructions as the profile gives them (instructions.md, a role's file;
+    # "" for none): compared when the instructions as sent are not. None: not recorded.
+    agent_instructions: str | None = None
 
 
 @dataclass(frozen=True)
@@ -139,6 +142,8 @@ def lock_to_toml(lock: Lock) -> str:
         # A sub-table of multi-line strings: a fragment edit diffs as that fragment's lines.
         entry: dict[str, Any] = {"path": a.path, "fragments": {
             k: Multiline(v) for k, v in _sorted(a.fragments).items()}}
+        if a.agent_instructions is not None:
+            entry["agent_instructions"] = Multiline(a.agent_instructions)
         if a.instructions is not None:
             entry["instructions"] = a.instructions
         entry["write_to"] = list(a.write_to)
@@ -259,6 +264,7 @@ def lock_from_toml(text: str) -> Lock:
                 _opt(a, "instructions", str, where),
                 tuple(tools),
                 tuple(write_to),
+                _opt(a, "agent_instructions", str, where),
             )
         )
     mcp = tuple(
@@ -435,7 +441,8 @@ def compare(locked: Lock, current: Lock, *, static: bool = False) -> DriftReport
 
     With ``static=True`` (also implied when either lock is a static capture) the parts only a
     full capture records are skipped: each agent's ``instructions``, MCP tools and MCP
-    entries; host tools are compared by their ``source`` only, since a static capture names
+    entries. Each agent's ``agent_instructions`` (its own text, as the profile gives it) is
+    compared there instead, and wherever either side lacks the instructions as sent; host tools are compared by their ``source`` only, since a static capture names
     them by reference and a full one by the tool's own name.
 
     Version differences are never drift: they are listed in ``context`` and become the
@@ -453,8 +460,9 @@ def compare(locked: Lock, current: Lock, *, static: bool = False) -> DriftReport
     it, whatever the versions say: the default text is never an override.
 
     Security-relevant, beyond ``SECURITY_KEYS``: an added tool (tools are told apart by source
-    and name, so a same-named tool from another source is a new one); a code file changed or
-    added; spawn enabled, widened, or any of its keys removed (spawn disabled as a whole is
+    and name, so a same-named tool from another source is a new one), and so a bundle added to
+    ``agent.bundles`` or a role's ``bundles``, or ``behaviors.todos`` turned on (the top
+    agent's or a role's); a code file changed or added; spawn enabled, widened, or any of its keys removed (spawn disabled as a whole is
     not); a role added, or its ``can_spawn`` turned on, or its ``write_to`` / ``message_to``
     widened; an MCP server declared, dropped, or any key of its declaration changed.
     """
@@ -608,6 +616,11 @@ class _Comparer:
     def config_security(self, key: str, old: Any, new: Any) -> bool:
         if key in SECURITY_KEYS or _server_of(key):
             return True
+        # More bundles, or the todo tools turned on: tools added, as any added tool is.
+        if key == "agent.bundles" or (_role_of(key) and key.endswith(".bundles")):
+            return _widened(old if isinstance(old, list) else [], new)
+        if key == "behaviors.todos" or (_role_of(key) and key.endswith(".behaviors.todos")):
+            return new is True and old is not True
         if key.startswith("spawn.") and key != "spawn.default_model":
             return _widened(old, new)
         role_key = key.rpartition(".")[2] if _role_of(key) else None
@@ -726,6 +739,8 @@ class _Comparer:
                      f"{name} {verb}{in_role} ({src}), {_n_lines(n)}", src, sec)
         if not self.static:
             self.instructions(a, b, where, in_role)
+        if self.static or a.instructions is None or b.instructions is None:
+            self.agent_instructions(a, b, where, in_role)
         self.tools(a, b, where, in_role)
         if a.write_to != b.write_to and path:
             key = f"role.{path}.write_to"
@@ -765,6 +780,23 @@ class _Comparer:
         n = _lines_changed(old, new)
         self.add("prompt", "~", f"{where}.instructions",
                  f"instructions as sent changed{in_role} ({src}), {_n_lines(n)}", src, False)
+
+    def agent_instructions(self, a: AgentLock, b: AgentLock, where: str, in_role: str) -> None:
+        """The agent's own instructions, as the profile gives them: compared only where the
+        instructions as sent are not (a static compare, or a side without them), which
+        otherwise report the same edit."""
+        old, new = a.agent_instructions, b.agent_instructions
+        if old is None or new is None or old == new:
+            return
+        src = self.profile_file(a.path) if a.path else "instructions.md"
+        if old and new:
+            verb, mark, n = "changed", "~", _lines_changed(old, new)
+        elif new:
+            verb, mark, n = "added", "+", len(new.splitlines())
+        else:
+            verb, mark, n = "removed", "-", len(old.splitlines())
+        self.add("prompt", mark, f"{where}.agent_instructions",
+                 f"agent instructions {verb}{in_role} ({src}), {_n_lines(n)}", src, False)
 
     def tool_key(self, t: ToolLock) -> tuple[str, ...]:
         """A tool's identity: where it comes from and its name, so the same name from another

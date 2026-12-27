@@ -1088,3 +1088,22 @@ def test_recorder_snapshots_schemas_on_receipt():
                                               if k != "additionalProperties"},
                                              sort_keys=True, indent=1)
     assert recorded.tool is tool
+
+
+def test_agent_instructions_recorded_by_both_captures(tmp_path):
+    d = write_profile(tmp_path, BASE, {"instructions.md": "Be brief.\n",
+                                       "agents/helper.toml": 'description = "Helps"\n',
+                                       "agents/helper.md": "Help well.\n"})
+    profile = load_profile(d)
+    for lock in (capture_static(profile), asyncio.run(capture_full(profile))):
+        assert _agent(lock).agent_instructions == profile.agent_instructions
+        assert _agent(lock, "helper").agent_instructions == profile.subagents["helper"].instructions
+    text = lock_to_toml(capture_static(profile))
+    assert lock_from_toml(text) == capture_static(profile)
+
+
+def test_no_agent_instructions_recorded_as_empty(tmp_path):
+    """No instructions is ``""``: ``None`` means a lock that does not record them."""
+    profile = load_profile(write_profile(tmp_path, BASE))
+    assert profile.agent_instructions is None
+    assert _agent(capture_static(profile)).agent_instructions == ""

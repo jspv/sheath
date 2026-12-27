@@ -265,8 +265,12 @@ class _FirstRequest(ChatMiddleware):
     def __init__(self, state: _ConversationCheck, path: str) -> None:
         self._state, self._path = state, path
         self._seen = False
+        self._stopped = False     # a role whose escalated drift stopped it: it stays stopped
 
     async def process(self, context: Any, call_next: Any) -> None:
+        if self._stopped:
+            # A later task on it, or a continued one: its drifted request is never sent.
+            raise _RoleStopped(ROLE_STOPPED)
         if self._seen:
             await call_next()
             return
@@ -278,7 +282,9 @@ class _FirstRequest(ChatMiddleware):
             try:
                 self._state.request(self._path, context)
             except SheathDriftWarning as e:
-                # Escalated: the role's request is not sent, and the turn raises it at its end.
+                # Escalated: the role's request is not sent, now or later in this
+                # conversation, and the turn raises the drift at its end.
+                self._stopped = True
                 self._state.defer(e)
                 raise _RoleStopped(ROLE_STOPPED) from None
         await call_next()
@@ -371,6 +377,17 @@ class _ConversationCheck:
                                   mcp=new_mcp, snapshots={})
         found = compare(old, new)
         drifts = tuple(d for d in found.drifts if _per_run(d))
+        if replaced:
+            # What the host's values left out is still compared where it comes from the
+            # profile alone, as ``--static`` does: its own instructions, its instruction
+            # fragments and its built-in tools as the profile's overrides describe them.
+            locked_agent = next(a for a in locked.agents if a.path == path)
+            by_files = compare(
+                dataclasses.replace(_static_view(locked), agents=(locked_agent,)),
+                dataclasses.replace(_static_view(static), agents=(statics[path],)),
+                static=True)
+            drifts = tuple(dict.fromkeys(
+                (*drifts, *(d for d in by_files.drifts if d.where.startswith("agents[")))))
         not_locked: tuple[str, ...] = ()
         if path == "":
             # The static drift in every conversation's report: each one runs on it.

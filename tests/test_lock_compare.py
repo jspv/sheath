@@ -798,3 +798,46 @@ def test_diff_is_unified():
     assert '+"sandbox.network" = true' in lines
     assert DriftReport.diff(a, b) == text
     assert diff(a, a) == ""
+
+
+# --- bundles and todos widened; the agent's own instructions --------------------------------------
+
+@pytest.mark.parametrize("key, old, new, security", [
+    ("agent.bundles", ["files"], ["files", "code"], True),
+    ("agent.bundles", ["files", "code"], ["files"], False),
+    ("role.r.bundles", ["files"], ["files", "web"], True),
+    ("behaviors.todos", False, True, True),
+    ("behaviors.todos", True, False, False),
+    ("role.r.behaviors.todos", False, True, True),
+])
+def test_bundles_widened_and_todos_on_are_security(key, old, new, security):
+    locked = _config(_lock(), **{key: old})
+    (d,) = compare(locked, _config(locked, **{key: new})).drifts
+    assert d.security is security and d.mark == ("!" if security else "~")
+
+
+def test_agent_instructions_compared_when_instructions_as_sent_are_not():
+    a = dataclasses.replace(_agent(), agent_instructions="Be brief.")
+    b = dataclasses.replace(_agent(), agent_instructions="Be brief.\nAnd polite.")
+    (d,) = compare(_lock(agents=(a,)), _lock(agents=(b,)), static=True).drifts
+    assert (d.kind, d.mark, d.where) == ("prompt", "~", "agents[].agent_instructions")
+    assert d.detail == "agent instructions changed (instructions.md), 1 line"
+    role_a = dataclasses.replace(_agent("r"), agent_instructions="x")
+    role_b = dataclasses.replace(_agent("r"), agent_instructions="y")
+    (d,) = compare(_lock(agents=(role_a,)), _lock(agents=(role_b,)), static=True).drifts
+    assert d.detail == "agent instructions changed in role r (agents/r.toml), 1 line"
+
+
+def test_agent_instructions_left_to_the_instructions_as_sent():
+    """A full compare with both sides' instructions as sent reports the edit there, once."""
+    a = dataclasses.replace(_agent(instructions="Be brief."), agent_instructions="Be brief.")
+    b = dataclasses.replace(_agent(instructions="Be brief.\nAnd polite."),
+                            agent_instructions="Be brief.\nAnd polite.")
+    (d,) = compare(_lock(agents=(a,)), _lock(agents=(b,))).drifts
+    assert d.where == "agents[].instructions"
+
+
+def test_agent_instructions_not_recorded_is_not_compared():
+    """A lock written before the agent's instructions were recorded has none to compare."""
+    b = dataclasses.replace(_agent(), agent_instructions="Be brief.")
+    assert compare(_lock(), _lock(agents=(b,)), static=True).drifts == ()
