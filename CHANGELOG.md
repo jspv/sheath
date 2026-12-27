@@ -17,6 +17,8 @@ sub-agents that wrote elsewhere) and adds `wait_for_message` and `subagent_middl
 reconnects, and requires hosts to close conversations that hold an MCP server before the event
 loop ends.
 
+0.5.1 fixes `@tool`-decorated tools, which reached the model under the name `tool`.
+
 ## Unreleased
 
 ### Planning, todos, verification and instruction overrides
@@ -86,12 +88,13 @@ loop ends.
   path). `sheath run` does the same. Without `--root`, workspaces accumulate under
   `./.sheath/runs/`; delete old ones with `rm -rf .sheath/runs`.
 
+## 0.5.1 — 2026-12-27
+
 ### Fixed
 - **Fix:** an agent-framework `FunctionTool` given as a tool (for example a `@tool`-decorated
-  function, in `tools=` or a profile's `[tools]`) now reaches the model under its own name,
-  description and parameter schema, and runs as itself (its own result parser first); sheath
-  only adds the spill of a large return. Before, it was sent as `tool`, described by the
-  framework's class docstring.
+  function in `tools=`) now reaches the model under its own name, description and parameter
+  schema, and runs as itself (its own result parser first); sheath only adds the spill of a
+  large return. Before, it was sent as `tool`, described by the framework's class docstring.
 - A spilling copy is made per conversation, so a `FunctionTool`'s `max_invocations` now counts
   per conversation instead of across every conversation built from the same tool object.
 
