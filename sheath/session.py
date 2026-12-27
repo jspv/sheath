@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import hashlib
 import logging
 import mimetypes
@@ -24,6 +25,7 @@ from . import input_trees as _input_trees
 from .config import SheathConfig, SandboxConfig
 from .handles import Handle, HandleStore
 from .paths import safe_filename, safe_path, validate_segment
+from .prompts import PromptOverrides
 from .publish import OnPublish, PublishError, validate_publication
 from .sandbox import (
     ControlPlaneLimits, LocalSubprocessSandbox, NoSandboxIsolationWarning,
@@ -112,6 +114,18 @@ def _quiet_rejected_compaction_summaries() -> None:
     framework_logger = logging.getLogger("agent_framework")
     if not any(isinstance(f, _RejectedCompactionSummaryFilter) for f in framework_logger.filters):
         framework_logger.addFilter(_RejectedCompactionSummaryFilter())
+
+
+def _described(fn: Callable[..., Any], description: str) -> Callable[..., Any]:
+    """``fn`` with a different model-facing description; the signature is read through
+    ``__wrapped__``, so it is unchanged."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        return fn(*args, **kwargs)
+
+    wrapper.__doc__ = description
+    return wrapper
 
 
 @dataclass
@@ -257,15 +271,27 @@ class Session:
         """Bundles that are selected-but-inert: ``deliver`` needs a host publish callback."""
         return () if self.on_publish is not None else (_DELIVER,)
 
-    def tools(self, *bundles: str) -> list:
-        """The built-in tool callables for the selected bundles (default: all)."""
+    def tools(self, *bundles: str, overrides: PromptOverrides | None = None) -> list:
+        """The built-in tool callables for the selected bundles (default: all).
+
+        ``overrides`` may replace a tool's model-facing description; one for a tool that is not
+        selected is ignored."""
         from .tools.registry import build_tools  # local import avoids circular dependency
         wanted = _bundles.tool_names_for(bundles, exclude=self._unavailable_bundles())
-        return [t for t in build_tools(self) if t.__name__ in wanted]
+        out = []
+        for t in build_tools(self):
+            if t.__name__ not in wanted:
+                continue
+            desc = overrides.tool_description(t.__name__) if overrides else None
+            if desc is not None:
+                t = _described(t, desc)
+            out.append(t)
+        return out
 
-    def sheath_instructions(self, *bundles: str) -> str:
+    def sheath_instructions(self, *bundles: str, overrides: PromptOverrides | None = None) -> str:
         """The operating-manual text (core + selected bundles)."""
-        return _bundles.instructions_for(bundles, exclude=self._unavailable_bundles())
+        return _bundles.instructions_for(bundles, exclude=self._unavailable_bundles(),
+                                         overrides=overrides)
 
     def publish(self, path: str, *, name: str | None = None, description: str | None = None,
                 source: str) -> dict:
@@ -468,6 +494,7 @@ class Session:
         subagents: Mapping[str, "SubagentSpec"] | None = None,
         client_factory: Callable[[str], Any] | None = None,
         spawn: "SpawnPolicy | None" = None,
+        prompt_overrides: PromptOverrides | None = None,
         subagent_middleware: Callable[[str], Any] | None = None,
         _mcp_agent: str | None = None,
         _harness_extra: str | None = None,
@@ -489,6 +516,9 @@ class Session:
         ``spawn`` (a ``SpawnPolicy``) gives the agent ``spawn_subagent``, to create sub-agents
         of its own at runtime within the policy's bounds; each gets a client of its own from
         ``client_factory(model)``, so a policy needs a factory. ``None``: no such tool.
+
+        ``prompt_overrides`` (a ``PromptOverrides``) replaces or extends the instruction texts
+        and built-in tool descriptions this agent is given; sub-agents are unaffected.
 
         ``subagent_middleware`` is called with each sub-agent's path (declared and spawned, at
         every depth) and returns that sub-agent's own middleware; the caller's ``middleware``
@@ -514,6 +544,8 @@ class Session:
             raise TypeError(
                 f"{', '.join(refused)}: refused, would give the model shell, file or agent access "
                 "outside the sandbox, safe_path and egress checks")
+        if prompt_overrides is not None and not isinstance(prompt_overrides, PromptOverrides):
+            raise TypeError("prompt_overrides must be a sheath.prompts.PromptOverrides")
         _quiet_rejected_compaction_summaries()
         if subagent_middleware is not None and not callable(subagent_middleware):
             raise TypeError("subagent_middleware must be a callable taking a sub-agent's path "
@@ -550,6 +582,7 @@ class Session:
             top = self.delegation.top(name)
             top.client = client
             top.bundles = _bundles.selected_bundles(bundles)
+            top.prompt_overrides = prompt_overrides
             if subagents:
                 await self._build_subagents(client, subagents, top=top, bundles=bundles,
                                             client_factory=client_factory, spawn=spawn)
@@ -567,7 +600,7 @@ class Session:
             # Offers nothing until the session has a spawn policy (checked at each run).
             msg_kw = {} if wait_timeout is None else {"wait_timeout_s": wait_timeout}
             providers.append(MessagingProvider(self.delegation, message_node, **msg_kw))
-        builtin = self.tools(*bundles)
+        builtin = self.tools(*bundles, overrides=prompt_overrides)
         external: list = []
         for tool in tools or []:
             if looks_like_mcp(tool):
@@ -591,7 +624,8 @@ class Session:
                                     remaining_depth=spawn.max_depth)
         # Announce staged input trees on every run (a tree staged between turns included).
         maf_kwargs["context_providers"] = [*(maf_kwargs.get("context_providers") or []),
-                                           _input_trees.context_provider(self), *providers]
+                                           _input_trees.context_provider(self, prompt_overrides),
+                                           *providers]
         maf_kwargs.setdefault("max_context_window_tokens", self.config.max_context_window_tokens)
         maf_kwargs.setdefault("max_output_tokens", self.config.max_output_tokens)
         _default_compaction(maf_kwargs, self.config.keep_last_tool_call_groups)
@@ -609,7 +643,7 @@ class Session:
         if "store" not in options and not _lacks_store_option(client):
             options["store"] = False
         maf_kwargs["default_options"] = options
-        harness_instructions = self.sheath_instructions(*bundles)
+        harness_instructions = self.sheath_instructions(*bundles, overrides=prompt_overrides)
         if _harness_extra:
             harness_instructions = f"{harness_instructions}\n\n{_harness_extra}"
         return create_harness_agent(

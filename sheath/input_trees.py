@@ -19,7 +19,7 @@ from typing import Any, Callable
 
 from . import workspace
 from .paths import validate_segment
-from .prompts import render
+from .prompts import PromptOverrides, render
 
 _INPUTS = "inputs"
 _RECORDS = "input_trees.json"
@@ -213,16 +213,17 @@ def save(root: Path, trees: dict[str, InputTree]) -> None:
         raise
 
 
-def instruction(trees: dict[str, InputTree]) -> str | None:
+def instruction(trees: dict[str, InputTree],
+                overrides: PromptOverrides | None = None) -> str | None:
     """The sentence that tells the model where the staged trees are, or ``None``."""
     if not trees:
         return None
     named = "; ".join(f"{t.path}/ ({t.description})" if t.description else f"{t.path}/"
                       for t in trees.values())
-    return render("input_trees", trees=named)
+    return render("input_trees", overrides, trees=named)
 
 
-def context_provider(session: Any) -> Any:
+def context_provider(session: Any, overrides: PromptOverrides | None = None) -> Any:
     """A MAF context provider that announces the session's staged trees before each run.
 
     Per run rather than baked into the agent's instructions, so a tree staged between turns
@@ -232,7 +233,7 @@ def context_provider(session: Any) -> Any:
 
     class _InputTreesProvider(ContextProvider):
         async def before_run(self, *, agent, session: Any, context, state) -> None:  # noqa: ARG002
-            text = instruction(owner.input_trees)
+            text = instruction(owner.input_trees, overrides)
             if text is not None:
                 context.extend_instructions(self.source_id, text)
 

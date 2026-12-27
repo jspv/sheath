@@ -28,7 +28,7 @@ from agent_framework._sessions import (
     enqueue_messages,
 )
 
-from .prompts import FRAGMENTS
+from .prompts import FRAGMENTS, PromptOverrides, render
 
 _log = logging.getLogger(__name__)
 
@@ -153,7 +153,8 @@ class AgentNode:
                  tool_objects: dict[str, Any] | None = None, can_spawn: bool = False,
                  limits: Limits | None = None, message_to: set[str] | None = None,
                  folder: str | None = None, declared: bool = False,
-                 client: Any = None, write_to: set[str] | None = None) -> None:
+                 client: Any = None, write_to: set[str] | None = None,
+                 prompt_overrides: PromptOverrides | None = None) -> None:
         self.name = name
         self.path = path
         self.depth = depth
@@ -184,6 +185,7 @@ class AgentNode:
         # (``may_write``); fixed when it is created.
         self.write_to: set[str] = set(write_to or ())
         self.declared = declared
+        self.prompt_overrides = prompt_overrides   # host overrides of its instruction texts
         self.client = client           # its own chat client (never shared with another agent)
         self._delegation: Delegation | None = None   # set when registered
 
@@ -1408,7 +1410,8 @@ class DelegationProvider(ContextProvider):
 
             spawn_tools.append(spawn_subagent)
         context.extend_instructions(
-            self.source_id, [_PROVIDER_NOTE + "\n\n" + _listing(d.reachable(node))])
+            self.source_id, [render("delegation.provider", node.prompt_overrides) + "\n\n"
+                         + _listing(d.reachable(node))])
         sync_tools = [background_agents_start_task, background_agents_get_task_results,
                       background_agents_get_all_tasks, background_agents_continue_task,
                       background_agents_clear_completed_task]
@@ -1508,7 +1511,8 @@ class MessagingProvider(ContextProvider):
         for t in tools:
             t._invoke_sync_on_event_loop = True
         if node.depth == 0:
-            context.extend_instructions(self.source_id, [_TOP_MESSAGING_NOTE])
+            context.extend_instructions(
+                self.source_id, [render("delegation.top_messaging", node.prompt_overrides)])
         context.extend_tools(self.source_id, [*tools, wait_for_message])
 
 

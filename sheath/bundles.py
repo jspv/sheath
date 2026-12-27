@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from .prompts import FRAGMENTS, render
+from .prompts import FRAGMENTS, PromptOverrides, render
 
 CORE_TOOL_NAMES: tuple[str, ...] = ("inspect_handle",)
 
@@ -46,18 +46,20 @@ def tool_names_for(bundles: tuple[str, ...], *, exclude: tuple[str, ...] = ()) -
     return names
 
 
-def instructions_for(bundles: tuple[str, ...], *, exclude: tuple[str, ...] = ()) -> str:
-    parts = [render("core")]
+def instructions_for(bundles: tuple[str, ...], *, exclude: tuple[str, ...] = (),
+                     overrides: PromptOverrides | None = None) -> str:
+    parts = [render("core", overrides)]
     for b in selected_bundles(bundles):
         if b not in exclude:
-            parts.append(render(f"bundle.{b}"))
-    return "\n\n".join(parts)
+            parts.append(render(f"bundle.{b}", overrides))
+    return "\n\n".join(p for p in parts if p)
 
 SUBAGENT_INSTRUCTIONS = FRAGMENTS["subagent"].default
 
 
-def subagent_instructions(path: str, write_to: Sequence[str] = ()) -> str:
+def subagent_instructions(path: str, write_to: Sequence[str] = (),
+                          overrides: PromptOverrides | None = None) -> str:
     """``SUBAGENT_INSTRUCTIONS`` with this sub-agent's folder path and write grants filled
     in."""
     grants = (", and in these paths you were granted: " + ", ".join(write_to)) if write_to else ""
-    return render("subagent", path=path, grants=grants)
+    return render("subagent", overrides, path=path, grants=grants)
