@@ -1,0 +1,50 @@
+#:schema ./sheath.schema.json
+# A sheath agent profile. `sheath validate .` checks it; `sheath run . "<task>"` runs it.
+# Unknown keys are errors. Relative paths stay inside this folder.
+format = 1
+
+[agent]
+name = "{{name}}"
+description = "Describe what this agent is for."
+instructions = "instructions.md"
+bundles = ["code", "files", "web"]
+
+[model]
+name = "gpt-6.1-sol"
+# A custom endpoint needs a named key, never a literal one:
+# base_url = "https://models.example.com/v1"
+# api_key = { env = "EXAMPLE_API_KEY" }
+
+[behaviors]
+plan = false
+todos = false
+verify = false
+
+# [limits]
+# max_context_window_tokens = 128000
+# subagent_max_concurrent = 4
+
+# [sandbox]
+# timeout_s = 60
+# network = false
+
+# [fetch]
+# timeout_s = 20
+
+# [tools]
+# python = ["tools.my_tools:lookup"]   # the tools/ package in this folder
+
+# [mcp.example]
+# command = "uvx"
+# args = ["example-mcp-server"]
+# env = { EXAMPLE_TOKEN = { env = "EXAMPLE_TOKEN" } }
+
+# [spawn]
+# models = ["gpt-6.1-sol"]
+# max_subagents = 4
+
+# [instructions.override]
+# "bundle.web" = { append = "Prefer primary sources." }
+
+# [tool_descriptions]
+# fetch_url = "Fetch one page from the approved sources."

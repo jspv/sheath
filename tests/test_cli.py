@@ -89,3 +89,12 @@ def test_runtime_unavailable_message_states_the_opt_out_once(tmp_path, monkeypat
     assert message.count("podman") == 1          # named by the probe, not again by the wrapper
     assert message.count("local") == 2           # the opt-out, and its env-var spelling
     assert "no isolation" in message
+
+
+def test_bare_form_keeps_the_session_dir(tmp_path, capsys):
+    from pathlib import Path
+    code = run_cli(["go", "--root", str(tmp_path / "r")], client=StubChatClient([text("ok")]))
+    out = capsys.readouterr().out
+    assert code == 0
+    session = out.split("[session: ", 1)[1].split("]", 1)[0]
+    assert Path(session).exists()
