@@ -15,29 +15,35 @@ import dataclasses
 import datetime
 import enum
 import io
+import itertools
 import json
 import sys
 import types
 import uuid
 from dataclasses import dataclass
 from decimal import Decimal
-from pathlib import PurePath
+from pathlib import Path, PurePath
 from typing import Any
 
 MAX_DEPTH = 100
 ITER_MAX_BYTES = 100 * 1024 * 1024  # generator cap when the caller sets no max_bytes
-# Shared data is converted once, but serializing writes it out every time. With no max_bytes,
-# this is how much those repeats may add; distinct data is not limited.
+# Shared data is converted once, but serializing writes it out every time. This is how much
+# those repeats may add when max_bytes doesn't stop them first; distinct data is not limited.
 _REPEAT_BYTES = 1 << 30
 _LONG = 1024  # longer strings count as repeats when the same object comes round again
 _KEY_LIMIT = 10_000  # the most text a non-string dict key may become
+_KEY_DATA = 10_000_000  # about the longest text str() of a dataclass key may build on the way
+_KEY_REFUSED = "it has a dict key that can't be written safely"
 _SUBCLASS_NOTE = "Pydantic models: fields declared only by a subclass are left out"
 _MAX_INT_BITS = 10_000  # beyond this, int -> decimal text raises (in json.dumps too)
 _FRAME_NOTE = "frame stored as JSON; rebuild it with pd.DataFrame(**load(id))"
 _UNHANDLED = object()
 _MAPPINGS = (dict, types.MappingProxyType, collections.UserDict, collections.ChainMap)
 _SCALARS = (type(None), int, float, complex, str, bytes, Decimal, uuid.UUID, PurePath,
-            datetime.date, datetime.time, datetime.timedelta, enum.Enum)  # written by repr
+            datetime.date, datetime.time, datetime.timedelta)
+# Keys Pydantic writes without str(), which would show a model's raw fields. PurePath is not one.
+_MODEL_KEYS = (type(None), int, float, str, bytes, Decimal, uuid.UUID, Path,
+               datetime.date, datetime.time, datetime.timedelta)
 
 
 @dataclass(frozen=True)
@@ -110,17 +116,26 @@ class _Walk:
     def __init__(self, max_bytes: int | None) -> None:
         self.max_bytes = max_bytes
         self.size = 0
-        self.repeated = 0  # the part of size that came from reuse
+        self.repeated = 0  # what shared references added, here or inside Pydantic
         self.deepest = 0
         self.active: set[int] = set()
         self.notes: dict[str, None] = {}  # ordered set
         self.top_kind: str | None = None  # set if the top value went to to_dict/.text/str
         self.truncations = 0  # depth markers written, to spot cut-off values
+        # What Pydantic couldn't write, by the token that stands for it in the dump; and the
+        # tokens by id(object).
+        self.tokens: dict[str, Any] = {}
+        self.issued: dict[int, str] = {}
+        self.new_token = map(f"<{uuid.uuid4().hex}-{{}}>".format, itertools.count()).__next__
         # All keyed by id(source); each entry holds its source, which keeps the id valid.
         # (source, value, size, height, depth it was cut off at or None)
         self.memo: dict[int, tuple] = {}
         self.iterators: dict[int, tuple] = {}  # the same, for one-shot iterators
-        self.scanned: dict[int, tuple] = {}  # inside models: (source, bytes, values)
+        # Inside models: (source, bytes of JSON, bytes Pydantic builds) or (source, depth, why not)
+        self.scanned: dict[int, tuple] = {}
+        self.refused: dict[int, tuple] = {}
+        self.read = 0  # values scanned
+        self.surveyed: dict[int, tuple] = {}  # inside keys, see _survey()
 
     def count(self, n: int) -> None:
         self.size += n
@@ -129,9 +144,14 @@ class _Walk:
 
     def repeat(self, size: int) -> None:
         self.count(size)
+        self.expand(size)
+
+    def expand(self, size: int) -> None:
+        """Bound what shared references add. Under max_bytes this only stops wasted work, such as
+        dumping models that then fail: a value costs up to 8 bytes per byte of JSON."""
         self.repeated += size
-        if self.max_bytes is None and self.repeated > _REPEAT_BYTES:
-            raise TooLarge(_REPEAT_BYTES)
+        if self.repeated > max(_REPEAT_BYTES, 16 * (self.max_bytes or 0)):
+            raise TooLarge(_REPEAT_BYTES if self.max_bytes is None else self.max_bytes)
 
     def note(self, first: str | None = None) -> str | None:
         return "; ".join(([first] if first else []) + list(self.notes)) or None
@@ -146,6 +166,8 @@ class _Walk:
         return self.marker("<nested too deeply>", f"nested more than {MAX_DEPTH} levels")
 
     def convert(self, obj: Any, depth: int) -> Any:
+        if type(obj) is str:
+            obj = self.tokens.get(obj, obj)
         if depth > MAX_DEPTH:
             return self.too_deep()
         self.deepest = max(self.deepest, depth)
@@ -279,11 +301,14 @@ class _Walk:
                 raise Unconvertible(f"the iterator raised {type(e).__name__}") from None
             # Items get memos of their own: a generator may refill the same objects, and
             # temporaries should not be kept alive after their item.
-            outer = self.memo, self.scanned
-            self.memo, self.scanned = {}, {}
+            outer = self.memo, self.scanned, self.refused, self.surveyed
+            self.memo, self.scanned, self.refused, self.surveyed = {}, {}, {}, {}
+            tokens = len(self.tokens)
             start = self.size
             items.append(self.convert(item, depth + 1))
-            self.memo, self.scanned = outer
+            self.memo, self.scanned, self.refused, self.surveyed = outer
+            while len(self.tokens) > tokens:
+                del self.issued[id(self.tokens.popitem()[1])]
             # No item is free: each one costs memory however little text it becomes.
             floor = 8 if item is None or isinstance(item, (str, bytes, int, float)) else 64
             self.count(max(0, floor - (self.size - start)))
@@ -291,39 +316,44 @@ class _Walk:
                 raise TooLarge(ITER_MAX_BYTES)
 
     def mapping(self, pairs: list, depth: int) -> dict:
+        start, names = self.size, []
         try:
-            names = [str.__str__(k) if isinstance(k, str) else self.key_text(k)
-                     for k, _ in pairs]
+            for key, _ in pairs:
+                if type(key) is str:
+                    key = self.tokens.get(key, key)
+                if isinstance(key, str):
+                    name = str.__str__(key)
+                    self.string(name)
+                else:
+                    name = self.key_text(key, depth + 1)
+                    # Long text is mostly shared parts, written out again for each key.
+                    (self.repeat if len(name) > _LONG else self.count)(_utf8_len(name) + 2)
+                self.count(1)
+                names.append(name)
         except (TooLarge, Unconvertible):
             raise
         except Exception as e:
             raise Unconvertible(f"a dict key raised {type(e).__name__}") from None
         if len(set(names)) < len(names):
+            self.size = start
             self.notes["colliding dict keys stored as __pairs__"] = None
             return {"__pairs__": [[self.convert(k, depth + 2), self.convert(v, depth + 2)]
                                   for k, v in pairs]}
-        out = {}
-        for name, (_, value) in zip(names, pairs):
-            self.string(name)
-            self.count(1)
-            out[name] = self.convert(value, depth + 1)
-        return out
+        return {name: self.convert(value, depth + 1) for name, (_, value) in zip(names, pairs)}
 
-    def key_text(self, key: Any) -> str:
-        """str(key), bounded. Containers and models are written here, in full."""
-        if isinstance(key, (bytes, tuple, frozenset)) and len(key) > _KEY_LIMIT:
-            raise Unconvertible("a dict key is too long")
-        if isinstance(key, enum.Enum) and not _holds_model(key.value):
-            return str(key)
-        if isinstance(key, (tuple, frozenset, enum.Enum)) or _is_model(key) or _is_record(key):
-            return self.key_form(key)
-        text = str(key)
+    def key_text(self, key: Any, depth: int) -> str:
+        """str(key), bounded; but containers in full, and any model as Pydantic writes it."""
+        if isinstance(key, enum.Enum):
+            plain = not _survey(key, self.surveyed)[0]
+        else:
+            plain = isinstance(key, _SCALARS)
+        text = str(key) if plain else self.key_form(key, depth)
         if len(text) > _KEY_LIMIT:
             raise Unconvertible("a dict key is too long")
         return text
 
-    def key_form(self, key: Any) -> str:
-        """A container key in Python's notation, without ever building more than the limit."""
+    def key_form(self, key: Any, depth: int) -> str:
+        """A key in Python's notation, without ever building more than the limit."""
         left = _KEY_LIMIT
 
         def spend(n: int) -> None:
@@ -339,34 +369,40 @@ class _Walk:
                 written.append(prefix + form(value))
             return ", ".join(written)
 
+        def leaf(text: str) -> str:
+            spend(len(text))
+            return text
+
         def form(obj: Any) -> str:
             if isinstance(obj, (str, bytes, tuple, frozenset)) and len(obj) > left:
                 spend(len(obj))
-            if _is_model(obj):
-                writer = _Walk(_KEY_LIMIT)
-                try:
-                    data = writer.dump(obj)
-                except TooLarge:
-                    raise Unconvertible("a dict key is too long") from None
-                self.notes.update(writer.notes)
-                return form(data)
-            name, record = _type_name(obj), _is_record(obj)
-            if isinstance(obj, enum.Enum) and _holds_model(obj.value):
-                return f"{name}({form(obj.value)})"
-            if not (record or isinstance(obj, (tuple, frozenset, list, dict))):
-                text = repr(obj) if isinstance(obj, _SCALARS) else str(obj)
-                spend(len(text))
-                return text
+            name, is_enum = _type_name(obj), isinstance(obj, enum.Enum)
+            if isinstance(obj, _SCALARS) and not is_enum:
+                return leaf(repr(obj))
+            if is_enum or not isinstance(obj, (tuple, frozenset, list, dict)):
+                holds_model, length = _survey(obj, self.surveyed)
+                if not holds_model:
+                    if length > _KEY_DATA:
+                        raise Unconvertible("a dict key is too long")
+                    return leaf(repr(obj) if is_enum else str(obj))
+                if is_enum:
+                    return f"{name}({form(obj.value)})"
+                if _is_model(obj) or not dataclasses.is_dataclass(obj):
+                    size = self.size
+                    value = self.convert(obj, depth)
+                    self.size = size  # what counts is the key's text
+                    return form(value)
             shape, data = _contents(obj)
             if shape == "set":
                 texts = [join([("", item)]) for item in data]
                 order = _natural_order(data)  # hash order differs between processes
                 texts = sorted(texts) if order is None else [texts[i] for i in order]
                 return f"{name}({{{', '.join(texts)}}})" if texts else f"{name}()"
-            if isinstance(obj, dict):  # from a model's dump
+            if isinstance(obj, dict):
                 return "{" + join((f"{form(k)}: ", v) for k, v in data) + "}"
             if shape == "map":  # a dataclass or namedtuple
-                hidden = {f.name for f in dataclasses.fields(obj) if not f.repr} if record else ()
+                hidden = ({f.name for f in dataclasses.fields(obj) if not f.repr}
+                          if dataclasses.is_dataclass(obj) else ())
                 return f"{name}({join((f'{k}=', v) for k, v in data if k not in hidden)})"
             if isinstance(obj, list):
                 return f"[{join(('', v) for v in data)}]"
@@ -375,29 +411,27 @@ class _Walk:
         return form(key)
 
     def dump(self, obj: Any) -> Any:
-        """A model as Pydantic writes it, or a placeholder saying why it can't be."""
-        name, too_large = _type_name(obj), []
+        """A model as Pydantic writes it, or a placeholder saying why it can't be.
 
-        def fallback(unknown: Any) -> Any:  # what Pydantic doesn't know: an array, a frame, ...
-            walk = _Walk(self.max_bytes)
-            try:
-                value = walk.convert(unknown, 0)
-            except TooLarge as e:
-                too_large.append(e)  # Pydantic would bury it in its own error
-                raise
-            self.notes.update(walk.notes)
-            return value
+        Pydantic hands what it doesn't know (an array, a frame, ...) to fallback, which only
+        leaves a token. The walk converts the object where it meets the token, so one set of
+        limits, active objects and results covers everything.
+        """
+        def fallback(unknown: Any) -> str:
+            token = self.issued.get(id(unknown))
+            if token is None:
+                token = self.issued[id(unknown)] = self.new_token()
+                self.tokens[token] = unknown
+            return token
 
-        repeated = self.repeated
+        name, read = _type_name(obj), self.read
         try:
             self.scan(obj, 0, set())
             data = _call_dump(obj, fallback)
         except TooLarge:
             raise
         except Exception as e:  # never the message: it can quote values
-            if too_large:
-                raise too_large[0] from None
-            self.repeated = repeated
+            self.count(self.read - read)  # or a generator could have shared data read for ever
             reason = str(e) if isinstance(e, _Refused) else type(e).__name__
             self.notes[f"{name} could not be written as JSON; may be incomplete"] = None
             return f"[{name} could not be written as JSON: {reason}]"
@@ -405,54 +439,78 @@ class _Walk:
         return data
 
     def scan(self, obj: Any, depth: int, active: set[int]) -> tuple[int, int]:
-        """(bytes, values) a model's raw data expands to, before Pydantic expands it.
+        """(bytes of JSON, bytes Pydantic builds) for a model's data, before it is dumped.
 
-        Reads without consuming or printing anything. A cycle, an iterator or deep nesting
-        raises _Refused. Bytes are counted as the walk counts them. Repeats are charged at
-        least 8 bytes per value, since Pydantic builds each one in memory.
+        Reads what Pydantic will expand, without consuming or printing anything. A cycle, an
+        iterator, deep nesting or an unsafe key raises _Refused. The second number is what each
+        repeat costs; it leaves out long strings, which the walk counts when it meets them.
         """
-        children = None
-        if isinstance(obj, str):
+        self.read += 1
+        if isinstance(obj, (str, bytes, bytearray)):
             size = len(obj) + 2
-        elif isinstance(obj, (bytes, bytearray)):
-            size = 4 * ((len(obj) + 2) // 3) + 2
-        elif obj is None or isinstance(obj, (bool, float)):
-            return (8 if isinstance(obj, float) else 4), 1
-        elif isinstance(obj, int):
-            return int.bit_length(obj) // 3 + 1, 1
-        elif isinstance(obj, collections.abc.Iterator):
+            return size, 8 if isinstance(obj, str) and size > _LONG else max(8, size)
+        if obj is None or isinstance(obj, (bool, float)):
+            return (8 if isinstance(obj, float) else 4), 8
+        if isinstance(obj, int) and not isinstance(obj, enum.Enum):
+            return int.bit_length(obj) // 3 + 1, 8
+        if isinstance(obj, collections.abc.Iterator):
             raise _Refused("it holds an unread iterator")
-        else:
-            children = _raw_children(obj)
-            if children is None:  # a leaf to us: an array, a frame or some other object
-                return int(getattr(obj, "nbytes", 16)), 1
-        if children is None and size <= _LONG:
-            return size, 1
+        children = _dumped_children(obj)
+        if children is None:  # becomes a token, or a short text
+            return 1, 8
         key = id(obj)
         if key in active:
             raise _Refused("it refers to itself")
         if depth > MAX_DEPTH:
             raise _Refused("it is nested too deeply")
         if key in self.scanned:
-            _, size, values = self.scanned[key]
-            self.repeated += max(size, 8 * values)
-            if self.max_bytes is None and self.repeated > _REPEAT_BYTES:
-                raise TooLarge(_REPEAT_BYTES)
-            return size, values
-        values = 1
-        if children is not None:
-            active.add(key)
-            size = 2
+            _, size, built = self.scanned[key]
+            self.expand(built)
+            return size, built
+        if key in self.refused and depth >= self.refused[key][1]:
+            raise _Refused(self.refused[key][2])
+        size, built = 2, 64
+        active.add(key)
+        try:
+            if isinstance(obj, dict):
+                built += self.check_keys(obj)
             for child in children:
-                child_size, child_values = self.scan(child, depth + 1, active)
-                size, values = size + child_size, values + child_values
+                child_size, child_built = self.scan(child, depth + 1, active)
+                size, built = size + child_size, built + child_built
                 if self.max_bytes is not None and self.size + size > self.max_bytes:
                     raise TooLarge(self.max_bytes)
+        except _Refused as e:
+            self.refused[key] = (obj, depth, str(e))
+            raise
+        finally:
             active.discard(key)
-        if self.max_bytes is not None and self.size + size > self.max_bytes:
-            raise TooLarge(self.max_bytes)
-        self.scanned[key] = (obj, size, values)
-        return size, values
+        self.scanned[key] = (obj, size, built)
+        return size, built
+
+    def check_keys(self, data: dict) -> int:
+        """Refuse keys that Pydantic would write with str(), or write alike; else their length."""
+        keys = list(dict.keys(data))
+        if all(type(key) is str for key in keys):
+            return 0
+        texts, length = set(), 0
+        for key in keys:
+            parts = list(tuple.__iter__(key)) if isinstance(key, tuple) else [key]
+            parts = [part.value if isinstance(part, enum.Enum) else part for part in parts]
+            # A tuple may repeat a long string; measure it before anyone writes it out.
+            long = isinstance(key, tuple) and _KEY_LIMIT < sum(
+                len(part) if isinstance(part, (str, bytes)) else 1 for part in parts)
+            if long or not all(isinstance(part, _MODEL_KEYS) for part in parts):
+                raise _Refused(_KEY_REFUSED)
+            text = str(key)
+            texts.add(text)
+            length += len(text)
+            self.expand(len(text))
+        # Pydantic's text is not str(): an Enum gives its value, True gives "true".
+        written = sys.modules["pydantic_core"].to_jsonable_python(
+            dict.fromkeys(keys), inf_nan_mode="null")
+        if min(len(texts), len(written)) < len(keys):
+            raise _Refused(_KEY_REFUSED)
+        return length
 
     def ordered_set(self, items: list, depth: int) -> list:
         converted = [self.convert(item, depth + 1) for item in items]
@@ -508,28 +566,23 @@ def _is_model(obj: Any) -> bool:
 def _call_dump(obj: Any, fallback: Any) -> Any:
     # warnings=False: Pydantic's serialization warnings quote values.
     options = {"mode": "json", "fallback": fallback, "warnings": False}
-    pydantic = sys.modules["pydantic"]
-    if not isinstance(obj, pydantic.BaseModel):
+    base = sys.modules["pydantic"].BaseModel
+    if not isinstance(obj, base):
         return type(obj).__pydantic_serializer__.to_python(obj, **options)
-    try:
+    if type(obj).model_dump is base.model_dump:
         return obj.model_dump(**options)
-    except TypeError:
-        if type(obj).model_dump is pydantic.BaseModel.model_dump:
-            raise
-        return obj.model_dump()  # an override with its own signature; never bypass it
-
-
-def _is_record(obj: Any) -> bool:
-    """A standard-library style dataclass instance with the default str()."""
-    return (dataclasses.is_dataclass(obj) and not isinstance(obj, type)
-            and type(obj).__str__ is object.__str__)
+    # An override may have its own signature; never bypass it. JSON mode if at all possible:
+    # some redaction applies only there.
+    for accepted in (options, {"mode": "json"}):
+        try:
+            return obj.model_dump(**accepted)
+        except TypeError:
+            pass
+    return obj.model_dump()
 
 
 def _contents(obj: Any) -> tuple[str, list] | None:
-    """A plain container as ("map", pairs), ("seq", items) or ("set", items), else None.
-
-    Consumes nothing and calls no properties, so the model scan can use it too.
-    """
+    """A plain container as ("map", pairs), ("seq", items) or ("set", items), else None."""
     if isinstance(obj, _MAPPINGS):
         return "map", list(obj.items())
     if isinstance(obj, types.SimpleNamespace):
@@ -549,27 +602,61 @@ def _contents(obj: Any) -> tuple[str, list] | None:
     return None
 
 
-def _raw_children(obj: Any) -> list | None:
-    """What an object holds, for the model scan; None for a leaf."""
-    np = sys.modules.get("numpy")
-    if _is_model(obj) and not dataclasses.is_dataclass(obj):
-        return [*vars(obj).values(), *(obj.__pydantic_extra__ or {}).values()]
+def _dumped_children(obj: Any) -> list | None:
+    """What Pydantic writes out of an object; None if it doesn't look inside.
+
+    Reads builtin containers with their own methods, as Pydantic does, not a subclass's.
+    """
+    if _is_model(obj):
+        shown = [getattr(obj, name, None) for name in _shown_fields(type(obj))]
+        return shown + list((getattr(obj, "__pydantic_extra__", None) or {}).values())
     if isinstance(obj, enum.Enum):
         return [obj.value]
-    if np is not None and isinstance(obj, (np.ndarray, np.void)) and obj.dtype.hasobject:
-        return [obj.tolist()]
-    found = _contents(obj)
-    if found is None:
-        return None
-    shape, data = found
-    return [part for pair in data for part in pair] if shape == "map" else data
+    if isinstance(obj, dict):
+        return [part for pair in dict.items(obj) for part in pair]
+    for kind in (list, tuple, set, frozenset, collections.deque):
+        if isinstance(obj, kind):
+            return list(kind.__iter__(obj))
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return [getattr(obj, f.name) for f in dataclasses.fields(obj)]
+    return None
 
 
-def _holds_model(value: Any, depth: int = 0) -> bool:
-    if _is_model(value):
-        return True
-    children = _raw_children(value) if depth < 5 else None
-    return any(_holds_model(child, depth + 1) for child in children or ())
+def _shown_fields(cls: type) -> list[str]:
+    """Declared fields without exclude=True. In a field typed as a parent class, the parent's
+    declaration decides, so a field counts as excluded only if every class says so."""
+    declared = [getattr(base, "__pydantic_fields__", {}) for base in cls.__mro__]
+    return [name for name in declared[0]
+            if not all(fields[name].exclude is True for fields in declared if name in fields)]
+
+
+def _survey(obj: Any, seen: dict[int, tuple]) -> tuple[bool, int]:
+    """(may hold a model, about how long its text is), reading each object once."""
+    if isinstance(obj, (str, bytes)) and not isinstance(obj, enum.Enum):
+        return False, len(obj) + 2
+    if isinstance(obj, _SCALARS) and not isinstance(obj, enum.Enum):
+        return False, 8
+    if _is_model(obj):
+        return True, 1
+    if id(obj) in seen:
+        return seen[id(obj)][1:]
+    seen[id(obj)] = (obj, True, 1)  # met again inside itself: assume the worst
+    if isinstance(obj, enum.Enum):
+        shape, data = "value", obj.value
+    else:
+        shape, data = _expand(obj, None)
+    if shape == "map":
+        data = [part for pair in data for part in pair]
+    elif shape == "value":
+        data = [data]
+    elif shape not in ("seq", "set"):  # not a container, or an iterator, which stays unread
+        data = []
+    holds_model, length = False, 8
+    for part in data:
+        inner, size = _survey(part, seen)
+        holds_model, length = holds_model or inner, length + size
+    seen[id(obj)] = (obj, holds_model, length)
+    return holds_model, length
 
 
 def _expand(obj: Any, max_bytes: int | None) -> tuple[str | None, Any]:

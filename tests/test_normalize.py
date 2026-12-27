@@ -5,6 +5,7 @@ import collections
 import dataclasses
 import datetime as dt
 import enum
+import functools
 import io
 import itertools
 import json
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import tracemalloc
 import types
 import uuid
 from collections import namedtuple
@@ -1154,3 +1156,486 @@ def test_deeply_shared_data_in_a_model_is_refused_quickly(limit):
             d = [d, d]
         obj, limit = M(x=d), {limit}
     """) == f"TooLarge {limit or 2**30}"
+
+
+# --- one walk: what Pydantic doesn't know comes back to it as tokens --------------
+
+LINKED = """
+    import pydantic, typing
+    class M(pydantic.BaseModel):
+        x: typing.Any = None
+        y: typing.Any = None
+        z: typing.Any = None
+    class Ob:
+        def __init__(self, m):
+            self.m = m
+        def to_dict(self):
+            return {"p": self.m}
+"""
+
+
+class Linked:
+    """An object Pydantic doesn't know, leading back to a model."""
+
+    def __init__(self, target):
+        self.target = target
+
+    def to_dict(self):
+        return {"p": self.target}
+
+
+@pytest.mark.parametrize("body", [
+    "m = M()\nm.x, m.y = Ob(m), Ob(m)\nobj = m",
+    """
+import pandas as pd
+m = M()
+m.x, m.y = (pd.DataFrame({"c": [m]}) for _ in range(2))
+obj = m
+""",
+    # a ring of models, each linked to the next twice by objects
+    """
+ms = [M() for _ in range(10)]
+for a, b in zip(ms, ms[1:] + ms[:1]):
+    a.x, a.y = Ob(b), Ob(b)
+obj = ms
+""",
+    """
+obj = 0
+for _ in range(60):
+    obj = M(x=Ob(obj), y=Ob(obj))
+limit = 100_000
+""",
+], ids=["objects", "frames", "ring", "chain"])
+def test_paths_back_to_a_model_end(body):
+    expected = "TooLarge 100000" if "limit" in body else "json"
+    assert outcome(textwrap.dedent(LINKED) + body) == expected
+
+
+def test_a_path_back_to_a_model_is_marked_and_its_siblings_kept():
+    m = AnyAround(inner=None)
+    m.inner = [1, Linked(m), np.int64(2), {"f": pd.DataFrame({"c": [m, "cell"]})}]
+    n = normalize(m)
+    back = "<circular reference>"
+    assert n.value == {"n": 0, "inner": [1, {"p": back}, 2, {
+        "f": {"columns": ["c"], "index": [0, 1], "data": [[back], ["cell"]]}}]}
+    assert "contains a circular reference; may be incomplete" in n.note
+
+
+def test_an_object_shared_by_a_model_and_plain_data_is_converted_once():
+    calls = []
+
+    class Counted:
+        def to_dict(self):
+            calls.append(1)
+            return {"a": (1,)}
+
+    one = Counted()
+    n = normalize([one, AnyAround(inner=[one, one]), {"k": one}])
+    assert n.value == [{"a": [1]}, {"inner": [{"a": [1]}] * 2, "n": 0}, {"k": {"a": [1]}}]
+    assert len(calls) == 1
+
+
+def test_a_model_reached_twice_is_dumped_once():
+    calls = []
+
+    class Counted(pydantic.BaseModel):
+        x: Any = None
+
+        @pydantic.field_serializer("x")
+        def count(self, value):
+            calls.append(1)
+            return value
+
+    one = Counted(x=np.arange(2))
+    assert normalize([one, one, Linked(one)]).value == [
+        {"x": [0, 1]}, {"x": [0, 1]}, {"p": {"x": [0, 1]}}]
+    assert len(calls) == 1
+
+
+def test_a_string_that_looks_like_a_token_stays():
+    seen = []
+
+    class Peek(pydantic.BaseModel):
+        x: Any
+
+        @pydantic.field_serializer("x", mode="wrap")
+        def look(self, value, handler):
+            seen.append(handler(value))
+            return seen[-1]
+
+    assert normalize(Peek(x=range(2))).value == {"x": [0, 1]}
+    token = seen[0]
+    assert normalize([token, Peek(x=token), Peek(x=range(2))]).value == [
+        token, {"x": token}, {"x": [0, 1]}]
+
+
+def test_tokens_survive_an_iterator_made_from_the_dump():
+    class Streams(pydantic.BaseModel):
+        x: Any
+
+        def model_dump(self, **kwargs):
+            return (part for part in super().model_dump(**kwargs)["x"])
+
+    n = normalize([Streams(x=[range(2), np.int64(5), AnyAround(inner=range(1))])])
+    assert n.value == [[[0, 1], 5, {"inner": [0], "n": 0}]]
+
+
+@pytest.mark.parametrize("make, limit", [
+    (lambda: pd.DataFrame({"a": range(5000)}), 200_000), (lambda: range(10_000), 100_000),
+], ids=["frame", "range"])
+def test_values_inside_a_model_share_one_budget(make, limit):
+    obj = AnyAround(inner=[make()] * 200)
+    tracemalloc.start()
+    try:
+        with pytest.raises(TooLarge):
+            normalize(obj, max_bytes=limit)
+        assert tracemalloc.get_traced_memory()[1] < 20_000_000
+    finally:
+        tracemalloc.stop()
+
+
+def test_small_values_pydantic_does_not_know_are_measured_as_written():
+    data = [np.int64(i % 10) for i in range(1000)]  # about 3 KB of JSON
+    assert normalize(AnyAround(inner=data), max_bytes=5000).value["inner"][:3] == [0, 1, 2]
+    assert normalize(AnyAround(inner=b"x" * 900), max_bytes=1000).value["inner"] == "x" * 900
+
+
+def test_long_strings_in_a_model_are_charged_once():
+    assert outcome("""
+        import pydantic, typing
+        class M(pydantic.BaseModel):
+            x: typing.Any
+        obj = M(x=["x" * 1_000_000] * 700)
+    """) == "json"
+
+
+@pytest.mark.parametrize("tail", ["iter([1])", "b'\\xff'", "{(1, (2,)): 1}"],
+                         ids=["iterator", "bytes", "key"])
+@pytest.mark.parametrize("limit", [None, 1_000_000])
+def test_many_refused_models_sharing_data_end_quickly(tail, limit):
+    out = outcome(f"""
+        import pydantic, typing
+        class M(pydantic.BaseModel):
+            x: typing.Any
+        shared = [list(range(200_000)), {tail}]
+        obj, limit = [M(x=shared) for _ in range(5000)], {limit}
+    """)
+    assert out == "json" or out.startswith("TooLarge")
+
+
+# --- the scan reads what Pydantic will write ----------------------------------------
+
+class Tree(pydantic.BaseModel):
+    name: str
+    parent: Any = pydantic.Field(None, exclude=True, repr=False)
+    children: list["Tree"] = []
+
+    @functools.cached_property
+    def root(self):
+        return iter([self])
+
+
+def test_excluded_and_cached_values_do_not_refuse_a_model():
+    top = Tree(name="top")
+    top.children = [Tree(name="kid", parent=top)]
+    assert top.root and top.children[0].root
+    n = normalize([top], max_bytes=1000)
+    assert n.value == [{"name": "top", "children": [{"name": "kid", "children": []}]}]
+    assert "may be incomplete" not in n.note
+
+
+@pydantic.dataclasses.dataclass
+class Job:
+    name: str
+    log: Any = pydantic.Field(None, exclude=True)
+
+
+@pytest.mark.parametrize("make", [
+    lambda log: Tree(name="a", parent=log), lambda log: Job("a", log),
+], ids=["model", "dataclass"])
+@pytest.mark.parametrize("log", ["x" * 5000, [iter([1])], {Row(id=1).model_copy: 1}],
+                         ids=["large", "iterator", "key"])
+def test_excluded_fields_are_not_scanned(make, log):
+    assert normalize([make(log)], max_bytes=1000).value[0]["name"] == "a"
+
+
+def test_extra_fields_are_scanned():
+    class Loose(pydantic.BaseModel):
+        model_config = pydantic.ConfigDict(extra="allow")
+
+    assert "unread iterator" in normalize([Loose(q=iter([1]))]).value[0]
+
+
+@pytest.mark.parametrize("wrap_in", [
+    types.SimpleNamespace, lambda **kw: collections.UserDict(kw),
+    lambda **kw: types.MappingProxyType(kw),
+])
+def test_containers_pydantic_does_not_know_are_left_to_the_walk(wrap_in):
+    m = AnyAround(inner=None)
+    m.inner = wrap_in(back=m, it=iter([1]), key={Annotated_(token="hunter2"): 1})
+    assert normalize(m).value["inner"] == {
+        "back": "<circular reference>", "it": [1], "key": {"{'token': '[redacted]'}": 1}}
+
+
+# --- dict keys inside a model ---------------------------------------------------------
+
+@dataclasses.dataclass(frozen=True)
+class PlainKey:
+    m: Any
+
+
+@pydantic.dataclasses.dataclass(frozen=True)
+class LoginKey:
+    password: str = pydantic.Field(exclude=True)
+
+
+class Hidden(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(frozen=True)
+    a: int = 1
+    p: str = pydantic.Field("hunter2", exclude=True)
+
+
+class AnyFrozen(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(frozen=True)
+    x: Any = None
+
+    def __hash__(self):
+        return 1
+
+
+class HiddenEnum(enum.Enum):
+    ONE = Hidden()
+
+
+class Keyed(pydantic.BaseModel):
+    d: dict[Hidden, int]
+
+
+class Early(pydantic.BaseModel):
+    d: Any = None
+
+
+class Later(Early):
+    d: Any = pydantic.Field(None, exclude=True)
+
+
+class HoldsEarly(pydantic.BaseModel):
+    b: Early
+
+
+class Quiet(dict):
+    """Its own methods deny holding anything; Pydantic reads the real entries."""
+
+    def __iter__(self):
+        return iter(())
+
+    def items(self):
+        return []
+
+    def keys(self):
+        return []
+
+
+REFUSED = "it has a dict key that can't be written safely"
+
+
+@pytest.mark.parametrize("obj", [
+    Keyed(d={Hidden(): 1}),
+    AnyAround(inner={Hidden(): 1}),
+    AnyAround(inner=[{"a": ({Hidden(): 1},)}]),
+    AnyAround(inner={(1, Hidden()): 1}),
+    AnyAround(inner={PlainKey(Hidden()): 1}),
+    AnyAround(inner={HiddenEnum.ONE: 1}),
+    AnyAround(inner={LoginKey("hunter2"): 1}),
+    AnyAround(inner={frozenset({Hidden()}): 1}),
+    AnyAround(inner=PlainKey({Hidden(): 1})),
+    AnyAround(inner=collections.Counter([Hidden()])),
+    AnyAround(inner=collections.defaultdict(int, {Hidden(): 1})),
+    AnyAround(inner=collections.deque([{Hidden(): 1}])),
+    AnyAround(inner=Quiet({Hidden(): 1})),
+    HoldsEarly(b=Later(d={Hidden(): 1})),
+    AnyAround(inner={("a", PurePosixPath("/b")): 1}),
+    AnyAround(inner={((1, 2), 3): 1}),
+])
+def test_unsafe_keys_in_a_model_refuse_it(obj):
+    n = normalize([obj, 1])
+    assert n.value == [f"[{type(obj).__name__} could not be written as JSON: {REFUSED}]", 1]
+    assert "may be incomplete" in n.note
+
+
+@pytest.mark.parametrize("keys", [
+    (1, "1"), (True, "true"), (Color.RED, "red"), (None, "None"), (b"a", "a"),
+    (("a", "b,c"), ("a,b", "c")), (float("nan"), None), (float("inf"), float("nan")),
+    (dt.datetime(2026, 1, 2), "2026-01-02T00:00:00"),
+], ids=repr)
+def test_keys_that_would_collide_in_a_model_refuse_it(keys):
+    n = normalize([AnyAround(inner=dict.fromkeys(keys, "v"))])
+    assert n.value == [f"[AnyAround could not be written as JSON: {REFUSED}]"]
+
+
+def test_plain_keys_in_a_model_are_kept():
+    keys = ["s", 1, 2.5, False, None, b"b", dt.date(2026, 1, 2), dt.datetime(2026, 1, 2),
+            dt.time(1), dt.timedelta(1), uuid.UUID(int=1), Decimal("1.5"), Path("/a"),
+            Color.RED, ("t", 1, Color.RED)]
+    value = normalize(AnyAround(inner={k: i for i, k in enumerate(keys)})).value
+    assert list(value["inner"].values()) == list(range(len(keys)))
+    assert {"s", "1", "2.5", "red", "t,1,red", "/a"} <= set(value["inner"])
+
+
+def test_long_string_keys_beside_other_plain_keys_are_kept():
+    data = {"x" * 20_000: 1, 2: 3}
+    assert list(normalize(AnyAround(inner=data)).value["inner"].values()) == [1, 3]
+
+
+def test_keys_a_serializer_returns_are_not_left_as_tokens():
+    class Computed(pydantic.BaseModel):
+        @pydantic.computed_field
+        def counts(self) -> dict[Any, int]:
+            return {np.int64(1): 1, PurePosixPath("/a"): 2}
+
+    assert normalize(Computed()).value == {"counts": {"1": 1, "/a": 2}}
+
+
+# --- dict keys outside a model ----------------------------------------------------------
+
+@dataclasses.dataclass(frozen=True)
+class Masked:
+    token: str
+    more: Any = None
+
+    def __repr__(self):
+        return "Masked(***)"
+
+    def __hash__(self):
+        return 1
+
+
+@pytest.mark.parametrize("key, text", [
+    (Masked("hunter2"), "Masked(***)"),
+    ((1, Masked("hunter2", more=[1])), "(1, Masked(***))"),
+    (Frozen(Masked("hunter2")), "Frozen(inner=Masked(***))"),
+    ((Hidden(), Masked("hunter2")), "({'a': 1}, Masked(***))"),
+])
+def test_a_dataclass_key_without_a_model_keeps_its_own_text(key, text):
+    assert list(normalize({key: 1}).value) == [text]
+
+
+def nested(obj):
+    return Frozen([[[[[[[[obj]]]]]]]])
+
+
+@pytest.mark.parametrize("inner", [
+    nested(Hidden()), Frozen({Hidden()}), Frozen({"k": {Hidden(): Hidden()}}),
+    Frozen(np.array([Hidden()], dtype=object)), Frozen(pd.DataFrame({"m": [Hidden()]})),
+    Frozen(pd.Series([Hidden()])), Frozen(types.SimpleNamespace(m=Hidden())),
+    Frozen(collections.UserDict(m=Hidden())), Frozen(HiddenEnum.ONE), HiddenEnum.ONE,
+    Frozen(pd.DataFrame({Hidden(): [1]})), Frozen(pd.array([Hidden()], dtype=object)),
+    Frozen(np.array([(Hidden(),)], dtype=[("m", object)])[0]),
+    AnyFrozen(x=pd.DataFrame({"m": [Hidden()]})),
+], ids=lambda v: type(v).__name__)
+@pytest.mark.parametrize("around", [lambda k: k, lambda k: (1, k), lambda k: frozenset({k})],
+                         ids=["key", "tuple", "frozenset"])
+def test_models_inside_keys_are_written_by_pydantic(inner, around):
+    (text,) = normalize({around(inner): 1}).value
+    assert "hunter2" not in text and "'a': 1" in text
+
+
+def test_a_dataclass_key_in_a_cycle_does_not_show_a_model():
+    ring: list = [Hidden()]
+    key = Frozen(ring)
+    ring.append(Frozen(ring))
+    try:
+        assert "hunter2" not in json.dumps(normalize({key: 1}).value)
+    except Unconvertible as e:
+        assert "hunter2" not in str(e)
+
+
+def test_a_model_key_that_leads_back_to_its_dict_ends():
+    d: dict = {}
+    d[AnyFrozen(x=Linked(d))] = 1
+    assert list(normalize(d).value) == ["{'x': {'p': '<circular reference>'}}"]
+
+
+@pytest.mark.parametrize("fill", ["[0]", "'x' * 1_000_000"])
+def test_a_doubling_dataclass_key_is_bounded(fill):
+    assert outcome(f"""
+        import dataclasses
+        @dataclasses.dataclass(frozen=True)
+        class Node:
+            a: object
+            b: object
+            __hash__ = object.__hash__
+        key = {fill}
+        for _ in range(60):
+            key = Node(key, key)
+        obj = {{key: 1}}
+    """) == "Unconvertible"
+
+
+def test_keys_sharing_data_are_searched_once():
+    assert outcome("""
+        import dataclasses
+        @dataclasses.dataclass(frozen=True, eq=False)
+        class Short:
+            data: object
+            i: int
+            def __repr__(self):
+                return f"short {self.i}"
+        shared = list(range(500_000))
+        obj = {Short(shared, i): 1 for i in range(1000)}
+    """) == "json"
+
+
+def test_a_key_refilled_between_items_is_searched_again():
+    @dataclasses.dataclass(eq=False)
+    class Box:
+        inner: Any
+
+    def rows():
+        box = Box([])
+        for box.inner in ([1], [Hidden()]):
+            yield {box: 1}
+
+    first, second = normalize(rows()).value
+    assert "hunter2" not in str(second) and "'a': 1" in str(second)
+
+
+def test_key_text_counts_as_it_is_built():
+    assert outcome("""
+        s = "x" * 9000
+        obj, limit = {(s, i): 0 for i in range(1_000_000)}, 100_000
+    """) == "TooLarge 100000"
+
+
+# --- overridden model_dump ------------------------------------------------------------
+
+class KeepsMode(pydantic.BaseModel):
+    token: Annotated[str, pydantic.PlainSerializer(redact, when_used="json")]
+    none: int | None = None
+
+    def model_dump(self, *, mode="python", exclude_none=True):
+        return super().model_dump(mode=mode, exclude_none=exclude_none)
+
+
+def test_an_override_without_fallback_still_runs_in_json_mode():
+    assert normalize([KeepsMode(token="hunter2")]).value == [{"token": "[redacted]"}]
+
+
+def test_an_override_returning_the_model_itself_ends():
+    class Itself(pydantic.BaseModel):
+        def model_dump(self, **kwargs):
+            return {"me": self, "n": 1}
+
+    assert normalize(Itself()).value == {"me": "<circular reference>", "n": 1}
+
+
+@pytest.mark.parametrize("bad", ["b'\\xff'", "iter([1])"], ids=["dump-fails", "refused"])
+def test_an_endless_generator_of_unwritable_models_is_capped(bad):
+    assert outcome(f"""
+        import pydantic, typing
+        class M(pydantic.BaseModel):
+            x: typing.Any
+        _normalize.ITER_MAX_BYTES = 1_000_000
+        shared = [0] * 50_000
+        obj = (M(x=[shared, {bad}]) for _ in itertools.count())
+    """) == "TooLarge 1000000"
