@@ -15,14 +15,14 @@
 **Flow.** Convert, then fall back one step at a time (Parquet → JSON → text → readable error), then check the final size. Small results that are already plain JSON keep today's wire format.
 
 **Types**
-- **Frame:** DataFrame; Series (index kept, unnamed column becomes `value`); 1-D arrays (column `value`); 2-D arrays (columns `"0"`, `"1"`, …); structured arrays. A DataFrame always becomes a handle. The others do only above the threshold.
-- **Frame that Parquet rejects** (mixed-type column, duplicate names, complex numbers): JSON `{"columns", "index", "data"}`. Row records would lose duplicate columns. The note says to rebuild it with `pd.DataFrame(**load(id))`.
-- **JSON:** dict, list, tuple, set/frozenset, dataclass, namedtuple, Pydantic model, arrays of 3+ dimensions, generators, and any nesting of these. Dataclasses, namedtuples and models become dicts.
+- **Frame:** DataFrame; Series (index kept, unnamed column becomes `value`); 1-D arrays (column `value`); 2-D arrays (columns `"0"`, `"1"`, …); structured arrays; pandas `Index` and extension arrays, as 1-D arrays. A DataFrame always becomes a handle. The others do only above the threshold.
+- **Frame that Parquet rejects** (mixed-type column, duplicate names, complex numbers): JSON `{"columns", "index", "data"}`. Row records would lose duplicate columns. A named or multi-level index is moved into columns first, keeping duplicate names, so no label or name is lost. The note says to rebuild it with `pd.DataFrame(**load(id))`, except for multi-level columns, where it gives a rebuild that restores them. A rebuild note never yields wrong labels.
+- **JSON:** dict, list, tuple, set/frozenset, dataclass, namedtuple, Pydantic model, arrays of 3+ dimensions, generators and other iterators (`map`, `zip`, …), `range`, `deque`, dict views, and any nesting of these. Dataclasses, namedtuples and models become dicts.
 - **Set order:** all-number or all-string sets sort normally. Any other set sorts by each item's converted JSON (`json.dumps(..., sort_keys=True)`). Objects whose text includes a memory address can't be made stable.
 - **Scalars inside JSON:** NumPy numbers become JSON numbers. datetime uses `isoformat()`, Enum uses its value, and Decimal, UUID, Path and complex use `str()`. Bytes become base64 text.
 - **Dict keys:** non-string keys become `str(key)`. If two keys collide, that dict becomes `{"__pairs__": [[key, value], …]}` and the note says so.
 - **Anything else:** `to_dict()`, then a string `.text`, then `str()`. The note reads `stored as text from <TypeName>; may be incomplete`.
-- **Too deep (over 100 levels) or self-referencing:** the whole value falls back to `str()`. If that fails too, the result is a readable error.
+- **Too deep (over 100 levels) or self-referencing:** the whole value falls back to bounded text: rendering containers stops at a fixed budget, so shared or cyclic references can't run away. If that fails too, the result is a readable error. Conversion has the same finite budget when `max_bytes` is `None`.
 
 **Limits**
 - **Over `max_spill_bytes` (breaking):** the model sees `Error: <tool> returned more than the <limit>-byte limit (max_spill_bytes). Ask for a smaller page or add a filter, then call it again.` The host gets a `Result.warnings` entry, a log warning and a status event. `Result.error` stays unset because the model may recover. `SpillLimitExceeded` is removed; `solve()` never surfaced it.
