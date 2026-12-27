@@ -1,0 +1,15 @@
+# sheath test runs this case: `sheath test examples/profiles/csv-analyst top-region`.
+# The expected answer comes from fixtures/sales.csv, rows with quarter = Q3:
+#   north 342, south 176, east 382. The largest is east, 382.
+task = "Which region had the highest Q3 revenue, and how much was it?"
+inputs = ["fixtures/sales.csv"]
+timeout_s = 300
+
+[[check]]
+answer_matches = '(?i)\beast\b'   # the region, in any case, as a whole word
+
+[[check]]
+answer_contains = "382"
+
+[[check]]
+tool_called = "run_python"

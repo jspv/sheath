@@ -361,7 +361,8 @@ def _cmd_test(argv: list[str], client) -> int:
         return fail([{"message": str(e)}], [f"error: {e}", "1 error(s)"])
     if not report.cases:
         message = (f"{args.dir} has no test cases. Fix: add tests/<name>.toml (a task and "
-                   "[[check]] tables); see the profile tests section of docs/customizing.md.")
+                   "[[check]] tables); see section 12, \"Testing a profile: sheath test\", of "
+                   "docs/customizing.md.")
         return fail([{"message": message}], [f"error: {message}"])
     if args.json:
         print(json.dumps(report.to_json(), indent=2))

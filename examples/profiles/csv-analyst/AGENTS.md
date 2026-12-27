@@ -15,34 +15,57 @@ This folder defines one sheath agent. It is meant to be edited by a person or a 
   change; `--export-instructions` refuses a non-empty folder.
 - `agents/*.toml`: role files for sub-agents (`prompt = "..."` names the role's prompt file).
 - `tools/`: Python tools named in `[tools] python`.
+- `tests/<name>.toml`: test cases that `sheath test` runs, one per file: a `task`, optional
+  `inputs` (files in this folder, such as `fixtures/data.csv`), an optional `timeout_s`, and one
+  or more `[[check]]` tables, each with one check (`answer_contains`, `answer_not_contains`,
+  `answer_matches`, `tool_called`, `tool_not_called`, `file_exists`, `handle_kind`). For
+  example:
+
+  ```toml
+  task = "What is the total of the revenue column?"
+  inputs = ["fixtures/sales.csv"]
+
+  [[check]]
+  answer_contains = "1250"      # computed from fixtures/sales.csv; say how in a comment
+  ```
+
+  `sheath init` writes no `tests/` folder; write the first case from a task whose answer you
+  have checked. Tests and fixtures are not part of the agent, so they are not drift.
 - `sheath.lock`: what this folder turns into (versions, configuration, full instructions, tool
   schemas, code digests). Written by `sheath lock`; never edit it by hand. Commit it with the
   change that it accepts.
 - `.sheath/`: runtime state (run workspaces, handle manifests). Unless you pass
   `--root`, `sheath run` keeps its workspace in `.sheath/runs/run-XXXXXXXX` under the current
-  directory (not this folder) and prints the path as `[session: ...]`. This folder's
-  `.gitignore` covers it only when you run `sheath run .` from inside the folder; otherwise add
-  `.sheath/` to the `.gitignore` of the directory you run from.
+  directory (not this folder) and prints the path as `[session: ...]`; `sheath test` keeps
+  each case's in `.sheath/sessions/test-<case>-XXXXXXXX` and prints it as `workspace:`. This
+  folder's `.gitignore` covers it only when you run from inside the folder (`sheath run .`,
+  `sheath test .`); otherwise add `.sheath/` to the `.gitignore` of the directory you run from.
 
 ## The loop
 
 1. Edit a file.
 2. `sheath validate <dir>` until it prints `ok`. It is offline only: it never imports `tools/`
    code, starts MCP servers or contacts the model, so `ok` does not mean tools load or the
-   endpoint works. Only `sheath run` shows that.
-3. `sheath run <dir> "<task>"`. It calls the real model (it costs money). It needs the model's
-   key, `OPENAI_API_KEY` (or the variable `[model] api_key` names), in the environment or in
-   `./.env`, and a container runtime unless the profile opts into the local sandbox (which adds
-   a notice).
-   Once the folder has a `sheath.lock`, a run whose profile differs from it prints a drift
-   report on stderr; while you are editing, that is expected.
-4. Read the answer and the kept workspace printed as `[session: ...]`.
-5. Iterate until the answer is right.
+   endpoint works. Only `sheath test` or `sheath run` shows that.
+3. `sheath test <dir>` runs every case in `tests/` (`sheath test <dir> <case>` runs one;
+   `--json` prints one JSON document for you to read). It exits 0 when every case passes, 1 on a
+   failed check, 2 on a run error. With no cases yet, use `sheath run <dir> "<task>"` and write
+   the first case. Both call the real model (it costs money) and run the profile for real: its
+   tools run and their side effects happen, so point side-effecting tools at test systems
+   through `{ env = "NAME" }` references. They need the model's key, `OPENAI_API_KEY` (or the
+   variable `[model] api_key` names), in the environment or in `./.env`, and a
+   container runtime unless the profile opts into the local sandbox (which adds a notice).
+   Once the folder has a `sheath.lock`, a run whose profile differs from it reports drift
+   (`lock:` in the test report); while you are editing, that is expected, and it never fails a
+   case.
+4. Read the report: each failed check, the answer, the tools used and the kept workspace.
+5. Iterate until every case passes. Never loosen a check to make it pass; if the check was
+   wrong, fix it and say why.
 6. `sheath lock --diff <dir>` shows what the edits change in `sheath.lock`. Show it to the person
    who owns the profile, and list every `!` (security) line from `sheath lock --check <dir>`.
    (A new profile has no lock yet; go to step 7.)
 7. `sheath lock <dir>` accepts the changes once they agree. It prints what changed from the
-   previous lock; commit the new lock with the edit.
+   previous lock; commit the new lock with the edit and its test cases.
 
 ## Rules
 

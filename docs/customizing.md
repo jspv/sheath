@@ -23,6 +23,7 @@ Contents:
 9. [Hazards a customizer meets](#9-hazards-a-customizer-meets)
 10. [Moving a workload from a coding-agent session](#10-moving-a-workload-from-a-coding-agent-session)
 11. [Pinning a profile: sheath.lock](#11-pinning-a-profile-sheathlock)
+12. [Testing a profile: sheath test](#12-testing-a-profile-sheath-test)
 
 ## 1. Start a profile
 
@@ -30,6 +31,7 @@ Contents:
 sheath init my-agent                  # a starter profile; --name NAME sets the agent's name
 sheath validate my-agent              # check it, offline
 sheath run my-agent "<task>"          # run one task with it
+sheath test my-agent                  # run its test cases, tests/*.toml (section 12)
 sheath lock my-agent                  # pin it: writes sheath.lock (section 11)
 ```
 
@@ -46,8 +48,10 @@ sheath lock my-agent                  # pin it: writes sheath.lock (section 11)
 | `sheath.schema.json` | JSON Schema for `sheath.toml`, which the `#:schema` line on the first line of `sheath.toml` points editors at for completion and checking. |
 
 A profile may also hold `instructions/` (overrides of sheath's own instructions, section 3),
-`tools/` (Python tools, section 4), `agents/` (sub-agent roles, section 6) and `sheath.lock`
-(written by `sheath lock`, section 11). A `skills/`
+`tools/` (Python tools, section 4), `agents/` (sub-agent roles, section 6), `sheath.lock`
+(written by `sheath lock`, section 11), and `tests/` (test cases, section 12) with the files
+they stage, in any folder you choose (the example uses `fixtures/`). `sheath init` writes no
+`tests/`: a case needs a real check, so write the first one yourself (section 12). A `skills/`
 folder is reserved: this version does not load it and prints a notice.
 
 The rules every file follows:
@@ -132,7 +136,8 @@ From Python, stage files read-only instead, with `conv.add_input` or `conv.add_i
 
 `sheath schema > sheath.schema.json` regenerates the schema file after a sheath upgrade; do not
 hand-edit it or the `#:schema` line. `sheath schema --role` prints the schema for role files
-(keep that file outside `agents/`, which may hold only role files). The schema covers the shape
+(keep that file outside `agents/`, which may hold only role files), and `sheath schema --test`
+the schema for test-case files (section 12). The schema covers the shape
 of a file; some rules (for example that `base_url` needs `api_key`) are checked only by
 `validate`.
 
@@ -596,14 +601,19 @@ Each of these is true today, whatever the profile says. Each comes with what to 
    an override of a protective fragment removes a safety statement from the prompt (the code
    still enforces confinement).
 
-And three that come with profiles themselves:
+And four that come with profiles themselves:
 
 9. **A profile is code.** Its `tools/` and any `client_factory` run in your process when the
    agent is built. Review someone else's profile like a pull request before running it.
-10. **`validate` passing is not a working run.** It is offline (section 1); run one real task
-    after every change to tools, servers or the model endpoint.
-11. **Workspaces are kept** under `./.sheath/runs/` and may hold copies of your data. Delete
-    them when you are done, and keep `.sheath/` out of version control.
+10. **`validate` passing is not a working run.** It is offline (section 1); run `sheath test`
+    (section 12), or at least one real task, after every change to tools, servers or the model
+    endpoint.
+11. **Workspaces are kept** under `./.sheath/runs/` (`sheath run`) and `./.sheath/sessions/`
+    (`sheath test`), and may hold copies of your data. Delete them when you are done, and keep
+    `.sheath/` out of version control.
+12. **Tests run the profile for real** (section 12): its tools are imported, its MCP servers
+    started and its tools' side effects happen. Point side-effecting tools at test systems
+    while testing.
 
 ## 10. Moving a workload from a coding-agent session
 
@@ -622,9 +632,13 @@ the same way every time, without the interactive session.
 3. **Carry over the instructions that mattered**: the corrections you made along the way (units,
    date ranges, which source wins, what to exclude) belong in `instructions.md`; how-to-use-the-
    tools advice usually does not, since sheath's fragments already cover it.
-4. **Keep the outcome as the first test case.** Save the task, its inputs and the answer you
-   accepted. Today, re-run it by hand with `sheath run`; when `sheath test` exists (section 11),
-   it becomes `tests/<name>.toml`.
+4. **Make the session's outcome the first test case.** Save the task, its input files and the
+   answer you accepted. Copy the inputs into the profile (for example `fixtures/`), write
+   `tests/<name>.toml` with the task, the inputs and a check for each figure or fact the answer
+   must hold (section 12), and run `sheath test` until it passes. Fixtures are committed with
+   the profile: use a sample or a scrubbed copy, never data with secrets or personal details.
+5. **Run the loop**: `sheath validate`, `sheath test`, read the report, iterate; then `sheath
+   lock --diff` for the person who owns the profile, and `sheath lock` (section 12).
 
 What has **no sheath equivalent yet**:
 
@@ -842,9 +856,240 @@ sheath lock --check my-agent    # exit 1: drift; exit 3: a server could not be r
 A failing check means a change that nobody re-locked. Review it with `sheath lock --diff
 my-agent`, then accept it with `sheath lock my-agent` and commit the new lock with the change.
 
-### Still coming: profile tests
+`sheath test` runs the profile's test cases against the real model where the key is available
+(section 12).
 
-**`sheath test`** will run test cases kept in the profile (`tests/<name>.toml`: a task, its
-inputs and deterministic checks on the answer, the tools called and the files written) against
-the real model, and report pass or fail per check. Until then, `sheath validate`, a real
-`sheath run` and `sheath lock --check` are the loop.
+## 12. Testing a profile: sheath test
+
+A test case is a task with deterministic checks on what the run produced. `sheath test` runs
+each case with the profile, the real model and the real tools, and reports pass or fail per
+check. A pass or a fail means the same thing every time: no model grades the answer.
+
+**Running tests runs the profile for real.** Its Python tools are imported, its MCP servers
+started, and its tools' side effects happen: a tool that sends mail sends it. Every case calls
+the model, so it costs money. Point side-effecting tools at test systems while testing, through
+the profile's `{ env = "NAME" }` references, so the same profile reaches the test system or the
+real one depending on the environment:
+
+```toml
+[mcp.crm]
+command = "uvx"
+args = ["example-crm-mcp"]
+env = { CRM_URL = { env = "CRM_URL" }, CRM_TOKEN = { env = "CRM_TOKEN" } }
+```
+
+```bash
+CRM_URL=https://crm-test.example.com CRM_TOKEN=... sheath test my-agent
+```
+
+The lock records the variable's name, not its value, so this is not drift. A tool in `tools/`
+can read its own variable the same way.
+
+### A test case
+
+A case is one file, `tests/<name>.toml`; the case's name is the file name without `.toml`. The
+example profile has two, [`tests/revenue-change.toml`](../examples/profiles/csv-analyst/tests/revenue-change.toml)
+and [`tests/top-region.toml`](../examples/profiles/csv-analyst/tests/top-region.toml):
+
+```toml
+# Q2 total = 312 + 188 + 300 = 800; Q3 total = 342 + 176 + 382 = 900.
+# percent_change(800, 900) = +12.50%.
+task = "What is the percent change in total revenue from Q2 to Q3?"
+inputs = ["fixtures/sales.csv"]
+timeout_s = 300
+
+[[check]]
+answer_contains = "12.5"
+
+[[check]]
+tool_called = "run_python"
+```
+
+- `task` (required) is what the agent is asked.
+- `inputs` lists files or folders in the profile folder to stage for the run (default none). A
+  file is staged read-only with `add_input` at `inputs/<id>/<name>`, and the task gets a line
+  naming it: `Input files: inputs/sales.csv/sales.csv (handle h1).` A folder is staged with
+  `add_input_tree` at `inputs/<id>/`, and links inside it are skipped. The id is the file or
+  folder name; a name already taken gets `-2`, `-3`, ...
+- `timeout_s` (default 600) is how long the model run may take. It bounds the run only, not
+  building the agent, starting MCP servers or staging the inputs. A tool call already running
+  when the time is up (a `run_python` call, say) can run past `timeout_s`, until its own limit
+  (`[sandbox] timeout_s` for `run_python`).
+- Each `[[check]]` table holds exactly one check. A case needs at least one.
+
+The checks:
+
+| Check | Passes when |
+|---|---|
+| `answer_contains = "12.5"` | The final answer contains the text (case-sensitive). |
+| `answer_not_contains = "I estimate"` | The final answer does not contain the text. |
+| `answer_matches = '(?i)\beast\b'` | The Python regular expression matches somewhere in the answer (`re.search`). |
+| `tool_called = "run_python"` | The top agent or any sub-agent role called the tool. The report names which. |
+| `tool_not_called = "fetch_url"` | No agent called the tool. A failure names the agent that did. |
+| `file_exists = "outputs/report.csv"` | The path exists in the run's workspace after the run. |
+| `handle_kind = "dataframe"` | The run produced at least one handle of this kind: `json`, `text`, `dataframe` or `binary`. Staged inputs do not count. |
+
+A tool is named as the model sees it, as in the report's `tools:` line. The final answer is
+the text after the run's last tool result (`Result.final_text`). Write single-quoted TOML
+strings for regular expressions, so a backslash stays a backslash.
+
+The rules, checked when the cases load, before any case runs:
+
+- Unknown keys and unknown check kinds are errors, and each error names the file, the key and
+  the fix, as in `sheath.toml`.
+- An input must stay inside the profile folder, and a `file_exists` path inside the workspace:
+  an absolute path or a `..` segment is an error. An input that is a link resolving outside the
+  folder is an error too. (A `file_exists` path that a link carries out of the workspace fails
+  its check at run time, and what it points to is not looked at.)
+- An input that does not exist, and a regular expression that does not compile, are errors.
+- A case has no `[behaviors]`, model or instructions of its own. It tests the profile as it is;
+  to compare models, use `--model`.
+
+`sheath schema --test` prints the JSON Schema for case files.
+
+**Make the expected answer exact, and say where it came from.** Put a small fixture in the
+profile, compute the answer from it by hand or with a script, and write the computation in a
+comment in the case, as the example does. Check the figure, not the wording around it:
+`answer_contains = "12.5"` passes for `12.5%` and for `+12.50%`.
+
+Test cases and fixtures are not part of the agent: the lock does not record them, so adding or
+editing one is not drift. Only files under `tools/` are digested, so keep fixtures out of
+`tools/`.
+
+### Running the cases
+
+```bash
+sheath test my-agent                       # every case, one at a time
+sheath test my-agent revenue-change        # only the cases named
+sheath test my-agent -j 4                  # up to 4 cases at once
+sheath test my-agent --model gpt-5-mini    # the top agent on another model
+sheath test my-agent --json                # one JSON document on stdout
+sheath test my-agent -v --root work        # live tool status on stderr; workspaces under work/
+```
+
+Each case runs in a conversation of its own. A case that fails, times out or raises does not
+stop the others. It needs what `sheath run` needs (section 1): the model's key, and a
+container runtime unless the profile or `SHEATH_SANDBOX_BACKEND=local` selects the local tier.
+
+The exit code:
+
+- **0**: every case passed.
+- **1**: a check failed. Also 1, before any case runs, when the profile or a case file has
+  errors, a named case does not exist, the profile has no cases, or a flag is invalid (`-j 0`).
+- **2**: a run error in any case (the model call failed, the run timed out, building the agent
+  raised). 2 wins over 1.
+
+The text report has a summary line, then for each case `PASS`, `FAIL` or `ERROR`, each check
+with its result, the final answer, the tools used, the lock check's notices (`lock:`), and the
+kept workspace. Here the first case is from a real run of the example with the local sandbox
+(so the lock check reports the backend), and the second shows a wrong answer:
+
+```text
+$ SHEATH_SANDBOX_BACKEND=local sheath test csv-analyst --root work
+sheath test csv-analyst: 2 cases, 1 passed, 1 failed, 0 errors
+
+PASS revenue-change (28.9s)
+  pass answer_contains "12.5": the answer contains "12.5".
+  pass tool_called "run_python": tool "run_python" was called by the top agent.
+  answer: **+12.50%** — total revenue increased from **800 in Q2** to **900 in Q3**.
+
+          Summed `revenue` for each `quarter` across all regions; calculated `(900 − 800) / 800 × 100`.
+
+          Checked all 6 rows: no missing, duplicate, or unparseable values; no rows dropped.
+  tools: todos_add, list_files, run_python (x4), todos_complete (x2), percent_change
+  lock: sheath: this run differs from csv-analyst/sheath.lock
+          ! security: sandbox.backend container -> local (SHEATH_SANDBOX_BACKEND)
+        To accept these changes: sheath lock csv-analyst
+  workspace: /home/me/work/test-revenue-change-088b45e5
+
+FAIL top-region (23.2s)
+  FAIL answer_matches "(?i)\\beast\\b": looked for a match of "(?i)\\beast\\b" in the answer; none found. Answer: "North, with 342."
+  FAIL answer_contains "382": looked for "382" in the answer; it is not there. Answer: "North, with 342."
+  pass tool_called "run_python": tool "run_python" was called by the top agent.
+  answer: North, with 342.
+  tools: run_python
+  lock: sheath: this run differs from csv-analyst/sheath.lock
+          ! security: sandbox.backend container -> local (SHEATH_SANDBOX_BACKEND)
+        To accept these changes: sheath lock csv-analyst
+  workspace: /home/me/work/test-top-region-ced77e12
+```
+
+**The workspace is kept**, with every script, handle and file of the run, so you can see why a
+check failed. Without `--root`, each case's workspace is a fresh
+`./.sheath/sessions/test-<case>-XXXXXXXX` under the current directory; delete old ones with
+`rm -rf .sheath/sessions`.
+
+**`--json`** is for a coding agent or CI. stdout holds exactly one JSON document, whatever
+happens; notices and error lines go to stderr. A run gives the report: `profile`,
+`model_override`, `exit_code`, and `cases`, each with `name`, `passed`, `checks` (`kind`,
+`value`, `passed`, `detail`), `final_text`, `tools_used` (`[agent, tool]` pairs; agent `null`
+is the top agent), `drift` (the lock notices, or `null`), `workspace`, `error` and `seconds`.
+When the cases cannot run (a case file with errors, an unknown case, no cases), it gives
+`{"profile": ..., "errors": [...], "exit_code": 1}`; each error has `file`, `key`, `message`
+and `fix` when it came from a file, or `message` alone.
+
+**`--model NAME`** runs the top agent on another model, to compare models on the same cases.
+It covers the top agent only: roles in `agents/` and spawned agents keep the model they have.
+The report says `model overridden: NAME`, and the lock check reports the changed model as drift,
+which is expected here.
+
+**Drift.** A `lock:` block in a case's report holds what the lock check said about the run: a
+drift report means the profile no longer matches its `sheath.lock` (read it as in section 11),
+`no sheath.lock in ...` that it has none, and `not locked: ...` what a host added in Python.
+Drift never fails a case and never changes the exit code, even in a host that escalates
+`SheathDriftWarning` to an error: `sheath test` reports it, and does not raise it.
+
+### The loop
+
+The loop for a person or a coding agent editing a profile:
+
+1. Edit a file.
+2. `sheath validate my-agent` until it prints `ok`.
+3. `sheath test my-agent`. Read the report: each failed check, the answer, the tools used, and
+   the kept workspace.
+4. Iterate until every case passes. When the agent's answer was right and the check was wrong,
+   fix the check and say so; never loosen a check just to make it pass.
+5. `sheath lock --diff my-agent` for the person who owns the profile to review, with every `!`
+   line from `sheath lock --check my-agent` (section 11).
+6. `sheath lock my-agent`, and commit the new lock with the edit and its test cases.
+
+### From Python
+
+```python
+from sheath import test_profile
+
+report = test_profile("my-agent")        # every case; test_profile(path, ["name"]) for some
+print(report.format())                   # the text report
+assert report.cases and report.exit_code == 0, report.format()
+```
+
+`test_profile(path, cases=None, *, model=None, jobs=1, root_dir=None, on_status=None,
+**kwargs)` takes a folder or a loaded `Profile`, and returns a `ProfileTestReport`:
+`.cases` (each a `CaseResult`), `.exit_code` (0, 1 or 2, as the CLI's for cases that ran),
+`.format()` (the text report) and `.to_json()` (the `--json` report as data). A profile with no
+cases gives an empty `.cases` and exit code 0, so check `report.cases` too. `atest_profile` is
+its async twin. Other keywords are `Sheath.from_profile` keywords (section 8), so a host can
+pass `on_publish=` or its own middleware. `model=` combined with a host `client=`, `config=`
+or `subagents=` raises `ValueError`, since those decide the model themselves. A profile or case
+file with errors raises `ProfileError`, before any case runs.
+
+pytest does not collect `test_profile` or `atest_profile` when a test module imports them, so
+the code above can sit in a host's own test suite.
+
+### In CI
+
+Run the static lock check on every change; it needs no secrets, starts nothing and costs
+nothing:
+
+```bash
+sheath lock --check --static my-agent
+```
+
+Run `sheath test` where the model key and the MCP servers (with their `{ env }` variables) are
+available, and where spending on the model is acceptable: on a schedule, before a release, or
+on changes to the profile. Its exit code fails the job; `--json` gives a report the job can
+keep, and the kept workspaces show what each case did.
+
+```bash
+sheath test my-agent --json > sheath-test.json
+```
