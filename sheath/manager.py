@@ -165,7 +165,7 @@ class SessionManager:
             check.attach(conv, scope, _given(
                 tools=tools, agent_instructions=agent_instructions, agent_kwargs=agent_kwargs,
                 subagents=subagents, spawn=spawn, behaviors=behaviors,
-                prompt_overrides=prompt_overrides))
+                prompt_overrides=prompt_overrides, on_publish=on_publish))
         self._store.put(conv_id, conv)
         return conv
 

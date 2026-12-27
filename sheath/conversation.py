@@ -124,6 +124,9 @@ class Conversation:
             if self._closed:   # e.g. queued behind aclose(): the workspace is gone
                 return Result(final_text="", handles={}, files=[],
                               session_dir=self.session.root, error=f"RuntimeError: {_CLOSED}")
+            # Raised from the turn that deferred it, or never: a turn cut short (cancelled,
+            # or raised by the top agent's drift) leaves nothing for the next one.
+            self._deferred_errors.clear()
             answer, error = "", None
             try:
                 response = await self.agent.run(question, session=self.agent_session)
@@ -163,6 +166,7 @@ class Conversation:
         async with self._lock:
             if self._closed:
                 raise RuntimeError(_CLOSED)
+            self._deferred_errors.clear()   # as in aask: only this turn's are raised
             self.last_activity = time.monotonic()
             try:
                 async with aclosing(agui.agui_event_stream(

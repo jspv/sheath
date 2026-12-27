@@ -57,7 +57,8 @@ _OVERRIDES = " (overrides the locked value)"
 _LOCKED_AGENT_KWARGS = ("max_output_tokens", "max_context_window_tokens")
 _LOCKED_OPTIONS = ("store",)
 # The from_profile keywords named in "not locked", in this order (agent_kwargs' entries go
-# after subagents). on_status and on_publish are never named: they change nothing sent.
+# after subagents). on_status is never named: it changes nothing sent; nor is on_publish,
+# unless an agent selects the deliver bundle, which it switches on (its tools and text).
 _NAMED_BEFORE = ("tools", "subagents")
 _NAMED_AFTER = ("subagent_middleware", "client", "client_factory", "config", "bundles",
                 "agent_instructions", "behaviors", "prompt_overrides", "spawn")
@@ -67,6 +68,8 @@ _REPLACES_INSTRUCTIONS = frozenset({"agent_instructions", "behaviors", "prompt_o
                                     "spawn", "bundles", "config", "subagents"})
 _REPLACES_BUILTINS = _REPLACES_INSTRUCTIONS - {"agent_instructions"}
 _REPLACES_ROLES = frozenset({"bundles", "config", "spawn"})
+_DELIVER = "deliver"
+_ON_PUBLISH = "on_publish (enables the deliver bundle)"
 # What a role's task fails with when its drift was escalated: no report text, since a task's
 # error reaches the model that delegated it.
 ROLE_STOPPED = "sub-agent stopped: profile drift (see the lock report)"
@@ -79,10 +82,11 @@ def is_lock_notice(event: StatusEvent) -> bool:
         (DRIFT_HEADER, _NO_LOCK, _NOT_LOCKED, FAILED))
 
 
-def host_additions(host: Mapping[str, Any]) -> tuple[str, ...]:
+def host_additions(host: Mapping[str, Any], *, deliver: bool = False) -> tuple[str, ...]:
     """The names for the ``not locked`` line of the ``from_profile`` keywords in ``host``
     (those the host supplied): ``agent_kwargs`` by its keys, ``default_options`` by each of
-    its own, and each one that replaces a locked value marked so."""
+    its own, and each one that replaces a locked value marked so. ``on_publish`` is named
+    only when ``deliver`` (an agent selects the deliver bundle, which it switches on)."""
     names = [k for k in _NAMED_BEFORE if k in host]
     for key, value in (host.get("agent_kwargs") or {}).items():
         if key == "default_options" and isinstance(value, Mapping) and value:
@@ -91,6 +95,8 @@ def host_additions(host: Mapping[str, Any]) -> tuple[str, ...]:
         else:
             names.append(key + (_OVERRIDES if key in _LOCKED_AGENT_KWARGS else ""))
     names += [k for k in _NAMED_AFTER if k in host]
+    if deliver and "on_publish" in host:
+        names.append(_ON_PUBLISH)
     return tuple(names)
 
 
@@ -126,13 +132,19 @@ class LockCheck:
     def __init__(self, profile: Any, folder: str, host: Mapping[str, Any]) -> None:
         self.profile = profile
         self.folder = folder
-        self.not_locked = host_additions(host)
+        self.delivering = _delivering(profile)
+        self.not_locked = host_additions(host, deliver=bool(self.delivering))
         self.tools_replaced = "tools" in host
         self.roles_replaced = "subagents" in host
         self.replaced = frozenset(host) & _REPLACES_INSTRUCTIONS
+        self.publishing = "on_publish" in host
+        # A ready client, or a factory, the host gave may run another model than the
+        # profile's [model]: the model snapshot is not compared then.
+        self.client_given = bool({"client", "client_factory"} & set(host))
         self.locked: Lock | None = None
         self.static: Lock | None = None
         self.static_drift: tuple[Any, ...] = ()
+        self.static_context: tuple[str, ...] = ()
         self._notice: str | None = None       # given once, on the first conversation
         self._first = True                    # the first report of this Sheath is not given
         self._flags = threading.Lock()
@@ -147,7 +159,8 @@ class LockCheck:
                                 "to pin this profile")
                 return
             static = capture_static(profile)
-            self.static_drift = compare(_static_view(locked), _static_view(static)).drifts
+            found = compare(_static_view(locked), _static_view(static))
+            self.static_drift, self.static_context = found.drifts, found.context
             self.locked, self.static = locked, static
         except Exception as e:  # noqa: BLE001 - the check never breaks the build
             self._fail(e)
@@ -210,7 +223,7 @@ class LockCheck:
             roles = "subagents" not in call and not self.roles_replaced
             built = (getattr(conv.agent, "default_options", None) or {}).get("tools") or []
             state = _ConversationCheck(self, conv, scope, roles_checked=roles, call=call,
-                                       built_ids={id(t) for t in built})
+                                       built=list(built))
             _add_middleware(conv.agent, _FirstRequest(state, ""))
             _add_middleware(conv.agent, _RunTools(state))
             if roles and self.locked is not None:
@@ -231,6 +244,22 @@ class LockCheck:
         with self._flags:
             first, self._first = self._first, False
             return first
+
+
+def _delivering(profile: Any) -> frozenset[str]:
+    """The paths of the agents whose bundles select ``deliver`` (``""``: the top agent)."""
+    from .bundles import selected_bundles
+
+    def selects(bundles: tuple[str, ...]) -> bool:
+        try:
+            return _DELIVER in selected_bundles(bundles)
+        except ValueError:      # an unknown bundle: building the agent says so
+            return False
+
+    out = {""} if selects(profile.bundles) else set()
+    out.update(name for name, role in profile.subagents.items()
+               if selects(role.bundles or profile.bundles))
+    return frozenset(out)
 
 
 def _add_middleware(agent: Any, middleware: Any) -> None:
@@ -265,9 +294,15 @@ class _FirstRequest(ChatMiddleware):
     def __init__(self, state: _ConversationCheck, path: str) -> None:
         self._state, self._path = state, path
         self._seen = False
-        self._stopped = False     # a role whose escalated drift stopped it: it stays stopped
+        # An agent whose escalated drift stopped it stays stopped for the conversation: the
+        # top agent's warning (raised again), or True for a role.
+        self._stopped: SheathDriftWarning | bool = False
 
     async def process(self, context: Any, call_next: Any) -> None:
+        if isinstance(self._stopped, SheathDriftWarning):
+            # A later request of the conversation (another ask, a follow-up AG-UI message):
+            # its drifted request is never sent.
+            raise SheathDriftWarning(*self._stopped.args)
         if self._stopped:
             # A later task on it, or a continued one: its drifted request is never sent.
             raise _RoleStopped(ROLE_STOPPED)
@@ -277,7 +312,11 @@ class _FirstRequest(ChatMiddleware):
         self._seen = True
         if self._path == "":
             self._state.requested = True
-            self._state.request(self._path, context)
+            try:
+                self._state.request(self._path, context)
+            except SheathDriftWarning as e:
+                self._stopped = e
+                raise
         else:
             try:
                 self._state.request(self._path, context)
@@ -296,14 +335,20 @@ class _ConversationCheck:
     """The check of one conversation."""
 
     def __init__(self, check: LockCheck, conv: Any, scope: _Scope, *, roles_checked: bool,
-                 call: Mapping[str, Any], built_ids: set[int]) -> None:
+                 call: Mapping[str, Any], built: list[Any]) -> None:
         self.check, self.session, self.scope = check, conv.session, scope
         self._deferred: list[BaseException] = conv._deferred_errors
         self.roles_checked = roles_checked
-        self.call_names = host_additions(call)
+        self.call_names = host_additions(call, deliver=bool(check.delivering))
         self.replaced = check.replaced | (frozenset(call) & _REPLACES_INSTRUCTIONS)
-        self._built_ids = built_ids
-        self._run_ids: set[int] = set()
+        # on_publish switches the deliver bundle on for the agents that select it
+        self.delivering = (check.delivering if check.publishing or "on_publish" in call
+                           else frozenset())
+        # Held by reference (id -> tool), so an id here stays that object's for the
+        # conversation and can never be reused by another tool.
+        self._built = {id(t): t for t in built}
+        self._built_ids = set(self._built)
+        self._run_tools: dict[int, Any] = {}
         self.requested = False         # the top agent's first request has been seen
         self._responded = False
 
@@ -318,7 +363,7 @@ class _ConversationCheck:
                 continue
             for tool in group if isinstance(group, (list, tuple)) else [group]:
                 if id(tool) not in self._built_ids:
-                    self._run_ids.add(id(tool))
+                    self._run_tools[id(tool)] = tool
 
     # -- channels -------------------------------------------------------------------------------
     def emit(self, message: str) -> None:
@@ -326,30 +371,59 @@ class _ConversationCheck:
 
     def give(self, report: DriftReport) -> None:
         """Report ``report``: a status event, then (with drift) the warning, which a host may
-        have made an error: it is raised out of the run."""
-        text = report.format(self.check.folder).rstrip("\n")
-        if not text:
-            return
-        self.emit(text)
-        if report.has_drift:
-            warnings.warn(text, SheathDriftWarning, stacklevel=2)
+        have made an error: it is raised out of the run. Nothing else raises: a report that
+        cannot be given becomes the check-failure line."""
+        try:
+            text = report.format(self.check.folder).rstrip("\n")
+            if not text:
+                return
+            self.emit(text)
+            if report.has_drift:
+                warnings.warn(text, SheathDriftWarning, stacklevel=2)
+        except SheathDriftWarning:
+            raise
+        except Exception as e:  # noqa: BLE001 - the check never breaks the run
+            self.fail(e)
+
+    def fail(self, error: BaseException) -> None:
+        """The one-line check failure, given as a status event (which itself never raises)."""
+        try:
+            self.emit(_failure(error))
+        except Exception:  # noqa: BLE001
+            pass
 
     # -- the first request ----------------------------------------------------------------------
     def request(self, path: str, context: Any) -> None:
+        check = self.check
         try:
+            if path == "":
+                notice = check.take_notice()
+                if notice is not None:
+                    self.emit(notice)
             report = self._request_report(path, context)
         except Exception as e:  # noqa: BLE001 - the check never breaks the run
-            self.emit(_failure(e))
-            return
+            self.fail(e)
+            # The static drift does not depend on this capture: the conversation still
+            # gets it (the top agent's report holds it).
+            report = self._static_report() if path == "" else None
         if report is not None:
             self.give(report)
 
+    def _not_locked(self) -> tuple[str, ...]:
+        """The top agent's ``not locked`` names: the Sheath's (in its first report only) and
+        this conversation's own."""
+        sheath_level = self.check.not_locked if self.check.take_first() else ()
+        return tuple(dict.fromkeys((*sheath_level, *self.call_names)))
+
+    def _static_report(self) -> DriftReport | None:
+        if self.check.locked is None or self.check.static is None:
+            return None
+        return DriftReport(drifts=tuple(self.check.static_drift),
+                           context=self.check.static_context, not_checked=(),
+                           not_locked=self._not_locked())
+
     def _request_report(self, path: str, context: Any) -> DriftReport | None:
         check = self.check
-        if path == "":
-            notice = check.take_notice()
-            if notice is not None:
-                self.emit(notice)
         locked, static = check.locked, check.static
         if locked is None or static is None:
             return None
@@ -358,14 +432,26 @@ class _ConversationCheck:
             return None    # a role added or removed: the static report says so
         current_agent = self._capture(path, context, statics[path])
         old_agent = next(a for a in locked.agents if a.path == path)
+        if path in self.delivering:
+            # on_publish switched the deliver bundle on: its tools are the host's.
+            def undelivered(agent: Any) -> Any:
+                return dataclasses.replace(agent, tools=tuple(
+                    t for t in agent.tools
+                    if not (t.source == "builtin" and t.name in _deliver_tools())))
+            old_agent, current_agent = undelivered(old_agent), undelivered(current_agent)
         if path == "" and check.tools_replaced:
             old_agent = dataclasses.replace(
                 old_agent, tools=tuple(t for t in old_agent.tools if t.source == "builtin"))
         # What a host value replaced is the host's, not drift: leave it out of both sides.
         replaced = self.replaced if path == "" else self.replaced & _REPLACES_ROLES
+        # The host's agent_instructions are sent in place of the profile's file, whose edits
+        # are then not drift either.
+        own_text = not (path == "" and "agent_instructions" in replaced)
         if replaced:
-            old_agent = dataclasses.replace(old_agent, instructions=None)
-            current_agent = dataclasses.replace(current_agent, instructions=None)
+            def unsent(agent: Any) -> Any:
+                return dataclasses.replace(agent, instructions=None, agent_instructions=(
+                    agent.agent_instructions if own_text else None))
+            old_agent, current_agent = unsent(old_agent), unsent(current_agent)
         if replaced & (_REPLACES_BUILTINS if path == "" else _REPLACES_ROLES):
             def own(agent: Any) -> Any:
                 return dataclasses.replace(agent, tools=tuple(
@@ -381,10 +467,14 @@ class _ConversationCheck:
             # What the host's values left out is still compared where it comes from the
             # profile alone, as ``--static`` does: its own instructions, its instruction
             # fragments and its built-in tools as the profile's overrides describe them.
-            locked_agent = next(a for a in locked.agents if a.path == path)
+            locked_agent, static_agent = (next(a for a in locked.agents if a.path == path),
+                                          statics[path])
+            if not own_text:
+                locked_agent = dataclasses.replace(locked_agent, agent_instructions=None)
+                static_agent = dataclasses.replace(static_agent, agent_instructions=None)
             by_files = compare(
                 dataclasses.replace(_static_view(locked), agents=(locked_agent,)),
-                dataclasses.replace(_static_view(static), agents=(statics[path],)),
+                dataclasses.replace(_static_view(static), agents=(static_agent,)),
                 static=True)
             drifts = tuple(dict.fromkeys(
                 (*drifts, *(d for d in by_files.drifts if d.where.startswith("agents[")))))
@@ -392,8 +482,7 @@ class _ConversationCheck:
         if path == "":
             # The static drift in every conversation's report: each one runs on it.
             drifts = tuple(check.static_drift) + drifts
-            sheath_level = check.not_locked if check.take_first() else ()
-            not_locked = tuple(dict.fromkeys((*sheath_level, *self.call_names)))
+            not_locked = self._not_locked()
         return DriftReport(drifts=drifts, context=found.context, not_checked=(),
                            not_locked=not_locked)
 
@@ -413,6 +502,14 @@ class _ConversationCheck:
         notice = instruction(self.session.input_trees, overrides)
         if notice:
             sent = dataclasses.replace(sent, instructions=_without(sent.instructions, notice))
+        if path in self.delivering:
+            # The deliver bundle's text, switched on by the host's on_publish.
+            from .prompts import render
+
+            deliver = render("bundle.deliver", overrides)
+            if deliver:
+                sent = dataclasses.replace(sent,
+                                           instructions=_without(sent.instructions, deliver))
         return _agent_lock(static_agent, sent, _roots(self.session.root))
 
     def _external(self) -> Callable[[Any], bool]:
@@ -425,7 +522,7 @@ class _ConversationCheck:
 
         mcp_ids = {id(f) for tool in getattr(self.session, "_mcp_connected", [])
                    for f in _every_mcp_function(tool, list(tool.functions))}
-        run_ids = self._run_ids    # given to this run, not built into the agent
+        run_ids = set(self._run_tools)    # given to this run, not built into the agent
 
         def external(tool: Any) -> bool:
             return hasattr(tool, "sheath_origin") or id(tool) in mcp_ids or id(tool) in run_ids
@@ -491,7 +588,7 @@ class _ConversationCheck:
 
     def _snapshot_report(self, model: str) -> DriftReport | None:
         locked, static = self.check.locked, self.check.static
-        if locked is None or static is None:
+        if locked is None or static is None or self.check.client_given:
             return None
         name = self.check.profile.model.name
         snapshot = locked.snapshots.get(name)
@@ -503,6 +600,12 @@ class _ConversationCheck:
         drifts = tuple(d for d in found.drifts if d.where.startswith("snapshots."))
         return DriftReport(drifts=drifts, context=found.context, not_checked=(),
                            not_locked=())
+
+
+def _deliver_tools() -> tuple[str, ...]:
+    from .bundles import BUNDLE_TOOL_NAMES
+
+    return tuple(BUNDLE_TOOL_NAMES[_DELIVER])
 
 
 def _without(instructions: str, notice: str) -> str:
