@@ -56,6 +56,8 @@ class Conversation:
                       agent_kwargs: dict[str, Any] | None = None,
                       subagents: Any | None = None,
                       spawn: Any | None = None,
+                      behaviors: Any | None = None,
+                      prompt_overrides: Any | None = None,
                       client_factory: Any | None = None,
                       subagent_middleware: Any | None = None) -> "Conversation":
         """Open the workspace, build the agent once, start a MAF conversation thread.
@@ -63,7 +65,7 @@ class Conversation:
         ``agent_instructions`` (the host's domain system prompt) is appended after sheath's
         operating manual by MAF: ``<core + bundle instructions>\\n\\n<agent_instructions>``.
         ``agent_kwargs`` are forwarded to ``Session.create_agent``; ``subagents``, ``spawn``,
-        ``client_factory`` and ``subagent_middleware`` likewise, and win over the same keys in
+        ``behaviors``, ``prompt_overrides``, ``client_factory`` and ``subagent_middleware`` likewise, and win over the same keys in
         ``agent_kwargs`` when given.
         """
         extra = dict(agent_kwargs or {})
@@ -71,6 +73,10 @@ class Conversation:
             extra["subagents"] = subagents
         if spawn is not None:
             extra["spawn"] = spawn
+        if behaviors is not None:
+            extra["behaviors"] = behaviors
+        if prompt_overrides is not None:
+            extra["prompt_overrides"] = prompt_overrides
         if client_factory is not None:
             extra["client_factory"] = client_factory
         if subagent_middleware is not None:

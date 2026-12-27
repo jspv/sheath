@@ -8,7 +8,21 @@ Last reviewed: 2026-12-26 (against agent-framework-core 1.29.0).
 
 ## In progress
 
-Nothing currently.
+### Agent profiles
+Design: [`2026-12-26-agent-profiles-design.md`](superpowers/specs/2026-12-26-agent-profiles-design.md).
+Plan for piece 1: [`2026-12-26-prompt-fragments-and-behaviors.md`](superpowers/plans/2026-12-26-prompt-fragments-and-behaviors.md).
+Plan for piece 2: [`2026-12-26-profile-folder-loader-cli.md`](superpowers/plans/2026-12-26-profile-folder-loader-cli.md).
+- **Piece 1, prompt fragments and behaviors: delivered on `feat/prompt-fragments-behaviors`**
+  (named instruction fragments with overrides; opt-in plan, todos and verify).
+- **Piece 2, the profile folder: delivered on `feat/profiles`** (`load_profile`,
+  `Sheath.from_profile`, `sheath init` / `validate` / `run` / `schema`, the JSON Schema, the
+  customization guide `docs/customizing.md` and the `examples/profiles/csv-analyst/` example).
+  Known gaps: an optional limit cannot be set back to unbounded from TOML; some values sheath
+  refuses only when it builds the agent (for example `subagent_max_concurrent = 0` with roles)
+  pass `validate` and fail at `sheath run`, which prints them as `error:` lines.
+- Piece 3, the lock (`sheath lock`): next.
+- Piece 4, profile tests (`sheath test`) and the coding-agent guide's test loop: next. The
+  guide's session-migration and hazards sections shipped with piece 2.
 
 ## Delivered
 

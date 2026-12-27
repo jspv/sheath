@@ -97,6 +97,8 @@ def test_client_factory_called_per_subagent_with_model(tmp_path):
 
 
 def test_default_factory_when_no_client_injected(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)   # env_file_path is passed only when ./.env exists
+    (tmp_path / ".env").write_text("")
     import agent_framework.openai as oa
 
     calls = []

@@ -235,3 +235,38 @@ def test_on_status_reaches_conversations_from_aopen(tmp_path):
     seen = [(e.tool, e.message) for e in events]
     assert seen.count(("noisy", "step A")) == 1
     assert seen.count(("noisy", "step B")) == 1
+
+
+def _fake_openai(monkeypatch) -> list[dict]:
+    import agent_framework.openai as oa
+
+    calls: list[dict] = []
+
+    def fake(**kw):
+        calls.append(kw)
+        return StubChatClient([text("ok")])
+
+    monkeypatch.setattr(oa, "OpenAIChatClient", fake)
+    return calls
+
+
+@pytest.mark.parametrize("with_dotenv", [False, True])
+def test_default_clients_pass_dotenv_only_when_it_exists(tmp_path, monkeypatch, with_dotenv):
+    monkeypatch.chdir(tmp_path)
+    if with_dotenv:
+        (tmp_path / ".env").write_text("")
+    calls = _fake_openai(monkeypatch)
+    h = Sheath(SheathConfig(model="m1"))
+    h._make_client()
+    h._subagent_client_factory()("m2")
+    extra = {"env_file_path": ".env"} if with_dotenv else {}
+    assert calls == [{"model": "m1", **extra}, {"model": "m2", **extra}]
+
+
+def test_default_client_builds_without_dotenv(tmp_path, monkeypatch):
+    """With the key exported and no ./.env, the real built-in client still builds."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-not-a-key")
+    h = Sheath(SheathConfig(model="m1"))
+    assert h._make_client() is not None
+    assert h._subagent_client_factory()("m2") is not None

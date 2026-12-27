@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import re
 from collections.abc import Callable, Mapping
@@ -17,9 +18,11 @@ from typing import Any
 from agent_framework import (AgentMiddleware, AgentResponse, FunctionMiddleware, Message,
                              ResponseStream)
 
+from sheath.behaviors import Behaviors
 from sheath.bundles import selected_bundles
 from sheath.config import SheathConfig
 from sheath.delegation import CURRENT_RUN, RunState, attach, detach
+from sheath.prompts import PromptOverrides
 from sheath.status import StatusEvent, bind_agent, report_progress, watch_refusals
 
 _NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
@@ -38,6 +41,8 @@ class SubagentSpec:
     can_spawn: bool = False                  # give it spawn_subagent (needs a SpawnPolicy)
     message_to: tuple[str, ...] = ()         # agents it may message besides its creator
     write_to: tuple[str, ...] = ()           # workspace paths it may write besides its folder
+    behaviors: Behaviors | None = None       # its own opt-in behaviors; none from its creator
+    prompt_overrides: PromptOverrides | None = None   # its own; none from its creator
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -142,6 +147,11 @@ def validate_subagents(
                 f"sub-agent {name!r}: message_to must be a tuple of agent names matching "
                 f"{_NAME_PATTERN}, got {spec.message_to!r}"
             )
+        if spec.behaviors is not None and not isinstance(spec.behaviors, Behaviors):
+            raise TypeError(f"sub-agent {name!r}: behaviors must be a Behaviors")
+        if spec.prompt_overrides is not None and not isinstance(spec.prompt_overrides,
+                                                                PromptOverrides):
+            raise TypeError(f"sub-agent {name!r}: prompt_overrides must be a PromptOverrides")
         if spec.max_round_trips is not None and spec.max_round_trips < 1:
             raise ValueError(
                 f"sub-agent {name!r}: max_round_trips must be >= 1, got {spec.max_round_trips}"
@@ -203,14 +213,52 @@ class _ToolActivity(FunctionMiddleware):
         report_progress(f"failed: {refused[-1]}" if refused else "done", tool=name)
 
 
+# Set on the copies of the messages a session-less loop pass carries forward (see
+# ``_mark_carried``). Private, so it is never serialized to the model.
+_CARRIED = "_sheath_loop_carried"
+
+
+def _mark_carried(messages: list[Message]) -> list[Message]:
+    """Copies of ``messages`` whose contents are marked as carried forward by the loop.
+
+    Without a session the loop re-sends the history it is given, and on a streaming run it
+    yields each message it sends as an update. The mark lets ``_DropLoopNudges`` tell those
+    re-sent messages from new output; copies, so the caller's and the response's own messages
+    are not touched. A message already marked is reused.
+    """
+    out = []
+    for message in messages:
+        if message.contents and all(getattr(c, _CARRIED, False) for c in message.contents):
+            out.append(message)
+            continue
+        twin = copy.copy(message)
+        twin.contents = []
+        for content in message.contents:
+            content = copy.copy(content)
+            setattr(content, _CARRIED, True)
+            twin.contents.append(content)
+        out.append(twin)
+    return out
+
+
+def _is_loop_input(update: Any) -> bool:
+    """True for an update the loop yields for the input it sends the model: a nudge (always
+    ``role="user"``) or a message a session-less pass carries forward."""
+    if str(getattr(update, "role", "")) == "user":
+        return True
+    contents = getattr(update, "contents", None) or []
+    return bool(contents) and all(getattr(c, _CARRIED, False) for c in contents)
+
+
 class _DropLoopNudges(AgentMiddleware):
     """Keep the parent loop's nudges out of a streamed reply.
 
     Placed ahead of the loop middleware. On a streaming run the loop yields each nudge it sends
     the model as a ``role="user"`` update; a frontend would fold it into the assistant's text.
-    This skips those updates and returns the inner stream's own final response. The model's
-    text, including a premature "done" before it waits, is real output and stays. Non-streaming
-    runs pass through.
+    Without a session it also yields the history it carries into each re-run, which the client
+    has already streamed. This skips those updates and returns the inner stream's own final
+    response. The model's text, including a premature "done" before it waits, is real output
+    and stays. Non-streaming runs pass through.
     """
 
     async def process(self, context: Any, call_next: Callable[[], Any]) -> None:
@@ -222,7 +270,7 @@ class _DropLoopNudges(AgentMiddleware):
         async def updates() -> Any:
             try:
                 async for update in inner:
-                    if str(getattr(update, "role", "")) == "user":
+                    if _is_loop_input(update):
                         continue
                     yield update
             except BaseException:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
 import os
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -14,10 +15,14 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Callable
 from .config import SheathConfig
 from .publish import OnPublish
 from .status import StatusEvent
+from .behaviors import Behaviors
+from .prompts import PromptOverrides
+from .session import check_behavior_types
 from .subagents import SpawnPolicy, SubagentSpec
 
 if TYPE_CHECKING:
     from .conversation import Conversation
+    from .profiles import Profile
 
 _StatusSink = Callable[[StatusEvent], None]
 
@@ -66,6 +71,28 @@ def _dotenv_value(name: str) -> str | None:
     return dotenv_values(".env").get(name)
 
 
+def _default_openai_client(model: str) -> Any:
+    """The built-in OpenAI client for ``model``. It reads ``./.env`` when that file exists
+    (``OpenAIChatClient`` raises for a missing file it is given); otherwise only the
+    environment."""
+    from agent_framework.openai import OpenAIChatClient
+
+    if Path(".env").is_file():
+        return OpenAIChatClient(model=model, env_file_path=".env")
+    return OpenAIChatClient(model=model)
+
+
+def _merge_agent_kwargs(base: Mapping[str, Any], override: Mapping[str, Any] | None
+                        ) -> dict[str, Any]:
+    """``override`` wins key by key; ``default_options`` merge one level down."""
+    merged = {**base, **(override or {})}
+    options = {**(base.get("default_options") or {}),
+               **((override or {}).get("default_options") or {})}
+    if options:
+        merged["default_options"] = options
+    return merged
+
+
 class Sheath:
     """Reusable sheath: builds a Session per run via the composable create_agent path."""
 
@@ -78,8 +105,11 @@ class Sheath:
                  agent_kwargs: dict[str, Any] | None = None,
                  subagents: Mapping[str, SubagentSpec] | None = None,
                  spawn: SpawnPolicy | None = None,
+                 behaviors: Behaviors | None = None,
+                 prompt_overrides: PromptOverrides | None = None,
                  client_factory: Callable[[str], Any] | None = None,
                  subagent_middleware: Callable[[str], Any] | None = None) -> None:
+        check_behavior_types(behaviors, prompt_overrides)
         cfg = config or SheathConfig()
         if cfg.search.api_key is None:
             key = os.environ.get("TAVILY_API_KEY") or _dotenv_value("TAVILY_API_KEY")
@@ -94,6 +124,8 @@ class Sheath:
         self._agent_kwargs = dict(agent_kwargs or {})
         self._subagents = None if subagents is None else dict(subagents)
         self._spawn = spawn
+        self._behaviors = behaviors
+        self._prompt_overrides = prompt_overrides
         self._client_factory = client_factory
         self._subagent_middleware = subagent_middleware
         self._client = client
@@ -105,8 +137,7 @@ class Sheath:
     def _make_client(self):
         if self._client is not None:
             return self._client
-        from agent_framework.openai import OpenAIChatClient
-        return OpenAIChatClient(model=self.config.model, env_file_path=".env")
+        return _default_openai_client(self.config.model)
 
     def _subagent_client_factory(self) -> Callable[[str], Any] | None:
         """The caller's factory; else, with no injected client, one building OpenAI clients."""
@@ -115,19 +146,53 @@ class Sheath:
         if self._client is not None:
             return None
 
-        def factory(model: str):
-            from agent_framework.openai import OpenAIChatClient
-            return OpenAIChatClient(model=model, env_file_path=".env")
-        return factory
+        return _default_openai_client
 
     def _merged_agent_kwargs(self, override: dict[str, Any] | None) -> dict[str, Any]:
         """Per-call ``agent_kwargs`` win key by key; ``default_options`` merge one level down."""
-        merged = {**self._agent_kwargs, **(override or {})}
-        options = {**(self._agent_kwargs.get("default_options") or {}),
-                   **((override or {}).get("default_options") or {})}
-        if options:
-            merged["default_options"] = options
-        return merged
+        return _merge_agent_kwargs(self._agent_kwargs, override)
+
+    @classmethod
+    def from_profile(cls, profile: Profile | str | os.PathLike, *,
+                     root_dir: str | os.PathLike | None = None, **kwargs: Any) -> Sheath:
+        """Build a Sheath from a profile folder (loaded with ``load_profile``) or a loaded
+        ``Profile``. This imports the tool and client-factory references the profile names.
+
+        ``root_dir`` sets ``config.root_dir``. Any ``Sheath(...)`` keyword in ``kwargs``
+        replaces the profile's value (the profile's is then never built), except
+        ``agent_kwargs``, which merges over the profile's key by key (``default_options`` one
+        level down). ``client_factory=`` without ``client=`` replaces only the factory (used
+        for sub-agents); the main client is still built from the profile's ``[model]``,
+        just as ``Sheath`` keeps the two apart. A keyword whose ``Sheath`` default is ``None``
+        (``client=None``, ``client_factory=None``, ``config=None``, ...) counts as not given:
+        ``None`` means "the default", and a profile's default is its own value. Raises
+        ``ProfileError`` for a profile that cannot be loaded or built.
+
+        Profile tools are trusted host code: every reference is imported in this process, and
+        any callable it names becomes a tool the model can call, running outside the sandbox.
+        Build only from profiles whose code you would run yourself.
+        """
+        unknown = sorted(set(kwargs) - _INIT_KEYWORDS)
+        if unknown:
+            raise TypeError(f"Sheath.from_profile() got unexpected keyword arguments: "
+                            f"{', '.join(unknown)}")
+        kwargs = {k: v for k, v in kwargs.items()
+                  if not (v is None and k in _NONE_DEFAULT_KEYWORDS)}
+        from .profile_build import _build
+        from .profiles import Profile, load_profile
+
+        if not isinstance(profile, Profile):
+            profile = load_profile(profile)
+        built = _build(profile, skip=frozenset(kwargs) - {"agent_kwargs"})
+        merged = {**built, **kwargs}
+        agent_kwargs = _merge_agent_kwargs(built.get("agent_kwargs") or {},
+                                           kwargs.get("agent_kwargs"))
+        if agent_kwargs or "agent_kwargs" in kwargs:
+            merged["agent_kwargs"] = agent_kwargs
+        if root_dir is not None:
+            merged["config"] = dataclasses.replace(merged.get("config") or SheathConfig(),
+                                                   root_dir=Path(root_dir))
+        return cls(**merged)
 
     def _sessions(self):
         if self._manager is None:
@@ -142,6 +207,8 @@ class Sheath:
                     agent_kwargs: dict[str, Any] | None = None,
                     subagents: Mapping[str, SubagentSpec] | None = None,
                     spawn: SpawnPolicy | None = None,
+                    behaviors: Behaviors | None = None,
+                    prompt_overrides: PromptOverrides | None = None,
                     keep: bool | None = None) -> Conversation:
         """Open (or resume) a persistent continuous Conversation by id.
 
@@ -150,15 +217,18 @@ class Sheath:
         one loop, the v1 contract for both AG-UI and the async terminal loop.
 
         ``agent_instructions``, ``on_publish``, ``agent_kwargs`` and ``subagents`` (``{}`` means
-        none) and ``spawn`` override the Sheath-level
+        none), ``spawn``, ``behaviors`` and ``prompt_overrides`` override the Sheath-level
         defaults for this conversation. ``keep`` overrides
         ``SheathConfig.keep_conversation_workspaces``: when true, closing the conversation (or its
         idle expiry) releases it but leaves its workspace directory on disk.
         """
+        check_behavior_types(behaviors, prompt_overrides)
         return await self._sessions().aopen(session_id, tools=tools,
                                             agent_instructions=agent_instructions,
                                             on_publish=on_publish, agent_kwargs=agent_kwargs,
-                                            subagents=subagents, spawn=spawn, keep=keep)
+                                            subagents=subagents, spawn=spawn,
+                                            behaviors=behaviors,
+                                            prompt_overrides=prompt_overrides, keep=keep)
 
     async def aclose_sessions(self) -> None:
         """Close every live continuous Conversation (host shutdown)."""
@@ -175,7 +245,9 @@ class Sheath:
                      agent_instructions: str | None = None,
                      agent_kwargs: dict[str, Any] | None = None,
                      subagents: Mapping[str, SubagentSpec] | None = None,
-                     spawn: SpawnPolicy | None = None) -> Result:
+                     spawn: SpawnPolicy | None = None,
+                     behaviors: Behaviors | None = None,
+                     prompt_overrides: PromptOverrides | None = None) -> Result:
         """Run one ephemeral one-shot: open a Conversation, ask, reap the workspace (unless ``keep``).
 
         The one-shot uses ``config.root_dir`` verbatim. With ``root_dir=None`` each call gets its own
@@ -186,6 +258,7 @@ class Sheath:
         """
         from .conversation import Conversation
 
+        check_behavior_types(behaviors, prompt_overrides)
         sink = on_status if on_status is not None else self._on_status
         conv = await Conversation.acreate(
             id="oneshot", config=self.config, client=self._make_client(),
@@ -197,6 +270,9 @@ class Sheath:
             agent_kwargs=self._merged_agent_kwargs(agent_kwargs),
             subagents=subagents if subagents is not None else self._subagents,
             spawn=spawn if spawn is not None else self._spawn,
+            behaviors=behaviors if behaviors is not None else self._behaviors,
+            prompt_overrides=(prompt_overrides if prompt_overrides is not None
+                              else self._prompt_overrides),
             client_factory=self._subagent_client_factory(),
             subagent_middleware=self._subagent_middleware)
         if sink is not None:
@@ -230,11 +306,21 @@ class Sheath:
               agent_instructions: str | None = None,
               agent_kwargs: dict[str, Any] | None = None,
               subagents: Mapping[str, SubagentSpec] | None = None,
-              spawn: SpawnPolicy | None = None) -> Result:
+              spawn: SpawnPolicy | None = None,
+              behaviors: Behaviors | None = None,
+              prompt_overrides: PromptOverrides | None = None) -> Result:
         return asyncio.run(self.asolve(problem, tools=tools, on_status=on_status, keep=keep,
                                        agent_instructions=agent_instructions,
                                        agent_kwargs=agent_kwargs, subagents=subagents,
-                                       spawn=spawn))
+                                       spawn=spawn, behaviors=behaviors,
+                                       prompt_overrides=prompt_overrides))
+
+
+_INIT_KEYWORDS = frozenset(inspect.signature(Sheath.__init__).parameters) - {"self"}
+# The keywords for which ``Sheath(...)`` reads ``None`` as "use the default".
+_NONE_DEFAULT_KEYWORDS = frozenset(
+    name for name, param in inspect.signature(Sheath.__init__).parameters.items()
+    if name != "self" and param.default is None)
 
 
 def solve(problem: str, *, tools: list | None = None,
@@ -243,10 +329,13 @@ def solve(problem: str, *, tools: list | None = None,
           agent_instructions: str | None = None,
           subagents: Mapping[str, SubagentSpec] | None = None,
           spawn: SpawnPolicy | None = None,
+          behaviors: Behaviors | None = None,
+          prompt_overrides: PromptOverrides | None = None,
           client_factory: Callable[[str], Any] | None = None,
           subagent_middleware: Callable[[str], Any] | None = None) -> Result:
     """One-shot convenience: build a Sheath and solve a single problem (ephemeral unless keep)."""
     return Sheath(config, client=client, tools=tools, on_status=on_status,
                   agent_instructions=agent_instructions,
-                  subagents=subagents, spawn=spawn, client_factory=client_factory,
+                  subagents=subagents, spawn=spawn, behaviors=behaviors,
+                  prompt_overrides=prompt_overrides, client_factory=client_factory,
                   subagent_middleware=subagent_middleware).solve(problem, keep=keep)

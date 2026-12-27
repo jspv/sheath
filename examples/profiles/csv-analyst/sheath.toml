@@ -1,0 +1,26 @@
+#:schema ./sheath.schema.json
+# An analyst for CSV files the user supplies. `sheath validate .` checks it;
+# `sheath run . "<task>"` runs it. Unknown keys are errors. Relative paths stay inside this folder.
+format = 1
+
+[agent]
+name = "csv-analyst"
+description = "Answers questions about CSV files the user supplies, with checked figures."
+instructions = "instructions.md"
+bundles = ["code", "files"]   # no web: the data comes from the user, not the network
+
+[model]
+name = "gpt-6.1-sol"
+
+[behaviors]
+plan = true
+todos = true
+verify = true
+
+[tools]
+python = ["tools.stats:percent_change"]
+
+[tool_descriptions]
+list_files = """List files under `path` (a file or folder) in the workspace, recursively. The \
+user's CSV files are in the workspace; pass pattern="**/*.csv" to find them. `*` stays in one \
+folder, `**` spans folders."""

@@ -1,0 +1,73 @@
+"""Build profile folders for the profile tests."""
+
+from __future__ import annotations
+
+import textwrap
+from pathlib import Path
+
+
+def write_profile(tmp_path: Path, toml: str, files: dict[str, str] | None = None) -> Path:
+    """Write ``<tmp_path>/profile/sheath.toml`` (dedented) plus each ``files`` entry, creating
+    parent folders, and return the profile folder. The folder sits one level below
+    ``tmp_path`` so a test can place files outside it."""
+    folder = tmp_path / "profile"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "sheath.toml").write_text(textwrap.dedent(toml), encoding="utf-8")
+    for rel, text in (files or {}).items():
+        target = folder / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    return folder
+
+
+def fake_client_factory(model: str):
+    """A ``client_factory`` for profile tests: a ``StubChatClient`` tagged with its model."""
+    from sheath.testing import StubChatClient, text
+
+    client = StubChatClient([text("ok")])
+    client.built_for = model
+    return client
+
+
+def stub_http(monkeypatch) -> list:
+    """Replace httpx's network transports for the rest of the test: every async request is
+    recorded and answered with a 400 (so the OpenAI client neither retries nor reaches the
+    network), and any sync request fails the test. Returns the list of recorded requests."""
+    import httpx
+
+    seen: list = []
+
+    async def handle_async(self, request):
+        seen.append(request)
+        return httpx.Response(400, request=request, json={
+            "error": {"message": "stubbed", "type": "invalid_request_error"}})
+
+    def handle_sync(self, request):
+        raise AssertionError(f"unexpected sync HTTP request to {request.url}")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle_async)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle_sync)
+    return seen
+
+
+ENDPOINT_MODEL = """\
+[model]
+name = "m1"
+base_url = "https://models.example.test/v1"
+api_key = { env = "SHEATH_TEST_PROFILE_KEY" }
+"""
+
+FACTORY_MODEL = """\
+[model]
+name = "m1"
+provider = "factory"
+client_factory = "tools.client:make"
+"""
+
+FACTORY_MODULE = """\
+from sheath.testing import StubChatClient, text
+
+
+def make(model):
+    return StubChatClient([text(f"from-factory-{model}")])
+"""

@@ -17,6 +17,75 @@ sub-agents that wrote elsewhere) and adds `wait_for_message` and `subagent_middl
 reconnects, and requires hosts to close conversations that hold an MCP server before the event
 loop ends.
 
+## Unreleased
+
+### Planning, todos, verification and instruction overrides
+- **New:** `Behaviors(plan, todos, verify)`, all off by default, on `Session.create_agent`,
+  `Sheath(...)`, `aopen`, `asolve`, `solve` and `SubagentSpec`. `todos` gives the agent the
+  framework's `todos_*` tools with sheath's wording over a store on the workspace session; the
+  top agent has one list per conversation (in memory, lost on process restart) and a sub-agent
+  one per task. `verify` with `todos` re-runs the agent with a nudge while todos stay open,
+  bounded by `loop_max_iterations` (top agent) or the framework's default passes (sub-agent); a
+  host `loop_should_continue` replaces sheath's loop, turns the gate off and warns.
+- **New:** `PromptOverrides` and `Override` (with `FRAGMENTS`, the list of fragments, and
+  `PromptOverrides.protective_overrides()`) and `prompt_overrides=` in the same places: append to or replace any of 12 named instruction
+  fragments, and replace the description of a built-in tool. Overrides are validated (unknown
+  names, dropped placeholders, empty descriptions). A spawned sub-agent inherits its creator's
+  behaviors and overrides; a declared role uses only its own. Prompt text never changes what
+  code enforces (`safe_path`, sandbox, egress, write scopes).
+- **Behavior change:** `todo_provider` in `agent_kwargs` or to `create_agent` now raises
+  `TypeError` (it was silently ignored), as do `disable_todo`, `disable_mode`,
+  `disable_file_memory` and `disable_web_search`. Use `behaviors=Behaviors(todos=True)`.
+
+### Agent profiles and the CLI subcommands
+- **New:** profiles, a folder (`sheath.toml` plus Markdown) that defines one agent: `[agent]`
+  (name, description, domain prompt, bundles), `[model]`, `[behaviors]`, `[limits]`,
+  `[sandbox]`, `[fetch]`, `[search]`, `[documents]`, `[spawn]`, `[tools]` (Python tools from the
+  profile's own `tools/` package or installed packages), `[mcp.<name>]` (stdio or streamable-HTTP
+  servers, each built per conversation), `[instructions.override]`, `[tool_descriptions]`,
+  `instructions/<fragment>.md` / `.append.md`, and sub-agent roles in `agents/<name>.toml`.
+  `format = 1` is required; unknown keys are errors; every error names the file, the dotted key
+  and the fix; paths that leave the folder are refused unread; secrets are only
+  `{ env = "NAME" }`. Load-time notices flag the local sandbox, sandbox network access, internal
+  fetch hosts, every MCP server (a stdio one as a program running on the host, outside the
+  sandbox), every Python tool reference outside the profile's own `tools/` package (host code
+  the model can call), unset or literal-looking secrets (in MCP `env`, `headers` and stdio
+  `args`; an unset `[model] api_key` variable included; `./.env` is read with python-dotenv, as
+  at build time), a URL with user info or a secret query parameter (MCP `url`, `[model]
+  base_url` and `azure_endpoint`), overrides of protective fragments, and a custom model
+  endpoint (naming the key variable and the host it is sent to). `[sandbox] container_runtime`
+  is `"podman"` or `"docker"` only. An `agents/` or `instructions/` folder that links out of the
+  profile is one error, and nothing in it is listed. A role whose bundles are outside the top
+  agent's, or that sets `message_to` without a `[spawn]` table, is an error at load.
+- **New:** `load_profile(path)` (offline: runs no code, opens no connection) returning a frozen
+  `Profile`, or raising `ProfileError` with every problem; `Sheath.from_profile(profile_or_path,
+  root_dir=None, **kwargs)`, where any `Sheath(...)` keyword replaces the profile's value
+  (`agent_kwargs` merges); a keyword passed as `None` whose `Sheath` default is `None`
+  (`client=None`, `client_factory=None`, `config=None`, ...) counts as not given, so the
+  profile's value (its `[model]` client included) is used. `sheath run` builds the top agent's
+  client from the profile's `[model]` (its endpoint, key variable or factory). Profile tools are trusted host code: they are imported into the host
+  process and run outside the sandbox.
+- **New:** a non-default model endpoint (`[model] base_url`, or `provider = "azure_openai"`,
+  which also requires `azure_endpoint`) requires `api_key = { env = "NAME" }`, so
+  `OPENAI_API_KEY` is never sent to another host. `provider = "factory"` names a
+  `client_factory`.
+- **New:** CLI subcommands `sheath init <dir> [--name] [--export-instructions]`,
+  `sheath validate <dir>` (offline), `sheath run <dir> "<task>" [-v] [--root]` and
+  `sheath schema [--role]` (JSON Schema for `sheath.toml` and role files, generated from the
+  loader's key table). A profile or setup mistake in `sheath run` (including an unset MCP
+  `{ env }` variable) prints as `error:` lines with exit 1, never a traceback. The bare
+  `sheath "<task>"` form keeps working with its defaults.
+- **New:** the customization guide, `docs/customizing.md`, and a worked example profile,
+  `examples/profiles/csv-analyst/`.
+- **Fix:** the built-in OpenAI client (the default path, for the top agent and for sub-agents)
+  no longer requires a `./.env` file: it reads `./.env` when the file exists, and otherwise only
+  the environment. Before, a missing `./.env` raised `FileNotFoundError` even with
+  `OPENAI_API_KEY` exported.
+- **Behavior change:** the bare `sheath "<task>"` now keeps the run's workspace and prints its
+  path as `[session: ...]` (before, it deleted the workspace and then printed the deleted
+  path). `sheath run` does the same. Without `--root`, workspaces accumulate under
+  `./.sheath/runs/`; delete old ones with `rm -rf .sheath/runs`.
+
 ## 0.5.0 — 2026-12-26
 
 ### Agent Framework 1.29 and MCP SDK 2.x

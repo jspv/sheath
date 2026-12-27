@@ -30,12 +30,15 @@ This is **v1: the general substrate**. Specific problems plug in later as user-s
   - [Quickstart: library](#quickstart-library)
 - [Examples and samples](#examples-and-samples)
 - [Guides](#guides)
+  - [Profiles: configure sheath without code](#profiles-configure-sheath-without-code)
   - [Use it as a MAF agent](#use-it-as-a-maf-agent)
   - [Bring your own model client](#bring-your-own-model-client)
   - [Sessions: one-shot vs continuous](#sessions-one-shot-vs-continuous)
   - [Exchanging files with the user](#exchanging-files-with-the-user)
   - [MCP servers](#mcp-servers)
   - [Live status updates](#live-status-updates)
+  - [Planning, todos and verification](#planning-todos-and-verification)
+  - [Customizing sheath's instructions](#customizing-sheaths-instructions)
   - [AG-UI and CopilotKit](#ag-ui-and-copilotkit)
   - [Sub-agents (experimental)](#sub-agents-experimental)
   - [Runtime sub-agents and messaging (experimental)](#runtime-sub-agents-and-messaging-experimental)
@@ -108,7 +111,7 @@ OPENAI_API_KEY=sk-...        # required by the default OpenAI client (see "Bring
 TAVILY_API_KEY=tvly-...      # optional — enables web_search / web_extract
 ```
 
-`TAVILY_API_KEY` is read from the environment, then from `./.env` in the current working directory. Constructing a `Sheath` does not export `.env` into the process environment; the built-in OpenAI client reads `.env` itself.
+`TAVILY_API_KEY` is read from the environment, then from `./.env` in the current working directory. Constructing a `Sheath` does not export `.env` into the process environment; the built-in OpenAI client reads `./.env` itself when the file exists, and otherwise only the environment (so exporting `OPENAI_API_KEY` works without a `.env`).
 
 ### Quickstart: CLI
 
@@ -122,7 +125,16 @@ uv run sheath "What is the total EU revenue in 2025, excluding invalid rows?"
 | `--root` | a fresh session dir | Workspace root (the confinement boundary) |
 | `-v`, `--verbose` | off | Print live tool status to stderr as the task runs (see [Live status updates](#live-status-updates)) |
 
-The CLI prints the answer and leaves `[session: …]` — the directory holding every script, handle, and artifact for inspection.
+The CLI prints the answer and keeps the run's workspace, printing its path last as `[session: …]`: the directory holding every script, handle, and artifact for inspection. Without `--root`, each run gets a fresh `./.sheath/runs/run-XXXXXXXX` under the current directory; these accumulate, so delete old ones with `rm -rf .sheath/runs`.
+
+To run with a [profile](#profiles-configure-sheath-without-code) (a folder that pins the model, tools and instructions), use the subcommands:
+
+```bash
+uv run sheath init my-agent                # create a starter profile
+uv run sheath validate my-agent            # check it, offline
+uv run sheath run my-agent "<task>"        # run one task with it (-v, --root as above)
+uv run sheath schema                       # print the JSON Schema for sheath.toml (--role for role files)
+```
 
 ### Quickstart: library
 
@@ -158,20 +170,65 @@ Your tools are wrapped as MAF agent tools automatically, and their returns pass 
 
 ## Examples and samples
 
-The quickstarts above and the guides below are each worked examples. Two runnable samples ship in the repo:
+The quickstarts above and the guides below are each worked examples. Three runnable samples ship in the repo:
 
 | Sample | Shows |
 |---|---|
 | [`examples/copilotkit/`](https://github.com/jspv/sheath/tree/main/examples/copilotkit) | **Full end-to-end app:** a CopilotKit chat UI + a FastAPI AG-UI backend with an **MCP server** wired in — ask a data question and watch the agent call the MCP tool, spill the result to a handle, and run sandboxed Python to answer |
 | [`examples/agui_server.py`](https://github.com/jspv/sheath/blob/main/examples/agui_server.py) | The minimal AG-UI backend: a FastAPI endpoint that streams a sheath run as SSE |
+| [`examples/profiles/csv-analyst/`](https://github.com/jspv/sheath/tree/main/examples/profiles/csv-analyst) | A working profile: an analyst for CSV files the user supplies, with plan/todos/verify on, one local tool and a tool-description override |
 | [Use it as a MAF agent](#use-it-as-a-maf-agent) | Building and driving the agent with the ordinary MAF agent surface (`run` / streaming / threads / workflows) |
 | [Bring your own model client](#bring-your-own-model-client) | Injecting an Azure / Foundry / custom-auth chat client |
 | [Sessions: one-shot vs continuous](#sessions-one-shot-vs-continuous) | Persistent multi-turn conversations with a shared workspace |
 | [Exchanging files with the user](#exchanging-files-with-the-user) | Delivering output files to a host and ingesting uploads |
 | [MCP servers](#mcp-servers) | Plugging in stdio / remote MCP servers |
 | [Live status updates](#live-status-updates) | Streaming tool progress to a callback or the CLI |
+| [Planning, todos and verification](#planning-todos-and-verification) | Opt-in plan, todo list and a gate that keeps the agent working while todos are open |
+| [Customizing sheath's instructions](#customizing-sheaths-instructions) | Append to or replace named instruction fragments and built-in tool descriptions |
+| [Profiles: configure sheath without code](#profiles-configure-sheath-without-code) | A version-controlled folder that pins an agent's model, tools and instructions |
 
 ## Guides
+
+### Profiles: configure sheath without code
+
+A **profile** is a folder (`sheath.toml` plus Markdown) that defines one agent: model, bundles, behaviors, limits, tools, MCP servers, instruction overrides and sub-agent roles. Keep it in version control and every run gets the same model, instructions and tools. Unknown keys are errors that name the file, the key and the fix; secrets are only ever `{ env = "NAME" }`; paths stay inside the folder.
+
+```bash
+sheath init my-agent              # sheath.toml, instructions.md, AGENTS.md, .gitignore, sheath.schema.json
+sheath validate my-agent          # offline: imports no tool code, starts no server, calls no model
+sheath run my-agent "Total EU revenue in 2025, excluding invalid rows?"
+```
+
+```toml
+#:schema ./sheath.schema.json
+format = 1
+
+[agent]
+name = "my-agent"
+instructions = "instructions.md"      # the domain prompt
+bundles = ["code", "files"]
+
+[model]
+name = "gpt-6.1-sol"
+
+[behaviors]
+verify = true
+
+[tools]
+python = ["tools.stats:percent_change"]   # the profile's own tools/ package
+```
+
+From Python, `Sheath.from_profile` builds the same agent, and accepts any `Sheath(...)` keyword for what only a host can supply (`on_publish`, `on_status`, a ready `client`, `subagent_middleware`, extra `agent_kwargs`):
+
+```python
+from sheath import Sheath, load_profile
+
+profile = load_profile("my-agent")        # offline; raises ProfileError listing every problem
+agent = Sheath.from_profile(profile, on_status=print)
+result = agent.solve("Total EU revenue in 2025, excluding invalid rows?")
+```
+
+Profile tools are trusted host code: every tool a profile names is imported into the host process and runs outside the sandbox when the model calls it. The full guide, including the instruction fragments, tools, MCP servers, sub-agents, model providers, the hazards to know and how to move a workload from a coding-agent session, is [`docs/customizing.md`](docs/customizing.md). A worked example is [`examples/profiles/csv-analyst/`](examples/profiles/csv-analyst/).
 
 ### Use it as a MAF agent
 
@@ -212,7 +269,7 @@ Because the returned object is a standard MAF `Agent`, it composes anywhere a MA
 
 **Tool errors the model sees.** When a tool raises, MAF tells the model only `Error: Function failed.`, hiding the exception text. sheath's own tools (`read_file`, `write_file`, `edit_file`, `list_files`, `search`, `run_python`, `read_document`) instead return their refusals as `Error: <message>`: the messages are written for the model and name only what it passed in, so it can correct course. Other exceptions stay opaque. MAF's `include_detailed_errors` on your client's `function_invocation_configuration` would show every exception's text, from your tools and MCP servers too, which can carry host paths or URLs with credentials; prefer returning an error string from your own tools.
 
-**Defaults `create_agent` sets.** Sheath turns off the framework's built-in todo, mode, file-memory and web-search providers (the agent's tools come from the bundles you select, not from MAF), and the framework's tool-approval middleware (it would raise unless every `run()` is given an `AgentSession`; sheath has no approval flow, so the returned agent can be `run()` bare). It also sends `store=False` with every request — see [Model-provider storage](#security-and-confinement). You can override `default_options` (your other options are kept; `{"store": True}` opts back in), `disable_tool_auto_approval`, and the token budgets `max_context_window_tokens` / `max_output_tokens` by passing them to `create_agent`. Unless you pass your own `before_compaction_strategy` / `after_compaction_strategy` (or `disable_compaction=True`), sheath builds MAF's context-window compaction with `preserve_first_user_group=True`, so truncation never drops the original request, and `keep_last_tool_call_groups` from `SheathConfig`; the four provider switches (todo, mode, file memory, web search) are fixed, and passing one raises `TypeError`. `shell_executor`, `file_access_store` and `background_agents` are refused with `TypeError` too: each would give the model a shell, files or other agents outside the sandbox, `safe_path` and egress checks. Other framework options (for example `skills_provider`) pass through. On the one-shot and conversation paths, pass the same options as `agent_kwargs`: on `Sheath(...)` as the default, or per conversation on `aopen(...)` / per call on `solve`/`asolve`, which win key by key (`default_options` merge one level down). `agui_stream` uses the `Sheath` default.
+**Defaults `create_agent` sets.** Sheath turns off the framework's built-in mode, file-memory and web-search providers (the agent's tools come from the bundles you select, not from MAF), and the framework's tool-approval middleware (it would raise unless every `run()` is given an `AgentSession`; sheath has no approval flow, so the returned agent can be `run()` bare). Todos are off unless you ask for them with `behaviors=Behaviors(todos=True)` (see [Planning, todos and verification](#planning-todos-and-verification)), which gives the agent the framework's `todos_*` tools, with sheath's wording, over a store on the sheath workspace session. It also sends `store=False` with every request — see [Model-provider storage](#security-and-confinement). You can override `default_options` (your other options are kept; `{"store": True}` opts back in), `disable_tool_auto_approval`, and the token budgets `max_context_window_tokens` / `max_output_tokens` by passing them to `create_agent`. Unless you pass your own `before_compaction_strategy` / `after_compaction_strategy` (or `disable_compaction=True`), sheath builds MAF's context-window compaction with `preserve_first_user_group=True`, so truncation never drops the original request, and `keep_last_tool_call_groups` from `SheathConfig`; the provider switches (`disable_todo`, `disable_mode`, `disable_file_memory`, `disable_web_search`) are fixed, and passing one raises `TypeError`, as does `todo_provider` (before, it was silently ignored). `shell_executor`, `file_access_store` and `background_agents` are refused with `TypeError` too: each would give the model a shell, files or other agents outside the sandbox, `safe_path` and egress checks. Other framework options (for example `skills_provider`) pass through. On the one-shot and conversation paths, pass the same options as `agent_kwargs`: on `Sheath(...)` as the default, or per conversation on `aopen(...)` / per call on `solve`/`asolve`, which win key by key (`default_options` merge one level down). `agui_stream` uses the `Sheath` default.
 
 **Compaction log noise.** When the context fills up, MAF compacts it before each model call (older tool results collapse into short summaries, then the oldest turns are dropped). On every compacted call MAF also logs "Rejected N compaction summary message(s)…", with or without an `AgentSession`: its compaction runs inside a per-call history middleware whose summaries the outer pipeline cannot trace. Nothing is lost, because compaction is deterministic and recomputed on the next call, so `create_agent` installs a filter on the `agent_framework` logger that drops only that message.
 
@@ -424,6 +481,70 @@ Sheath(tools=[crunch], on_status=show).solve("crunch 5 items")
 
 The CLI exposes the same feed with `-v`/`--verbose` (printed to stderr). MCP-server status needs no extra wiring — a server's `notifications/message` arrive tagged `mcp:<server>`, and its `notifications/progress` arrive tagged with the calling tool's name plus `current`/`total`. Events from a [sub-agent](#sub-agents-experimental) carry an `agent` field with its name (`None` for the parent); the field is additive.
 
+### Planning, todos and verification
+
+Three opt-in behaviors, all off by default (a profile made with `sheath init` turns them on in `[behaviors]`), turned on with `Behaviors`:
+
+```python
+from sheath import Behaviors, Sheath
+
+h = Sheath(behaviors=Behaviors(plan=True, todos=True, verify=True))
+```
+
+- `plan` adds instructions to plan before acting.
+- `todos` gives the agent a todo list: the framework's `todos_add`, `todos_complete`, `todos_remove`, `todos_get_remaining` and `todos_get_all` tools, with sheath's own wording, over a store on the sheath workspace session (never a file store).
+- `verify` adds instructions to check the work before finishing. With `todos` also on, it becomes a gate: while any todo is open, the agent is run again with a nudge that lists the open items. The gate shares one loop with the wait-for-sub-agents loop. `verify` without `todos` only adds the instruction text.
+
+`behaviors=` is accepted by `Session.create_agent`, `Sheath(...)`, `aopen`, `asolve`, `solve` and the module-level `solve`. `agui_stream` uses the `Sheath` default. A per-call value that is not `None` replaces the default whole.
+
+**Where the list lives.** The top agent has one list per conversation: it survives turns and AG-UI requests. It is held in memory, so it is lost when the process restarts. A sub-agent has one list per task: a new task starts empty, `continue_task` keeps it, and concurrent tasks do not share one, and clearing a task with `background_agents_clear_completed_task` drops its list. A [declared role](#sub-agents-experimental) takes its own `SubagentSpec(behaviors=...)` and inherits nothing; a sub-agent the model spawns inherits its creator's behaviors exactly (the model cannot set them).
+
+**Limits of the gate.**
+- It is bounded. The top agent stops after `loop_max_iterations` (pass it in `agent_kwargs`; the framework default is 10). A sub-agent gets the framework's default of 10 passes (the host value does not reach sub-agents); each pass has a fresh `max_round_trips` budget, and `subagent_task_timeout_s` caps the wall time. Open todos left when the bound is hit nudge the next turn, and the todos wording tells the agent to remove stale items.
+- A host-supplied `loop_should_continue` in `agent_kwargs` replaces sheath's loop, so the gate is off. Sheath emits a `UserWarning` when that happens.
+- On a `run()` without an `AgentSession`, nothing keeps the history between passes, so sheath sends each re-run the original request and the earlier passes ahead of the nudge; a streamed reply does not repeat them.
+- The gate is a nudge to the model, not a guarantee that the work is correct. Nothing it does widens what the agent may touch.
+
+`todo_provider`, `disable_todo`, `disable_mode`, `disable_file_memory` and `disable_web_search` in `agent_kwargs` raise `TypeError`; use `behaviors=Behaviors(todos=True)` instead.
+
+### Customizing sheath's instructions
+
+The agent's instructions are built from named fragments. `FRAGMENTS` lists them (each is a `Fragment`):
+
+| Fragment | What it says |
+|---|---|
+| `core` | Working method and rules (protective) |
+| `bundle.code`, `bundle.files`, `bundle.web`, `bundle.deliver` | How to use each tool family |
+| `subagent` | A sub-agent's brief; placeholders `<path>` and `<grants>` (protective) |
+| `delegation.provider` | How to delegate to sub-agents |
+| `delegation.top_messaging` | Messaging rules for the top agent (protective) |
+| `input_trees` | How to read staged input trees; placeholder `<trees>` (protective) |
+| `behavior.plan`, `behavior.todos`, `behavior.verify` | The text each behavior adds |
+
+Change them with `PromptOverrides`. Each `Override` takes exactly one of `append=` (joined to the fragment after a blank line) or `replace=`. `tool_descriptions` replaces the description the model sees for a built-in tool:
+
+```python
+from sheath import Override, PromptOverrides, Sheath
+
+h = Sheath(prompt_overrides=PromptOverrides(
+    fragments={
+        "core": Override(append="Quote every figure with its source."),
+        "bundle.web": Override(replace="Search only when the workspace has no answer."),
+    },
+    tool_descriptions={"fetch_url": "Download one page as markdown. Prefer web_search first."},
+))
+```
+
+Validation fails early: an unknown fragment or tool name, a `replace` that drops a placeholder the fragment needs, an empty tool description, or an `Override` with both or neither of `replace` and `append` raises an error. `overrides.protective_overrides()` returns the names of the overridden fragments that are protective, so a host can log or refuse them.
+
+A [profile](#profiles-configure-sheath-without-code) sets the same overrides from files: `instructions/<fragment>.md` replaces a fragment, `instructions/<fragment>.append.md` appends to it, `[instructions.override]` in `sheath.toml` does either, and `[tool_descriptions]` replaces a built-in tool's description; see [`docs/customizing.md`](docs/customizing.md).
+
+`prompt_overrides=` is accepted in the same places as `behaviors=`, with the same rules: a per-call value that is not `None` replaces the default whole, a declared sub-agent role takes only its own `SubagentSpec(prompt_overrides=...)`, and a spawned sub-agent inherits its creator's.
+
+**Limits.**
+- Tool-description overrides cover the built-in tools only: `inspect_handle`, `run_python`, `read_file`, `write_file`, `edit_file`, `list_files`, `search`, `fetch_url`, `web_search`, `web_extract`, `read_document`, `publish_file` and `publish_handle`. They do not cover the delegation and messaging tools or the framework's todo tools, and per-parameter descriptions cannot be changed.
+- **Prompt text never changes what code enforces.** `safe_path`, the sandbox, the egress filter and sub-agent write scopes do not read the instructions. Overriding a protective fragment can make the agent easier to manipulate by fetched content, but it cannot let the agent escape those checks.
+
 ### AG-UI and CopilotKit
 
 A sheath run can drive an [AG-UI](https://docs.ag-ui.com/) client such as [CopilotKit](https://docs.copilotkit.ai/) — streamed answer text, live tool-call visibility, and the status feed above — all as AG-UI events. Install the optional extra:
@@ -561,6 +682,7 @@ The agent gets a small, fixed set of root-confined tools (listed below; the web 
 | `read_document(source)` | A workspace path or URL → clean markdown handle (tables preserved) via Docling; needs the `docling` extra. A URL download over `FetchConfig.max_bytes` is refused, not truncated; a workspace path is copied privately and capped at `SheathConfig.max_input_bytes` |
 | `publish_file(path, name=None, description=None)` | Deliver a workspace file to the host (`deliver` bundle; only with `on_publish`) |
 | `publish_handle(handle_id, format=None, name=None)` | Deliver a handle as csv/xlsx/parquet/json (`deliver` bundle; only with `on_publish`) |
+| `todos_add`, `todos_complete`, `todos_remove`, `todos_get_remaining`, `todos_get_all` | The agent's todo list (`behaviors=Behaviors(todos=True)` only; see [Planning, todos and verification](#planning-todos-and-verification)) |
 
 ### Security and confinement
 
@@ -659,6 +781,8 @@ Notes: on macOS the runtime runs in a Linux VM, so the session root must sit und
 | `max_new_handles` | `256` | Handle records adopted per `run_python` call |
 | `subagent_max_concurrent` | `2` | Sub-agents actively working at once per session; the rest queue. An agent waiting on its own sub-agents gives up its slot |
 | `subagent_task_timeout_s` | `600.0` | Bound on each sub-agent task's own working time, from when it gets a slot; time spent waiting on its own sub-agents is excluded. `None` = no bound |
+| `behaviors=` (not a config field) | `None` | `Behaviors(plan=False, todos=False, verify=False)`; on `Sheath(...)`, `aopen`, `solve`, `asolve` and `create_agent`. See [Planning, todos and verification](#planning-todos-and-verification) |
+| `prompt_overrides=` (not a config field) | `None` | `PromptOverrides(fragments=..., tool_descriptions=...)`; same places. See [Customizing sheath's instructions](#customizing-sheaths-instructions) |
 | `spawn=` (not a config field) | `None` | `SpawnPolicy(models, default_model, max_subagents=8, max_depth=3, max_messages=200, max_message_chars=4000)`; none means no spawn or messaging tools |
 | `search` | `SearchConfig()` | Tavily provider, key, `max_results` |
 | `documents` | `DocumentConfig()` | Docling ingestion: `ocr` (off by default) |
@@ -727,22 +851,29 @@ sheath/
   tools/         the agent's tools (files, search, fetch, code, inspect, web, documents, deliver);
                  registry.py wraps the Session-bound implementations as agent-ready callables
   runtime/       in-sandbox helpers (load/save/emit/publish), the script runner and the Containerfile
-  api.py         Sheath / solve() / Result
-  cli.py         thin streaming CLI
+  prompts.py     named instruction fragments (FRAGMENTS) and PromptOverrides
+  behaviors.py   opt-in plan / todos / verify
+  profiles.py    load_profile(): a profile folder -> a checked, frozen Profile (offline)
+  profile_*.py   profile key tables, tools/MCP, roles, overrides, JSON Schema, build
+  templates/profile/  what `sheath init` writes
+  api.py         Sheath / solve() / Result / Sheath.from_profile
+  cli.py         thin streaming CLI, plus init / validate / run / schema
+docs/customizing.md  the customization guide (profiles)
 docs/superpowers/  design specs + phased implementation plans
-examples/          runnable samples (minimal AG-UI server; full CopilotKit + MCP app)
+examples/          runnable samples (minimal AG-UI server; full CopilotKit + MCP app; profiles/)
 evals/             10-task eval harness for comparing models (see Development)
 tests/             mirror of the package (unit + integration + security tests)
 ```
 
 ## Roadmap
 
-**Implemented:** foundation (handles, sandbox, path-jail); the agent loop + tool surface; the `Sheath`/`solve()` API + CLI; web research (Tavily search/extract, Markdown fetch); **document ingestion** (`read_document` via Docling — PDF/spreadsheet → Markdown with tables); **live status updates** (built-in, developer, and MCP tools → an `on_status` feed / `--verbose`); an **AG-UI / CopilotKit** integration (`Sheath.agui_stream`); a **container sandbox tier** (hardened Podman/Docker isolation behind `SandboxExecutor`); and a **session lifecycle** model (ephemeral one-shot `solve`; persistent continuous `aopen`/`aask`/`aclose` with optional idle TTL).
+**Implemented:** foundation (handles, sandbox, path-jail); the agent loop + tool surface; the `Sheath`/`solve()` API + CLI; web research (Tavily search/extract, Markdown fetch); **document ingestion** (`read_document` via Docling — PDF/spreadsheet → Markdown with tables); **live status updates** (built-in, developer, and MCP tools → an `on_status` feed / `--verbose`); an **AG-UI / CopilotKit** integration (`Sheath.agui_stream`); a **container sandbox tier** (hardened Podman/Docker isolation behind `SandboxExecutor`); a **session lifecycle** model (ephemeral one-shot `solve`; persistent continuous `aopen`/`aask`/`aclose` with optional idle TTL); and **agent profiles** (named instruction fragments with overrides, opt-in plan/todos/verify, and a version-controlled profile folder with `sheath init` / `validate` / `run` / `schema` and `Sheath.from_profile`).
 
 The **security-hardening phase** (zero-trust handle metadata, container-by-default, egress guard, per-conversation tools) and the **workspace trust zones** work (read-only harness state in the sandbox, per-run exchange directory, bounded tool results and reads) are delivered; see [`docs/ROADMAP.md`](https://github.com/jspv/sheath/blob/main/docs/ROADMAP.md) for residuals.
 
 **Planned** (documented under [`docs/superpowers/`](https://github.com/jspv/sheath/tree/main/docs/superpowers)):
 
+- **Profile lock and tests** — `sheath lock` (record and check what a profile produces: versions, rendered instructions, tool schemas, code digests) and `sheath test` (deterministic test cases kept in the profile).
 - **Micro-VM sandbox tier** — gVisor / Firecracker, behind the same `SandboxExecutor` interface.
 - **MAF skills + memory providers** (v1.1) and a MAF Workflow durability / HITL outer shell.
 

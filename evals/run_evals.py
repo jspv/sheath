@@ -5,7 +5,8 @@ result file each task completes so progress can be inspected live.
 Run: uv run python evals/run_evals.py [task_id ...]   (no args = all)
 Requires OPENAI_API_KEY in .env. SHEATH_EVAL_MODEL picks the model (default gpt-6.1-sol);
 SHEATH_EVAL_OUT picks where results/ and runs/ go (default: next to this file), so runs for
-different models do not overwrite or contaminate each other.
+different models do not overwrite or contaminate each other. SHEATH_EVAL_BEHAVIORS turns on
+behaviors by name, comma-separated (e.g. "plan,todos,verify"); unset or empty means none.
 """
 
 import asyncio
@@ -15,12 +16,15 @@ import sys
 import traceback
 from pathlib import Path
 
-from sheath import SandboxConfig, Sheath, SheathConfig
+from sheath import Behaviors, SandboxConfig, Sheath, SheathConfig
 
 OUT = Path(os.environ.get("SHEATH_EVAL_OUT") or Path(__file__).resolve().parent)
 RESULTS = OUT / "results"
 RUNS = OUT / "runs"
 MODEL = os.environ.get("SHEATH_EVAL_MODEL", "gpt-6.1-sol")
+_BEHAVIOR_NAMES = [b.strip() for b in os.environ.get("SHEATH_EVAL_BEHAVIORS", "").split(",")
+                   if b.strip()]
+BEHAVIORS = Behaviors(**{name: True for name in _BEHAVIOR_NAMES})
 
 
 def _short(value, limit=400):
@@ -93,11 +97,12 @@ async def run_task(task: dict) -> dict:
     RUNS.mkdir(parents=True, exist_ok=True)
     # Evals measure model behavior and should not require a container runtime.
     cfg = SheathConfig(root_dir=RUNS, model=MODEL, sandbox=SandboxConfig(backend="local"))
-    h = Sheath(cfg)
+    h = Sheath(cfg, behaviors=BEHAVIORS)
 
     # Status events carry the emitting tool and a message, not the call arguments or result.
     events: list[dict] = []
-    record = {"id": task["id"], "prompt": task["prompt"]}
+    record = {"id": task["id"], "prompt": task["prompt"], "model": MODEL,
+              "behaviors": _BEHAVIOR_NAMES}
     conv = None
     try:
         conv = await h.aopen(task["id"])
@@ -114,6 +119,9 @@ async def run_task(task: dict) -> dict:
             "trace": events,
             "handles": list(result.handles),
             "files": result.files,
+            # The top agent's todo list at the end of the run (empty unless todos are on).
+            "todos": [{"title": t.title, "done": t.is_complete}
+                      for t in conv.session.todo_lists.get("", ([], 1))[0]],
         })
     except Exception as e:  # noqa: BLE001
         record.update({"final_text": "", "error": f"SHEATH CRASH: {type(e).__name__}: {e}",

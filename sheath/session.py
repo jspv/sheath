@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import hashlib
 import logging
 import mimetypes
@@ -24,6 +25,14 @@ from . import input_trees as _input_trees
 from .config import SheathConfig, SandboxConfig
 from .handles import Handle, HandleStore
 from .paths import safe_filename, safe_path, validate_segment
+from .behaviors import (
+    Behaviors,
+    WorkspaceTodoStore,
+    todo_provider,
+    todos_open,
+    todos_open_message,
+)
+from .prompts import PromptOverrides, render
 from .publish import OnPublish, PublishError, validate_publication
 from .sandbox import (
     ControlPlaneLimits, LocalSubprocessSandbox, NoSandboxIsolationWarning,
@@ -114,6 +123,22 @@ def _quiet_rejected_compaction_summaries() -> None:
         framework_logger.addFilter(_RejectedCompactionSummaryFilter())
 
 
+def _described(fn: Callable[..., Any], description: str) -> Callable[..., Any]:
+    """``fn`` with a different model-facing description; the signature is read through
+    ``__wrapped__``, so it is unchanged."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        return fn(*args, **kwargs)
+
+    wrapper.__doc__ = description
+    return wrapper
+
+
+_SHEATH_FIXED_KWARGS = frozenset({"disable_todo", "todo_provider", "disable_mode",
+                                   "disable_file_memory", "disable_web_search"})
+
+
 @dataclass
 class Session:
     root: Path
@@ -134,6 +159,8 @@ class Session:
     # (last writer, sha256); and (agent, path) -> sha256 that agent last read or wrote.
     _file_writers: dict = field(default_factory=dict, init=False, repr=False)
     _file_seen: dict = field(default_factory=dict, init=False, repr=False)
+    # Todo lists (sheath.behaviors), by todo_key: key -> (items, next id).
+    todo_lists: dict = field(default_factory=dict, init=False, repr=False)
     # The agent tree and its tasks (sheath.delegation), created on first use.
     _delegation: Any = field(default=None, init=False, repr=False)
     # The subagent_max_concurrent semaphore, created lazily inside the running loop.
@@ -257,15 +284,27 @@ class Session:
         """Bundles that are selected-but-inert: ``deliver`` needs a host publish callback."""
         return () if self.on_publish is not None else (_DELIVER,)
 
-    def tools(self, *bundles: str) -> list:
-        """The built-in tool callables for the selected bundles (default: all)."""
+    def tools(self, *bundles: str, overrides: PromptOverrides | None = None) -> list:
+        """The built-in tool callables for the selected bundles (default: all).
+
+        ``overrides`` may replace a tool's model-facing description; one for a tool that is not
+        selected is ignored."""
         from .tools.registry import build_tools  # local import avoids circular dependency
         wanted = _bundles.tool_names_for(bundles, exclude=self._unavailable_bundles())
-        return [t for t in build_tools(self) if t.__name__ in wanted]
+        out = []
+        for t in build_tools(self):
+            if t.__name__ not in wanted:
+                continue
+            desc = overrides.tool_description(t.__name__) if overrides else None
+            if desc is not None:
+                t = _described(t, desc)
+            out.append(t)
+        return out
 
-    def sheath_instructions(self, *bundles: str) -> str:
+    def sheath_instructions(self, *bundles: str, overrides: PromptOverrides | None = None) -> str:
         """The operating-manual text (core + selected bundles)."""
-        return _bundles.instructions_for(bundles, exclude=self._unavailable_bundles())
+        return _bundles.instructions_for(bundles, exclude=self._unavailable_bundles(),
+                                         overrides=overrides)
 
     def publish(self, path: str, *, name: str | None = None, description: str | None = None,
                 source: str) -> dict:
@@ -468,9 +507,12 @@ class Session:
         subagents: Mapping[str, "SubagentSpec"] | None = None,
         client_factory: Callable[[str], Any] | None = None,
         spawn: "SpawnPolicy | None" = None,
+        prompt_overrides: PromptOverrides | None = None,
+        behaviors: Behaviors | None = None,
         subagent_middleware: Callable[[str], Any] | None = None,
         _mcp_agent: str | None = None,
         _harness_extra: str | None = None,
+        _agent_path: str = "",
         _prebuilt_tools: list | None = None,
         _node: Any = None,
         _message_node: Any = None,
@@ -489,6 +531,19 @@ class Session:
         ``spawn`` (a ``SpawnPolicy``) gives the agent ``spawn_subagent``, to create sub-agents
         of its own at runtime within the policy's bounds; each gets a client of its own from
         ``client_factory(model)``, so a policy needs a factory. ``None``: no such tool.
+
+        ``prompt_overrides`` (a ``PromptOverrides``) replaces or extends the instruction texts
+        and built-in tool descriptions this agent is given.
+
+        ``behaviors`` (a ``Behaviors``) turns on opt-in plan, todos and verify instructions; todos
+        also gives the agent the todo tools, kept on this session. With verify and todos both on,
+        the agent is re-run rather than allowed to finish while it has open todos (bounded by
+        ``loop_max_iterations``; a caller's ``loop_should_continue`` turns this off, with a
+        warning).
+
+        Neither reaches a declared sub-agent, which takes its own from its ``SubagentSpec``. A
+        spawned sub-agent gets its creator's, and each task of a sub-agent has a todo list of
+        its own.
 
         ``subagent_middleware`` is called with each sub-agent's path (declared and spawned, at
         every depth) and returns that sub-agent's own middleware; the caller's ``middleware``
@@ -514,6 +569,12 @@ class Session:
             raise TypeError(
                 f"{', '.join(refused)}: refused, would give the model shell, file or agent access "
                 "outside the sandbox, safe_path and egress checks")
+        check_behavior_types(behaviors, prompt_overrides)
+        fixed = sorted(_SHEATH_FIXED_KWARGS & maf_kwargs.keys())
+        if fixed:
+            raise TypeError(f"{', '.join(fixed)}: set by sheath; turn todos on with "
+                            "behaviors=Behaviors(todos=True)")
+        behaviors = behaviors or Behaviors()
         _quiet_rejected_compaction_summaries()
         if subagent_middleware is not None and not callable(subagent_middleware):
             raise TypeError("subagent_middleware must be a callable taking a sub-agent's path "
@@ -550,6 +611,8 @@ class Session:
             top = self.delegation.top(name)
             top.client = client
             top.bundles = _bundles.selected_bundles(bundles)
+            top.prompt_overrides = prompt_overrides
+            top.behaviors = behaviors
             if subagents:
                 await self._build_subagents(client, subagents, top=top, bundles=bundles,
                                             client_factory=client_factory, spawn=spawn)
@@ -557,17 +620,27 @@ class Session:
                 self._set_spawn_policy(spawn, client_factory)
                 top.can_spawn = True
             providers.append(self._delegation_provider(top, wait_timeout))
-            _add_parent_loop(maf_kwargs, top)
         elif _node is not None:
             providers.append(self._delegation_provider(_node, wait_timeout))
-            _add_parent_loop(maf_kwargs, _node)
+        loop_conditions: list[tuple[Callable[..., bool], Callable[..., str | None]]] = []
+        delegating = top if top is not None else _node
+        if delegating is not None:
+            from .delegation import tasks_running, tasks_running_message
+            loop_conditions.append((tasks_running(delegating),
+                                    tasks_running_message(delegating)))
+        gated = behaviors.verify and behaviors.todos
+        if gated:
+            loop_conditions.append((todos_open(self.todo_lists, _agent_path),
+                                    todos_open_message(self.todo_lists, _agent_path)))
+        _add_loop(maf_kwargs, loop_conditions,
+                  replaced_warning=_GATE_REPLACED_WARNING if gated else None)
         message_node = top if top is not None else (_node or _message_node)
         if message_node is not None:
             from .delegation import MessagingProvider
             # Offers nothing until the session has a spawn policy (checked at each run).
             msg_kw = {} if wait_timeout is None else {"wait_timeout_s": wait_timeout}
             providers.append(MessagingProvider(self.delegation, message_node, **msg_kw))
-        builtin = self.tools(*bundles)
+        builtin = self.tools(*bundles, overrides=prompt_overrides)
         external: list = []
         for tool in tools or []:
             if looks_like_mcp(tool):
@@ -591,7 +664,8 @@ class Session:
                                     remaining_depth=spawn.max_depth)
         # Announce staged input trees on every run (a tree staged between turns included).
         maf_kwargs["context_providers"] = [*(maf_kwargs.get("context_providers") or []),
-                                           _input_trees.context_provider(self), *providers]
+                                           _input_trees.context_provider(self, prompt_overrides),
+                                           *providers]
         maf_kwargs.setdefault("max_context_window_tokens", self.config.max_context_window_tokens)
         maf_kwargs.setdefault("max_output_tokens", self.config.max_output_tokens)
         _default_compaction(maf_kwargs, self.config.keep_last_tool_call_groups)
@@ -609,16 +683,26 @@ class Session:
         if "store" not in options and not _lacks_store_option(client):
             options["store"] = False
         maf_kwargs["default_options"] = options
-        harness_instructions = self.sheath_instructions(*bundles)
-        if _harness_extra:
-            harness_instructions = f"{harness_instructions}\n\n{_harness_extra}"
+        # A fragment a host blanked out (Override(replace="")) leaves no empty paragraph.
+        harness_parts = [self.sheath_instructions(*bundles, overrides=prompt_overrides)]
+        for flag, fragment in ((behaviors.plan, "behavior.plan"),
+                               (behaviors.verify, "behavior.verify")):
+            if flag:
+                harness_parts.append(render(fragment, prompt_overrides))
+        harness_parts.append(_harness_extra or "")
+        harness_instructions = "\n\n".join(p for p in harness_parts if p)
+        todo_kwargs: dict[str, Any] = {"disable_todo": True}
+        if behaviors.todos:
+            todo_kwargs = {"disable_todo": False, "todo_provider": todo_provider(
+                render("behavior.todos", prompt_overrides),
+                WorkspaceTodoStore(self.todo_lists, _agent_path))}
         return create_harness_agent(
             client,
             name=name,
             harness_instructions=harness_instructions,
             agent_instructions=agent_instructions,
             tools=builtin + external,
-            disable_todo=True,
+            **todo_kwargs,
             disable_mode=True,
             disable_file_memory=True,
             disable_web_search=True,
@@ -690,12 +774,17 @@ class Session:
                                            subtree_allowance=None,
                                            remaining_depth=depth_left if can_spawn else 0),
                              declared=True, client=sub_client, folder=f"agents/{sub_name}",
-                             message_to=set(spec.message_to), write_to=set(grants[sub_name]))
+                             message_to=set(spec.message_to), write_to=set(grants[sub_name]),
+                             # Its own, from its spec: nothing from the top agent.
+                             prompt_overrides=spec.prompt_overrides, behaviors=spec.behaviors)
             agent = await self.create_agent(
                 sub_client, agent_instructions=spec.instructions,
                 tools=expand_tools(spec.tools), bundles=sub_bundles,
                 name=sub_name, _mcp_agent=sub_name,
-                _harness_extra=subagent_instructions(sub_name, grants[sub_name]),
+                behaviors=spec.behaviors, prompt_overrides=spec.prompt_overrides,
+                _agent_path=sub_name,
+                _harness_extra=subagent_instructions(sub_name, grants[sub_name],
+                                                     spec.prompt_overrides),
                 _node=node if can_spawn else None, _message_node=node,
                 middleware=[_ToolActivity(), *mws[sub_name]])
             # The spec's budget, on the sub-agent's own client only.
@@ -1001,28 +1090,71 @@ def _default_compaction(maf_kwargs: dict[str, Any], keep_last_tool_call_groups: 
             maf_kwargs[phase] = strategy
 
 
-def _add_parent_loop(maf_kwargs: dict[str, Any], node: Any) -> None:
-    """Re-run a delegating agent while a task it started is still running, in place.
+_GATE_REPLACED_WARNING = (
+    "loop_should_continue replaces sheath's loop, so behaviors=Behaviors(verify=True) no longer "
+    "stops the agent finishing with open todos")
+
+
+def check_behavior_types(behaviors: Any, prompt_overrides: Any) -> None:
+    """Raise ``TypeError`` unless each is None or of its type (``create_agent``, ``Sheath``)."""
+    if prompt_overrides is not None and not isinstance(prompt_overrides, PromptOverrides):
+        raise TypeError("prompt_overrides must be a sheath.prompts.PromptOverrides")
+    if behaviors is not None and not isinstance(behaviors, Behaviors):
+        raise TypeError("behaviors must be a sheath.behaviors.Behaviors")
+
+
+def _add_loop(maf_kwargs: dict[str, Any],
+              conditions: list[tuple[Callable[..., bool], Callable[..., str | None]]], *,
+              replaced_warning: str | None = None) -> None:
+    """Re-run the agent, in place, while any of ``conditions`` holds.
+
+    Each condition is a ``(should_continue, next_message)`` pair: a delegating agent's running
+    tasks (the parent-wait loop), the verify gate's open todos. One loop serves them all: it
+    continues while any is true, and its nudge joins the messages of those that are. On a run
+    without an ``AgentSession`` nothing keeps the history between passes, so each re-run is sent
+    the request and every earlier pass ahead of the nudge.
 
     Built here rather than through ``loop_should_continue``, which returns every pass joined
     together: ``return_final_only`` keeps only the final answer. A caller who passed
-    ``loop_should_continue`` has taken over that decision, so nothing is added. The loop goes
-    first in ``middleware``, ahead of the caller's own, preceded only by ``_DropLoopNudges``,
-    which keeps the loop's nudges out of a streamed reply. ``node`` is the delegating agent's
-    ``AgentNode``: the loop reads its tasks.
+    ``loop_should_continue`` has taken over that decision, so nothing is added, and
+    ``replaced_warning``, when given, says what that turns off. The loop goes first in
+    ``middleware``, ahead of the caller's own, preceded only by ``_DropLoopNudges``, which keeps
+    the loop's nudges out of a streamed reply. No conditions: nothing is added.
     """
-    if "loop_should_continue" in maf_kwargs:
+    if not conditions:
         return
-    from agent_framework import AgentLoopMiddleware
+    if "loop_should_continue" in maf_kwargs:
+        if replaced_warning is not None:
+            warnings.warn(replaced_warning, UserWarning, stacklevel=3)
+        return
+    from agent_framework import AgentLoopMiddleware, Message
 
-    from .delegation import tasks_running, tasks_running_message
-    from .subagents import _DropLoopNudges
+    from .subagents import _DropLoopNudges, _mark_carried
+
+    def should_continue(**kwargs: Any) -> tuple[bool, str | None]:
+        # The nudge is built here, from the conditions true now, and handed to next_message as
+        # the loop's feedback: a condition that changes between the two calls cannot leave the
+        # re-run without its reminder.
+        active = [msg for cond, msg in conditions if cond(**kwargs)]
+        parts = [part for part in (msg(**kwargs) for msg in active) if part]
+        return bool(active), "\n\n".join(parts) or None
+
+    def next_message(**kwargs: Any) -> Any:
+        nudge = kwargs.get("feedback")
+        if kwargs.get("session") is not None:
+            return nudge          # the session keeps the history; None re-sends the last input
+        # No session keeps the history, so the loop sends only what this returns: carry the
+        # request and every pass so far forward, then the nudge. _DropLoopNudges keeps the
+        # carried messages out of a streamed reply.
+        carried = [*kwargs["messages"], *kwargs["last_result"].messages]
+        nudges = [Message(role="user", contents=[nudge])] if nudge else []
+        return [*_mark_carried(carried), *nudges]
 
     loop_kw: dict[str, Any] = {}
     max_iterations = maf_kwargs.pop("loop_max_iterations", None)
     if max_iterations is not None:
         loop_kw["max_iterations"] = max_iterations   # else MAF's default cap
-    loop = AgentLoopMiddleware(tasks_running(node), next_message=tasks_running_message(node),
+    loop = AgentLoopMiddleware(should_continue, next_message=next_message,
                                return_final_only=True, inject_progress=False, **loop_kw)
     # The nudge filter sits outside the loop, so it sees every pass's updates.
     maf_kwargs["middleware"] = [_DropLoopNudges(), loop, *(maf_kwargs.get("middleware") or [])]
