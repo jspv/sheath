@@ -10,6 +10,7 @@ import dataclasses
 import difflib
 import json
 import os
+import re
 import shlex
 import tempfile
 import tomllib
@@ -311,15 +312,17 @@ def write_lock(folder: str | Path, lock: Lock) -> Path:
 
 # Config keys whose every change is security-relevant. Spawn and a role's write_to count only
 # when they widen, a protective fragment when its text changes; compare() checks those itself.
+# The spec's list, extended: where the model is reached and what the sandbox installs.
 SECURITY_KEYS: frozenset[str] = frozenset({
-    "sandbox.backend", "sandbox.network", "sandbox.require_isolation",
-    "fetch.allow_private_hosts", "fetch.allowed_schemes", "model.store",
+    "sandbox.backend", "sandbox.network", "sandbox.require_isolation", "sandbox.pip_packages",
+    "fetch.allow_private_hosts", "fetch.allowed_schemes",
+    "model.store", "model.provider", "model.base_url", "model.azure_endpoint",
 })
 
 DriftKind = Literal["config", "prompt", "tool", "mcp", "code", "model", "version"]
 _KIND_ORDER: tuple[str, ...] = ("config", "prompt", "tool", "mcp", "code", "model", "version")
 # Config keys with no sheath default behind them: only the profile can change them.
-_PROFILE_ONLY = ("model.", "agent.", "role.", "behaviors.")
+_PROFILE_ONLY = ("model.", "agent.", "role.", "behaviors.", "mcp.")
 _TOP_FRAGMENTS = "sheath.toml or instructions/"
 _MISSING = object()
 
@@ -349,25 +352,32 @@ class DriftReport:
         return any(d.kind != "version" for d in self.drifts)
 
     def format(self, folder: str) -> str:
-        """The report as the spec lays it out; ``""`` when nothing drifted. Lines marked
-        ``!`` come first, then the rest by kind (config, prompt, tool, mcp, code, model)."""
+        """The report in the spec's layout. Every security drift comes first, as
+        ``  ! security: ...``; then the rest, each by kind (config, prompt, tool, mcp, code,
+        model). The spec's sample is illustrative: it shows an added tool as ``+ tool:``
+        among the others, but the security rule wins, so an added tool is in the first block.
+
+        ``not checked:`` and ``not locked:`` lines are given whether or not anything drifted;
+        the header and the closing ``To accept these changes: ...`` only with drift. With
+        neither, ``""``."""
+        extra = []
+        if self.not_checked:
+            extra.append("not checked: " + _printable(", ".join(self.not_checked)))
+        if self.not_locked:
+            extra.append("not locked: " + _printable(", ".join(self.not_locked)))
         if not self.has_drift:
-            return ""
+            return "".join(line + "\n" for line in extra)
         quoted = shlex.quote(folder)
         base = folder if folder.endswith("/") else folder + "/"
         shown = [d for d in self.drifts if d.kind != "version"]
-        ordered = [d for d in shown if d.mark == "!"] + sorted(
-            (d for d in shown if d.mark != "!"), key=lambda d: _KIND_ORDER.index(d.kind))
+        ordered = sorted(shown, key=lambda d: (not d.security, _KIND_ORDER.index(d.kind)))
         lines = [f"sheath: this run differs from {base}{LOCK_FILE}"]
         for d in ordered:
-            label = "security" if d.mark == "!" else d.kind
+            mark, label = ("!", "security") if d.security else (d.mark, d.kind)
             text = d.detail + (f"; see: sheath lock --diff {quoted}" if d.kind == "prompt"
                                else "")
-            lines.append(f"  {d.mark} {label}: {_printable(text)}")
-        if self.not_checked:
-            lines.append("  not checked: " + _printable(", ".join(self.not_checked)))
-        if self.not_locked:
-            lines.append("  not locked: " + _printable(", ".join(self.not_locked)))
+            lines.append(f"  {mark} {label}: {_printable(text)}")
+        lines.extend("  " + line for line in extra)
         lines.append(f"To accept these changes: sheath lock {quoted}")
         return "\n".join(lines) + "\n"
 
@@ -409,9 +419,15 @@ def compare(locked: Lock, current: Lock, *, static: bool = False) -> DriftReport
     (``model.*``, ``agent.*``, ``role.*``, ``behaviors.*``) or its current value is not the
     running sheath's default (so the profile must set it): those stay the profile file.
 
-    A protective fragment (``prompts.FRAGMENTS[...].protective``) whose text differs, or which
-    appears for an agent, is security-relevant, except under a ``sheath`` version change when
-    its current text is the running sheath's own default: that is the default moving.
+    A protective fragment (``prompts.FRAGMENTS[...].protective``) that changed or appeared is
+    security-relevant only when its current text is not the running sheath's own default for
+    it, whatever the versions say: the default text is never an override.
+
+    Security-relevant, beyond ``SECURITY_KEYS``: an added tool (tools are told apart by source
+    and name, so a same-named tool from another source is a new one); a code file changed or
+    added; spawn enabled, widened, or any of its keys removed (spawn disabled as a whole is
+    not); a role added, or its ``can_spawn`` turned on, or its ``write_to`` / ``message_to``
+    widened; an MCP server declared, dropped, or any key of its declaration changed.
     """
     static = static or "static" in (locked.capture, current.capture)
     c = _Comparer(locked, current, static)
@@ -449,6 +465,15 @@ def _role_of(key: str) -> str | None:
         return None
     name, dot, _ = key[len("role."):].partition(".")
     return name if dot else None
+
+
+_SERVER = re.compile(r"^((?:role\.[^.]+\.)?mcp\.[^.]+)\.")
+
+
+def _server_of(key: str) -> str | None:
+    """``mcp.<s>`` or ``role.<r>.mcp.<s>`` for a key of an MCP server's declaration."""
+    m = _SERVER.match(key)
+    return m.group(1) if m else None
 
 
 def _widened(old: Any, new: Any) -> bool:
@@ -552,14 +577,14 @@ class _Comparer:
         return f"sheath.toml or {sheath}"
 
     def config_security(self, key: str, old: Any, new: Any) -> bool:
-        if key in SECURITY_KEYS:
+        if key in SECURITY_KEYS or _server_of(key):
             return True
         if key.startswith("spawn.") and key != "spawn.default_model":
             return _widened(old, new)
         role_key = key.rpartition(".")[2] if _role_of(key) else None
         if role_key == "can_spawn":
             return new is True and old is not True
-        if role_key == "write_to":
+        if role_key in ("write_to", "message_to"):
             return _widened(old, new)
         return False
 
@@ -591,6 +616,19 @@ class _Comparer:
             else:
                 self.add("config", "-", f"role.{role}", f"role {role} removed ({src})", src,
                          False)
+        # an MCP server declared or dropped is one line too (an added role's are in its line)
+        for server in sorted({s for k in keys - done if (s := _server_of(k))}):
+            skeys = {k for k in keys - done if _server_of(k) == server}
+            in_old, in_new = bool(skeys & set(old)), bool(skeys & set(new))
+            if in_old == in_new:
+                continue
+            done |= skeys
+            role = _role_of(server)
+            name = server.rpartition(".")[2]
+            src = f"agents/{role}.toml" if role else "sheath.toml"
+            where = f" in role {role}" if role else ""
+            verb = "added" if in_new else "removed"
+            self.add("config", "!", server, f"MCP server {name} {verb}{where} ({src})", src, True)
         for key in sorted(keys - done):
             if key in old and key in new:
                 a, b = old[key], new[key]
@@ -606,7 +644,9 @@ class _Comparer:
                 self.add("config", "!" if sec else "+", key,
                          f"{key} = {_fmt(new[key])} added ({src})", src, sec)
             else:
-                sec = key in SECURITY_KEYS
+                # a limit dropped may mean no limit: removing any spawn key is security too
+                sec = (key in SECURITY_KEYS or key.startswith("spawn.")
+                       or self.config_security(key, old[key], None))
                 src = self.config_source(key, present=False)
                 self.add("config", "!" if sec else "-", key,
                          f"{key} = {_fmt(old[key])} removed ({src})", src, sec)
@@ -646,7 +686,7 @@ class _Comparer:
             else:
                 src = f"{frag_src} or {sheath}"
             protective = frag is not None and frag.protective and new is not None
-            sec = protective and (sheath is None or not is_default)
+            sec = protective and not is_default
             if old is not None and new is not None:
                 verb, mark, n = "changed", "~", _lines_changed(old, new)
             elif new is not None:
@@ -697,8 +737,12 @@ class _Comparer:
         self.add("prompt", "~", f"{where}.instructions",
                  f"instructions as sent changed{in_role} ({src}), {_n_lines(n)}", src, False)
 
-    def tool_key(self, t: ToolLock) -> str:
-        return t.source if self.static and t.source.startswith("host:") else t.name
+    def tool_key(self, t: ToolLock) -> tuple[str, ...]:
+        """A tool's identity: where it comes from and its name, so the same name from another
+        source is another tool. A static capture names a host tool by reference only."""
+        if self.static and t.source.startswith("host:"):
+            return (t.source,)
+        return (t.source, t.name)
 
     def tool_source(self, t: ToolLock, path: str) -> str:
         from .prompts import _known_tool_names
@@ -732,6 +776,7 @@ class _Comparer:
                     del side[k]
         for key in sorted(set(old) | set(new)):
             t, u = old.get(key), new.get(key)
+            at = f"{where}.tools[{key[0]}]" + (f".{key[1]}" if len(key) > 1 else "")
             if t is not None and u is not None:
                 if self.static and t.source.startswith("host:"):
                     continue
@@ -740,17 +785,17 @@ class _Comparer:
                 if not what:
                     continue
                 src = self.tool_source(u, a.path)
-                self.add("tool", "~", f"{where}.tools.{key}",
+                self.add("tool", "~", at,
                          f"{self.tool_name(u)}{in_role} {' and '.join(what)} changed ({src})",
                          src, False)
             elif u is not None:
                 src = self.tool_source(u, a.path)
-                self.add("tool", "+", f"{where}.tools.{key}",
-                         f"{self.tool_name(u)}{in_role} ({self.tool_origin(u, src)})", src, True)
+                self.add("tool", "!", at, f"tool {self.tool_name(u)}{in_role} added "
+                         f"({self.tool_origin(u, src)})", src, True)
             else:
                 assert t is not None
                 src = self.tool_source(t, a.path)
-                self.add("tool", "-", f"{where}.tools.{key}",
+                self.add("tool", "-", at,
                          f"{self.tool_name(t)}{in_role} removed ({src})", src, False)
 
     def tool_name(self, t: ToolLock) -> str:
@@ -775,22 +820,29 @@ class _Comparer:
         def entries(lock: Lock, name: str) -> list[McpLock]:
             return [m for m in lock.mcp if m.name == name]
 
+        def declared(lock: Lock, name: str) -> int:
+            return sum(1 for k in lock.config if _server_of(k) is not None
+                       and k == f"{_server_of(k)}.transport"
+                       and _server_of(k).rpartition(".")[2] == name)  # type: ignore[union-attr]
+
         for name in sorted({m.name for m in (*self.old.mcp, *self.new.mcp)}):
             a, b = entries(self.old, name), entries(self.new, name)
             src = "sheath.toml or agents/"   # the declaring agent is not recorded
             if len(a) != len(b):
+                if (declared(self.old, name), declared(self.new, name)) == (len(a), len(b)):
+                    continue   # the declarations' own lines say it
                 if not a or not b:
                     verb = "added" if b else "removed"
                     detail = f'server "{name}" {verb}'
                 else:
                     detail = f'server "{name}" declared by {len(b)} agents (locked: {len(a)})'
-                self.add("mcp", "+" if len(b) > len(a) else "-", f"mcp.{name}",
+                self.add("mcp", "+" if len(b) > len(a) else "-", f"mcp[{name}]",
                          f"{detail} ({src})", src, False)
                 continue
             ra = sorted(m.server or "unknown" for m in a)
             rb = sorted(m.server or "unknown" for m in b)
             if ra != rb:
-                self.add("mcp", "~", f"mcp.{name}",
+                self.add("mcp", "~", f"mcp[{name}]",
                          f'server "{name}" reports as {"/".join(rb)} (locked: {"/".join(ra)})',
                          None, False)
 

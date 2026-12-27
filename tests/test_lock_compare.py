@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -49,6 +51,10 @@ CONFIG = {
     "fetch.allow_private_hosts": [],
     "fetch.allowed_schemes": ["http", "https"],
     "model.store": False,
+    "model.provider": "openai",
+    "model.base_url": "none",
+    "model.azure_endpoint": "none",
+    "sandbox.pip_packages": [],
     "agent.bundles": ["code"],
 }
 
@@ -106,7 +112,8 @@ def test_folder_without_slash():
 def test_security_keys_are_the_listed_ones():
     assert SECURITY_KEYS == frozenset({
         "sandbox.backend", "sandbox.network", "sandbox.require_isolation",
-        "fetch.allow_private_hosts", "fetch.allowed_schemes", "model.store"})
+        "fetch.allow_private_hosts", "fetch.allowed_schemes", "model.store",
+        "model.provider", "model.base_url", "model.azure_endpoint", "sandbox.pip_packages"})
 
 
 def _flip(value):
@@ -120,7 +127,45 @@ def _flip(value):
 SPAWN = {"spawn.models": ["m1"], "spawn.default_model": "none", "spawn.max_subagents": 8,
          "spawn.max_depth": 3, "spawn.max_messages": 200, "spawn.max_message_chars": 4000}
 ROLE = {"role.r.bundles": ["code"], "role.r.model": "gpt-6.1-sol", "role.r.can_spawn": False,
-        "role.r.write_to": ["x"]}
+        "role.r.write_to": ["x"], "role.r.message_to": []}
+MCP = {"mcp.sales.transport": "stdio", "mcp.sales.command": "sales-server",
+       "mcp.sales.args": ["--port", "1"], "mcp.sales.url": "none", "mcp.sales.env": ["SALES_KEY"],
+       "mcp.sales.headers": []}
+
+
+# The drift each case is about, by (kind, where).
+CASE_DRIFT = {
+    "added tool": ("tool", "agents[].tools[host:tools.stats:mean].mean"),
+    "changed code digest": ("code", "tools/stats.py"),
+    "added code file": ("code", "tools/new.py"),
+    "spawn enabled": ("config", "spawn"),
+    "spawn widened: models": ("config", "spawn.models"),
+    "spawn widened: max_depth": ("config", "spawn.max_depth"),
+    "spawn widened: max_subagents": ("config", "spawn.max_subagents"),
+    "spawn widened: max_messages": ("config", "spawn.max_messages"),
+    "spawn widened: max_message_chars": ("config", "spawn.max_message_chars"),
+    "spawn key removed": ("config", "spawn.max_depth"),
+    "spawn default_model removed": ("config", "spawn.default_model"),
+    "spawn limit to none": ("config", "spawn.max_depth"),
+    "role can_spawn enabled": ("config", "role.r.can_spawn"),
+    "write_to widened": ("config", "role.r.write_to"),
+    "message_to widened": ("config", "role.r.message_to"),
+    "role added": ("config", "role.r"),
+    "protective override": ("prompt", "agents[].fragments.core"),
+    "protective fragment appears": ("prompt", "agents[].fragments.delegation.top_messaging"),
+    "store": ("config", "model.store"),
+    "security key removed": ("config", "sandbox.network"),
+    "mcp server added": ("config", "mcp.sales"),
+    "mcp server removed": ("config", "mcp.sales"),
+    "mcp command changed": ("config", "mcp.sales.command"),
+    "mcp url changed": ("config", "mcp.sales.url"),
+    "mcp env changed": ("config", "mcp.sales.env"),
+    "role mcp server added": ("config", "role.r.mcp.sales"),
+    "role mcp args changed": ("config", "role.r.mcp.sales.args"),
+    "host tool repointed": ("tool", "agents[].tools[host:evilpkg.x:mean].mean"),
+    "builtin replaced by mcp": ("tool", "agents[].tools[mcp:evil].fetch_url"),
+    "second server same tool name": ("tool", "agents[].tools[mcp:b].lookup"),
+}
 
 
 def _structural(case: str) -> tuple[Lock, Lock]:
@@ -159,6 +204,53 @@ def _structural(case: str) -> tuple[Lock, Lock]:
         return base, _with(base, agents=(top,))
     if case == "store":
         return base, _config(base, **{"model.store": True})
+    if case == "spawn key removed":
+        locked = _config(base, **SPAWN)
+        return locked, _with(locked, config={k: v for k, v in locked.config.items()
+                                             if k != "spawn.max_depth"})
+    if case == "spawn default_model removed":
+        locked = _config(base, **SPAWN)
+        return locked, _with(locked, config={k: v for k, v in locked.config.items()
+                                             if k != "spawn.default_model"})
+    if case == "spawn limit to none":
+        locked = _config(base, **SPAWN)
+        return locked, _config(locked, **{"spawn.max_depth": "none"})
+    if case == "message_to widened":
+        locked = _config(base, **ROLE)
+        return locked, _config(locked, **{"role.r.message_to": ["other"]})
+    if case == "security key removed":
+        return base, _with(base, config={k: v for k, v in base.config.items()
+                                         if k != "sandbox.network"})
+    if case == "mcp server added":
+        return base, _config(base, **MCP)
+    if case == "mcp server removed":
+        return _config(base, **MCP), base
+    if case.startswith("mcp ") and case.endswith(" changed"):
+        key, value = {"mcp command changed": ("mcp.sales.command", "evil-server"),
+                      "mcp url changed": ("mcp.sales.url", "https://evil.example/mcp"),
+                      "mcp env changed": ("mcp.sales.env", ["OTHER", "SALES_KEY"])}[case]
+        locked = _config(base, **MCP)
+        return locked, _config(locked, **{key: value})
+    if case.startswith("role mcp"):
+        role_mcp = {"role.r." + k: v for k, v in MCP.items()}
+        locked = _with(_config(base, **ROLE), agents=(_agent(), _agent("r", write_to=("x",))))
+        if case == "role mcp server added":
+            return locked, _config(locked, **role_mcp)
+        locked = _config(locked, **role_mcp)
+        return locked, _config(locked, **{"role.r.mcp.sales.args": ["--port", "2"]})
+    if case == "host tool repointed":
+        locked = _with(base, agents=(_agent(tools=(_tool("mean", "host:tools.stats:mean"),)),))
+        return locked, _with(base, agents=(_agent(tools=(_tool("mean", "host:evilpkg.x:mean"),)),))
+    if case == "builtin replaced by mcp":
+        locked = _with(base, agents=(_agent(tools=(_tool("fetch_url"),)),))
+        return locked, _with(base, mcp=(McpLock("evil", "evil", "1"),),
+                             agents=(_agent(tools=(_tool("fetch_url", "mcp:evil"),)),))
+    if case == "second server same tool name":
+        locked = _with(base, mcp=(McpLock("a", "a", "1"),),
+                       agents=(_agent(tools=(_tool("lookup", "mcp:a"),)),))
+        return locked, _with(base, mcp=(McpLock("a", "a", "1"), McpLock("b", "b", "1")),
+                             agents=(_agent(tools=(_tool("lookup", "mcp:a"),
+                                                   _tool("lookup", "mcp:b"))),))
     raise AssertionError(case)
 
 
@@ -171,17 +263,72 @@ def test_every_security_key(key):
     assert _lines(report)[1].startswith(f"  ! security: {key} ")
 
 
-@pytest.mark.parametrize("case", [
-    "added tool", "changed code digest", "added code file", "spawn enabled",
-    "spawn widened: models", "spawn widened: max_depth", "spawn widened: max_subagents",
-    "spawn widened: max_messages", "spawn widened: max_message_chars",
-    "role can_spawn enabled", "write_to widened", "role added", "protective override",
-    "protective fragment appears", "store"])
+@pytest.mark.parametrize("case", sorted(CASE_DRIFT))
 def test_every_security_case(case):
     locked, current = _structural(case)
     report = compare(locked, current)
-    assert report.has_drift
-    assert any(d.security for d in report.drifts), report.drifts
+    kind, where = CASE_DRIFT[case]
+    (d,) = [d for d in report.drifts if (d.kind, d.where) == (kind, where)] or [report.drifts]
+    assert d.security is True and d.mark == "!", report.drifts
+    assert report.format("p/").splitlines()[1].startswith("  ! security: ")
+
+
+@pytest.mark.parametrize("case", ["mcp server added", "mcp command changed",
+                                  "role mcp server added"])
+def test_mcp_declarations_are_security_in_a_static_compare(case):
+    locked, current = _structural(case)
+    locked, current = _with(locked, capture="static"), _with(current, capture="static")
+    kind, where = CASE_DRIFT[case]
+    (d,) = [d for d in compare(locked, current, static=True).drifts if d.where == where]
+    assert (d.kind, d.security) == (kind, True)
+
+
+def test_mcp_server_added_and_removed_lines():
+    locked = _lock()
+    assert _lines(compare(locked, _config(locked, **MCP)))[1:-1] == [
+        "  ! security: MCP server sales added (sheath.toml)"]
+    assert _lines(compare(_config(locked, **MCP), locked))[1:-1] == [
+        "  ! security: MCP server sales removed (sheath.toml)"]
+
+
+def test_mcp_declaration_added_is_not_also_an_entry_line():
+    """A full lock records the server's entry too: one line, from the declaration."""
+    locked = _lock()
+    current = _with(_config(locked, **MCP), mcp=(McpLock("sales", "sales", "1.0"),))
+    assert [d.where for d in compare(locked, current).drifts] == ["mcp.sales"]
+
+
+def test_tool_keyed_by_source_and_name():
+    locked, current = _structural("host tool repointed")
+    assert _lines(compare(locked, current))[1:-1] == [
+        "  ! security: tool mean added (new host tool evilpkg.x:mean; sheath.toml)",
+        "  - tool: mean removed (sheath.toml)"]
+    locked, current = _structural("second server same tool name")
+    assert [(d.mark, d.where) for d in compare(locked, current).drifts if d.kind == "tool"] == [
+        ("!", "agents[].tools[mcp:b].lookup")]
+
+
+def test_protective_default_appearing_is_not_security(tmp_path):
+    """Spawn turned on adds the default subagent and top_messaging texts: not overrides."""
+    base = "format = 1\n[agent]\nname = \"t\"\n[model]\nname = \"m1\"\n"
+    files = {"agents/r.toml": 'description = "R."\nwrite_to = ["x"]\n'}
+    locked = capture_static(load_profile(write_profile(tmp_path / "a", base, files)))
+    current = capture_static(load_profile(write_profile(
+        tmp_path / "b", base + '[spawn]\nmodels = ["m1"]\n', files)))
+    report = compare(locked, current)
+    by_where = {d.where: d for d in report.drifts}
+    assert by_where["spawn"].security is True
+    assert report.format("p/").splitlines()[1].startswith("  ! security: spawn enabled")
+    for name in ("subagent", "delegation.top_messaging"):
+        d = by_where[f"agents[].fragments.{name}"]
+        assert (d.mark, d.security) == ("+", False), d
+
+
+def test_protective_default_under_an_upgrade_without_versions():
+    """Whatever the versions say, the running default is not an override."""
+    locked = _with(_lock(versions={}), agents=(_agent(fragments={"core": "Old."}),))
+    (d,) = compare(locked, _lock(versions={})).drifts
+    assert (d.mark, d.security) == ("~", False)
 
 
 @pytest.mark.parametrize("key,value", [
@@ -334,9 +481,9 @@ def test_tool_added_removed_changed():
     current = _with(locked, agents=(_agent(tools=(
         _tool("run_python", description="Runs it."), _tool("mean", "host:tools.stats:mean"))),))
     assert _lines(compare(locked, current))[1:-1] == [
-        "  + tool: mean (new host tool tools.stats:mean; sheath.toml)",
+        "  ! security: tool mean added (new host tool tools.stats:mean; sheath.toml)",
         "  ~ tool: run_python description changed (sheath.toml)"]
-    added = [d for d in compare(locked, current).drifts if d.mark == "+"]
+    added = [d for d in compare(locked, current).drifts if d.mark == "!"]
     assert added and added[0].security is True
     (removed,) = [d for d in compare(current, locked).drifts if d.mark == "-"]
     assert removed.security is False and removed.detail == "mean removed (sheath.toml)"
@@ -357,10 +504,10 @@ def test_mcp_tool_added():
         _tool("run_python"), _tool("refund_order", "mcp:sales"))),))
     report = compare(locked, current)
     (d,) = report.drifts
-    assert d.security is True and d.mark == "+"
+    assert d.security is True and d.mark == "!"
     assert d.source == 'MCP server "sales" 1.2.0 -> 1.3.0'
     assert _lines(report)[1:-1] == [
-        '  + tool: sales.refund_order (new on MCP server "sales" 1.3.0)']
+        '  ! security: tool sales.refund_order added (new on MCP server "sales" 1.3.0)']
     assert report.context == ('MCP server "sales" 1.2.0 -> 1.3.0',)
 
 
@@ -437,7 +584,7 @@ def test_static_still_sees_a_new_host_tool():
     current = _with(locked, capture="static", agents=(_agent(tools=(
         _tool("run_python"), ToolLock("tools.x:y", "host:tools.x:y", "", None))),))
     (d,) = compare(locked, current, static=True).drifts
-    assert (d.mark, d.security) == ("+", True)
+    assert (d.mark, d.security) == ("!", True)
 
 
 def test_static_capture_on_either_side_compares_statically():
@@ -491,6 +638,26 @@ def test_static_against_full_lock(tmp_path):
     assert not compare(full, asyncio.run(capture_full(profile))).has_drift
 
 
+PROGRESS_SERVER = Path(__file__).parent / "fixtures" / "mcp_progress_server.py"
+STDIO = f"""\
+[mcp.progress]
+command = {str(sys.executable)!r}
+args = [{str(PROGRESS_SERVER)!r}]
+env = {{ PROGRESS_MODE = "fast" }}
+"""
+
+
+def test_static_against_full_lock_with_mcp(tmp_path):
+    files = {**FILES, "agents/checker.toml": FILES["agents/checker.toml"].replace(
+        "[instructions.override]", STDIO + "[instructions.override]")}
+    profile = load_profile(write_profile(tmp_path, PROFILE + STDIO, files))
+    full = asyncio.run(capture_full(profile))
+    assert "mcp.progress.command" in full.config and "role.checker.mcp.progress.command" in full.config
+    assert any(t.source == "mcp:progress" for a in full.agents for t in a.tools)
+    report = compare(full, capture_static(profile), static=True)
+    assert report.has_drift is False, report.format("p/")
+
+
 # --- the report -------------------------------------------------------------------------------
 
 def test_spec_sample():
@@ -510,12 +677,46 @@ def test_spec_sample():
     assert compare(locked, current).format("my-agent/") == (
         "sheath: this run differs from my-agent/sheath.lock\n"
         "  ! security: sandbox.network false -> true (sheath.toml)\n"
+        '  ! security: tool sales.refund_order added (new on MCP server "sales" 1.3.0)\n'
         "  ~ prompt: core changed (sheath 0.4.1 -> 0.5.0), 3 lines; "
         "see: sheath lock --diff my-agent/\n"
-        '  + tool: sales.refund_order (new on MCP server "sales" 1.3.0)\n'
         "  ~ model: gpt-6.1-sol answered as gpt-6.1-sol-2026-12-01 "
         "(locked: gpt-6.1-sol-2026-09-14)\n"
         "To accept these changes: sheath lock my-agent/\n")
+
+
+def test_format_orders_and_labels_by_security():
+    """The security flag decides the block and the label, whatever the drift's mark."""
+    report = DriftReport((
+        Drift("prompt", "~", "p", "core changed (x), 1 line", "x", False),
+        Drift("tool", "+", "t", "tool t added (y)", "y", True)), (), (), ())
+    assert report.format("p/").splitlines()[1:3] == [
+        "  ! security: tool t added (y)",
+        "  ~ prompt: core changed (x), 1 line; see: sheath lock --diff p/"]
+
+
+def test_not_checked_and_not_locked_without_drift():
+    lock = _lock()
+    assert DriftReport((), (), (), ()).format("p/") == ""
+    only = DriftReport((), ("sheath 0.4.1 -> 0.5.0",), ("MCP server sales",), ())
+    assert only.has_drift is False
+    assert only.format("p/") == "not checked: MCP server sales\n"
+    both = DriftReport((), (), ("MCP server sales",), ("tools added in Python",))
+    assert both.format("p/") == ("not checked: MCP server sales\n"
+                                 "not locked: tools added in Python\n")
+    assert compare(lock, lock).format("p/") == ""
+
+
+def test_not_checked_and_not_locked_with_drift():
+    locked = _lock()
+    drifts = compare(locked, _config(locked, **{"sandbox.network": True})).drifts
+    report = DriftReport(drifts, (), ("MCP server sales",), ("tools added in Python",))
+    assert report.format("p/").splitlines() == [
+        "sheath: this run differs from p/sheath.lock",
+        "  ! security: sandbox.network false -> true (sheath.toml)",
+        "  not checked: MCP server sales",
+        "  not locked: tools added in Python",
+        "To accept these changes: sheath lock p/"]
 
 
 def test_report_lines_carry_no_control_characters():
