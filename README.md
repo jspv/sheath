@@ -111,7 +111,7 @@ OPENAI_API_KEY=sk-...        # required by the default OpenAI client (see "Bring
 TAVILY_API_KEY=tvly-...      # optional — enables web_search / web_extract
 ```
 
-`TAVILY_API_KEY` is read from the environment, then from `./.env` in the current working directory. Constructing a `Sheath` does not export `.env` into the process environment; the built-in OpenAI client reads `.env` itself.
+`TAVILY_API_KEY` is read from the environment, then from `./.env` in the current working directory. Constructing a `Sheath` does not export `.env` into the process environment; the built-in OpenAI client reads `./.env` itself when the file exists, and otherwise only the environment (so exporting `OPENAI_API_KEY` works without a `.env`).
 
 ### Quickstart: CLI
 
@@ -537,7 +537,7 @@ h = Sheath(prompt_overrides=PromptOverrides(
 
 Validation fails early: an unknown fragment or tool name, a `replace` that drops a placeholder the fragment needs, an empty tool description, or an `Override` with both or neither of `replace` and `append` raises an error. `overrides.protective_overrides()` returns the names of the overridden fragments that are protective, so a host can log or refuse them.
 
-A [profile](#profiles-configure-sheath-without-code) sets the same overrides from files: `instructions/<fragment>.md` replaces a fragment, `instructions/<fragment>.append.md` appends to it, and `[instructions.override]` / `[tool_descriptions]` in `sheath.toml` do either; see [`docs/customizing.md`](docs/customizing.md).
+A [profile](#profiles-configure-sheath-without-code) sets the same overrides from files: `instructions/<fragment>.md` replaces a fragment, `instructions/<fragment>.append.md` appends to it, `[instructions.override]` in `sheath.toml` does either, and `[tool_descriptions]` replaces a built-in tool's description; see [`docs/customizing.md`](docs/customizing.md).
 
 `prompt_overrides=` is accepted in the same places as `behaviors=`, with the same rules: a per-call value that is not `None` replaces the default whole, a declared sub-agent role takes only its own `SubagentSpec(prompt_overrides=...)`, and a spawned sub-agent inherits its creator's.
 

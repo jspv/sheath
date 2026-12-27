@@ -47,8 +47,10 @@ loop ends.
   `format = 1` is required; unknown keys are errors; every error names the file, the dotted key
   and the fix; paths that leave the folder are refused unread; secrets are only
   `{ env = "NAME" }`. Load-time notices flag the local sandbox, sandbox network access, internal
-  fetch hosts, every MCP server, unset or literal-looking secrets, overrides of protective
-  fragments, and a custom model endpoint (naming the key variable and the host it is sent to).
+  fetch hosts, every MCP server, unset or literal-looking secrets (an unset `[model] api_key`
+  variable included), overrides of protective fragments, and a custom model endpoint (naming
+  the key variable and the host it is sent to). A role whose bundles are outside the top
+  agent's, or that sets `message_to` without a `[spawn]` table, is an error at load.
 - **New:** `load_profile(path)` (offline: runs no code, opens no connection) returning a frozen
   `Profile`, or raising `ProfileError` with every problem; `Sheath.from_profile(profile_or_path,
   root_dir=None, **kwargs)`, where any `Sheath(...)` keyword replaces the profile's value
@@ -61,9 +63,15 @@ loop ends.
 - **New:** CLI subcommands `sheath init <dir> [--name] [--export-instructions]`,
   `sheath validate <dir>` (offline), `sheath run <dir> "<task>" [-v] [--root]` and
   `sheath schema [--role]` (JSON Schema for `sheath.toml` and role files, generated from the
-  loader's key table). The bare `sheath "<task>"` form keeps working with its defaults.
+  loader's key table). A profile or setup mistake in `sheath run` (including an unset MCP
+  `{ env }` variable) prints as `error:` lines with exit 1, never a traceback. The bare
+  `sheath "<task>"` form keeps working with its defaults.
 - **New:** the customization guide, `docs/customizing.md`, and a worked example profile,
   `examples/profiles/csv-analyst/`.
+- **Fix:** the built-in OpenAI client (the default path, for the top agent and for sub-agents)
+  no longer requires a `./.env` file: it reads `./.env` when the file exists, and otherwise only
+  the environment. Before, a missing `./.env` raised `FileNotFoundError` even with
+  `OPENAI_API_KEY` exported.
 - **Behavior change:** the bare `sheath "<task>"` now keeps the run's workspace and prints its
   path as `[session: ...]` (before, it deleted the workspace and then printed the deleted
   path). `sheath run` does the same. Without `--root`, workspaces accumulate under

@@ -77,25 +77,32 @@ ok: demo
 It is **offline only**: it never imports code from `tools/`, starts an MCP server or contacts the
 model. It checks that a `tools.*` reference names a module file that exists and that an
 installed package's top-level name is importable, but `ok` does not mean that your tools import
-cleanly or that the endpoint answers. Only `sheath run` shows that. Two cross-checks also happen
-only when the agent is built: a role's `bundles` must lie within the top agent's `bundles`, and a
-role's `message_to` needs a `[spawn]` table (section 6).
+cleanly or that the endpoint answers. Only `sheath run` shows that. It also checks across
+files: a role's `bundles` must lie within the top agent's, and a role that sets `can_spawn` or
+`message_to` needs a `[spawn]` table in `sheath.toml` (section 6).
 
 **Notices are not errors.** They are where unsafe or unusual settings surface: the local
 sandbox, sandbox network access, internal fetch hosts, every MCP server, an unset `{ env }`
 variable, a value that looks like a credential, a custom model endpoint and the key it receives,
-and any override of a protective fragment. Read each one and keep the setting deliberately, or
+including an unset `[model] api_key` variable, and any override of a protective fragment. Read each one and keep the setting deliberately, or
 fix it.
 
 ### `sheath run`
 
 `sheath run <dir> "<task>" [-v] [--root R]` loads the profile (notices go to stderr), builds the
-agent (this is when `tools/` code is imported), runs the task once with the profile's model,
-prints the answer, and exits 0; 1 if the profile has errors or the run did not complete; 2 when
-no usable container runtime is found. It calls the real model, so it costs money, and it needs a
-container runtime (podman or docker) unless the profile sets `[sandbox] backend = "local"` (no
-isolation; it prints a notice) or `SHEATH_SANDBOX_BACKEND=local` is set. `-v` prints live tool
-status to stderr.
+agent (this is when `tools/` code is imported), runs the task once with the profile's model and
+prints the answer. `-v` prints live tool status to stderr. A run needs:
+
+- the model's key: `OPENAI_API_KEY` for the default endpoint, or the variable `[model] api_key`
+  names, in the environment or in `./.env` in the current directory;
+- a container runtime (podman or docker), unless the profile sets `[sandbox] backend = "local"`
+  (no isolation; it prints a notice) or `SHEATH_SANDBOX_BACKEND=local` is set;
+- the model spend: every run calls the real model, so it costs money.
+
+It exits 0 on success. It exits 1 when the profile has errors, when building the agent fails
+(for example an MCP server's `{ env }` variable is unset; these print as `error:` lines, like
+`validate`'s), or when the run did not complete. It exits 2 when no usable container runtime is
+found.
 
 **The workspace is kept.** `sheath run`, like the bare `sheath "<task>"`, keeps the run's
 workspace and prints its path last, as `[session: ...]`. It holds every script, handle and file
@@ -337,6 +344,8 @@ Each file `agents/<name>.toml` declares one sub-agent role the top agent can del
 name is a letter followed by up to 63 letters, digits, `_` or `-`. Its prompt is
 `agents/<name>.md` when that exists, or the file `prompt = "..."` names.
 
+The example assumes a second role, `agents/checker.toml`, and a `[spawn]` table:
+
 ```toml
 # agents/reader.toml
 description = "Reads the supplied files and writes a summary of each to agents/reader/."  # required
@@ -344,7 +353,7 @@ bundles = ["files"]           # omit to use the top agent's; must lie within the
 model = "gpt-5-mini"          # omit to use [model] name; built with the profile's client
 max_round_trips = 12
 write_to = ["notes"]          # workspace paths it may write besides agents/reader/
-message_to = ["checker"]      # other roles it may message (needs [spawn])
+message_to = ["checker"]      # other roles it may message (needs [spawn]; agents/checker.toml)
 can_spawn = false             # true gives it spawn_subagent (needs [spawn])
 
 [behaviors]
@@ -382,8 +391,8 @@ max_messages = 200
 max_message_chars = 4000
 ```
 
-Omit the table for no spawning and no messaging. A role's `can_spawn` and `message_to` need it;
-`validate` checks `can_spawn` but not yet `message_to`, which fails when the agent is built.
+Omit the table for no spawning and no messaging. A role's `can_spawn` and a non-empty
+`message_to` need it, and `validate` says so when it is missing.
 `[limits] subagent_max_concurrent` and `subagent_task_timeout_s` bound how many sub-agents work
 at once and for how long.
 
@@ -448,9 +457,8 @@ store = false            # true lets the provider store responses (sheath sends 
 ```
 
 - **`openai`, the default endpoint.** sheath's built-in OpenAI client, reading `OPENAI_API_KEY`
-  from the environment or `./.env`. The built-in default client requires a `./.env` file in the
-  current directory, even when the key is exported. `api_key = { env = "NAME" }` makes it use
-  another variable instead.
+  from the environment or, when the file exists, `./.env` in the current directory.
+  `api_key = { env = "NAME" }` makes it use another variable instead.
 - **`openai` with `base_url`**, any OpenAI-compatible endpoint. It requires
   `api_key = { env = "NAME" }`, so that `OPENAI_API_KEY` is never sent to another host:
 
@@ -494,7 +502,7 @@ result = agent.solve("Percent change in total revenue, Q2 to Q3?")
 print(result.final_text, result.session_dir)
 ```
 
-`load_profile` returns a frozen `Profile` (`name`, `description`, `model`, `bundles`,
+`load_profile` returns a frozen `Profile` (`root`, the resolved folder; `name`, `description`, `model`, `bundles`,
 `behaviors`, `config`, `agent_instructions`, `prompt_overrides`, `tools`, `mcp`, `subagents`,
 `spawn`, `notices`). Inspect it, or adjust it with `dataclasses.replace`, before building.
 `Sheath.from_profile` also accepts the folder path directly, and raises `ProfileError` when a
@@ -545,8 +553,12 @@ Each of these is true today, whatever the profile says. Each comes with what to 
 2. **An exception raised by a host tool reaches the model as an opaque failure.** Return an
    `Error: ...` string instead, naming only what the model passed in (never a path, a secret or
    internal state it did not supply).
-3. **Host tools run in the host process, outside the sandbox.** Validate every argument, and
-   pass any path through `sheath.paths.safe_path(root, path)` before touching it.
+3. **Host tools run in the host process, outside the sandbox.** Validate every argument. sheath
+   does not tell a host tool where the run's workspace is, so a tool cannot confine a path to it.
+   Prefer tools that take values rather than paths (the agent can read a file and pass what it
+   needs). A tool that must touch files should work in one directory the host chooses, and pass
+   every model-supplied path through `sheath.safe_path(that_directory, path)`, which refuses
+   anything that resolves outside it.
 4. **MCP servers make their own network calls, which the egress guard does not filter.**
    Declare only servers you trust, limit them with `allowed_tools`, and give them credentials
    scoped to what the agent needs.

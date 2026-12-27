@@ -17,9 +17,9 @@ Plan for piece 2: [`2026-12-26-profile-folder-loader-cli.md`](superpowers/plans/
 - **Piece 2, the profile folder: delivered on `feat/profiles`** (`load_profile`,
   `Sheath.from_profile`, `sheath init` / `validate` / `run` / `schema`, the JSON Schema, the
   customization guide `docs/customizing.md` and the `examples/profiles/csv-analyst/` example).
-  Known gaps: `validate` does not yet check that a role's `bundles` lie within the top agent's,
-  or that a role's `message_to` has a `[spawn]` table (both fail when the agent is built); an
-  optional limit cannot be set back to unbounded from TOML.
+  Known gaps: an optional limit cannot be set back to unbounded from TOML; some values sheath
+  refuses only when it builds the agent (for example `subagent_max_concurrent = 0` with roles)
+  pass `validate` and fail at `sheath run`, which prints them as `error:` lines.
 - Piece 3, the lock (`sheath lock`): next.
 - Piece 4, profile tests (`sheath test`) and the coding-agent guide's test loop: next. The
   guide's session-migration and hazards sections shipped with piece 2.

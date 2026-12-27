@@ -27,8 +27,10 @@ This folder defines one sheath agent. It is meant to be edited by a person or a 
 2. `sheath validate <dir>` until it prints `ok`. It is offline only: it never imports `tools/`
    code, starts MCP servers or contacts the model, so `ok` does not mean tools load or the
    endpoint works. Only `sheath run` shows that.
-3. `sheath run <dir> "<task>"`. It calls the real model (it costs money) and needs a
-   container runtime unless the profile opts into the local sandbox (which adds a notice).
+3. `sheath run <dir> "<task>"`. It calls the real model (it costs money). It needs the model's
+   key, `OPENAI_API_KEY` (or the variable `[model] api_key` names), in the environment or in
+   `./.env`, and a container runtime unless the profile opts into the local sandbox (which adds
+   a notice).
 4. Read the answer and the kept workspace printed as `[session: ...]`.
 5. Iterate.
 
