@@ -4,7 +4,7 @@ Status of work beyond the shipped v0.5.0 surface. The README documents what exis
 this file tracks what doesn't yet. Per-item design specs and phased plans live in
 `docs/superpowers/specs/` and `docs/superpowers/plans/`.
 
-Last reviewed: 2026-12-26 (against agent-framework-core 1.29.0).
+Last reviewed: 2026-12-27 (against agent-framework-core 1.29.0).
 
 ## In progress
 
@@ -12,6 +12,7 @@ Last reviewed: 2026-12-26 (against agent-framework-core 1.29.0).
 Design: [`2026-12-26-agent-profiles-design.md`](superpowers/specs/2026-12-26-agent-profiles-design.md).
 Plan for piece 1: [`2026-12-26-prompt-fragments-and-behaviors.md`](superpowers/plans/2026-12-26-prompt-fragments-and-behaviors.md).
 Plan for piece 2: [`2026-12-26-profile-folder-loader-cli.md`](superpowers/plans/2026-12-26-profile-folder-loader-cli.md).
+Plan for piece 3: [`2026-12-26-profile-lock.md`](superpowers/plans/2026-12-26-profile-lock.md).
 - **Piece 1, prompt fragments and behaviors: delivered on `feat/prompt-fragments-behaviors`**
   (named instruction fragments with overrides; opt-in plan, todos and verify).
 - **Piece 2, the profile folder: delivered on `feat/profiles`** (`load_profile`,
@@ -20,7 +21,14 @@ Plan for piece 2: [`2026-12-26-profile-folder-loader-cli.md`](superpowers/plans/
   Known gaps: an optional limit cannot be set back to unbounded from TOML; some values sheath
   refuses only when it builds the agent (for example `subagent_max_concurrent = 0` with roles)
   pass `validate` and fail at `sheath run`, which prints them as `error:` lines.
-- Piece 3, the lock (`sheath lock`): next.
+- **Piece 3, the lock: delivered on `feat/profile-lock`** (`sheath lock` with `--check`,
+  `--static`, `--diff` and `--probe`; `lock_profile` / `check_profile` / `diff_profile`; a drift
+  check on every conversation of a profile-built `Sheath`, reported as `SheathDriftWarning` and
+  a status event; the guide's section 11 and the example's `sheath.lock`). Known gaps: sub-agents
+  spawned at run time are not checked at run time (their template and the spawn policy are
+  locked); the snapshot check covers the top agent's first response only; MCP `args`, `env`
+  and `headers` are redacted on a best-effort basis, and a token in a URL path cannot be
+  detected.
 - Piece 4, profile tests (`sheath test`) and the coding-agent guide's test loop: next. The
   guide's session-migration and hazards sections shipped with piece 2.
 

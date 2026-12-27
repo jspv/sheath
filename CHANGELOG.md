@@ -86,12 +86,53 @@ loop ends.
   path). `sheath run` does the same. Without `--root`, workspaces accumulate under
   `./.sheath/runs/`; delete old ones with `rm -rf .sheath/runs`.
 
+### The profile lock
+- **New:** `sheath lock <dir>` writes `sheath.lock`, a TOML record of what a profile folder turns
+  into: versions, the effective configuration (defaults included), each agent's model, each
+  agent's own instructions, fragments, the instructions it is sent and its tools (description
+  and schema in full text, never hashes), each MCP server's declaration and reported version,
+  and a sha256 of every file under `tools/`. It builds the agents with recording clients and
+  connects MCP servers only to list their tools; it calls no model. Secrets never enter it:
+  `{ env }` values are recorded by name, `search.api_key` is left out, and MCP `args`, `env` and
+  `headers` are redacted on a best-effort basis (a token in a URL path cannot be detected).
+  Re-locking prints the changes from the previous lock.
+- **New:** `sheath lock <dir> --check` (exit 0 clean, 1 drift, 3 an MCP server could not be
+  reached; drift wins), `--check --static` (files only: no imports, no MCP servers, no secrets,
+  for CI), `--diff` (a unified diff against a fresh capture, writing nothing) and `--probe`
+  (records the model id each configured model answers as, spawn models included: one minimal
+  call per model, the only path that calls a model). `sheath validate` also prints static drift
+  as notices.
+- **New:** drift reports list security-relevant changes first, marked `!` (sandbox, fetch and
+  model-endpoint keys, `sandbox.pip_packages` and `preinstalled`, an added tool or bundle,
+  `behaviors.todos` turned on, a code digest, spawn and role widening, any MCP declaration
+  change, a protective-fragment override, `default_options.store`), then the other changes by
+  kind; each line names its source file, and the report ends with `To accept these changes:
+  sheath lock <dir>`. A version change alone is not drift: it is context, named as the possible
+  source of the other lines.
+- **New:** every conversation of a `Sheath` built with `Sheath.from_profile` (and so every
+  `sheath run`) is compared with the lock: the top agent's first request, each declared role's
+  first request, the static drift and the top agent's model snapshot. Drift never changes the
+  request or stops the run; it is reported once per conversation as a status event
+  (`tool="sheath"`), a `SheathDriftWarning` (a `UserWarning`) and, in the CLI, on stderr.
+  `warnings.filterwarnings("error", category=SheathDriftWarning)` escalates it: the top agent's
+  drift raises before the request reaches the model, and a role's stops that role and is raised
+  when the turn ends. A profile without a lock runs with a one-line notice. What a host adds in
+  Python (tools, `agent_kwargs`, middleware, a client, AG-UI frontend tools, keyword overrides)
+  is never locked and is named on one `not locked: ...` line. Sub-agents spawned at run time
+  are not checked.
+- **New:** `lock_profile`, `check_profile`, `diff_profile`, `Lock`, `LockError`, `DriftReport`
+  and `SheathDriftWarning` in the Python API; the guide's section 11, "Pinning a profile:
+  sheath.lock"; and `examples/profiles/csv-analyst/sheath.lock`. The profile template's
+  `AGENTS.md` loop now ends with `sheath lock --diff` and `sheath lock`.
+
 ### Fixed
 - **Fix:** an agent-framework `FunctionTool` given as a tool (for example a `@tool`-decorated
   function, in `tools=` or a profile's `[tools]`) now reaches the model under its own name,
   description and parameter schema, and runs as itself (its own result parser first); sheath
   only adds the spill of a large return. Before, it was sent as `tool`, described by the
   framework's class docstring.
+- **Behavior change:** because each conversation now gets its own copy of such a tool, a
+  `FunctionTool`'s `max_invocations` counts calls per conversation, not per process.
 
 ## 0.5.0 — 2026-12-26
 
