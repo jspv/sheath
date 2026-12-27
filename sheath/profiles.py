@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from .behaviors import Behaviors
 from .bundles import BUNDLE_TOOL_NAMES
@@ -300,14 +300,30 @@ def parse_overrides(table: Mapping[str, Any] | None, tool_table: Mapping[str, An
 
 # --- tool references and MCP servers -----------------------------------------------------------
 
-_CREDENTIAL_KEY = re.compile(r"(?i)(token|secret|passw(or)?d|api[_-]?key|auth|credential)")
+_CREDENTIAL_WORDS = frozenset({"token", "secret", "password", "passwd", "auth", "authorization",
+                               "credential", "credentials", "apikey"})
 _CREDENTIAL_PREFIXES = ("sk-", "ghp_", "gho_", "xoxb-", "xoxp-", "AKIA")
 _LONG_TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{32,}")
 
 
+def _name_is_credential(name: str) -> bool:
+    """Whether a key names a credential, by whole words: ``API_KEY``, ``X-Auth-Token``,
+    ``GITHUB_TOKEN`` and ``AUTH_MODE`` match (``auth`` is a word of the last, so it is noticed
+    too: the notice is advisory and never shows a value); ``AUTHOR`` does not."""
+    words = [w.lower() for w in re.split(r"[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])", name) if w]
+    return (any(w in _CREDENTIAL_WORDS for w in words)
+            or any(a == "api" and b == "key" for a, b in zip(words, words[1:])))
+
+
 def _looks_like_credential(name: str, value: str) -> bool:
-    return bool(_CREDENTIAL_KEY.search(name) or value.startswith(_CREDENTIAL_PREFIXES)
+    return bool(_name_is_credential(name) or value.startswith(_CREDENTIAL_PREFIXES)
                 or _LONG_TOKEN.fullmatch(value))
+
+
+def _url_has_credentials(url: str) -> bool:
+    parts = urlsplit(url)
+    return bool(parts.username or parts.password
+                or any(_name_is_credential(k) for k, _ in parse_qsl(parts.query)))
 
 
 def _dotenv_names() -> set[str]:
@@ -424,6 +440,12 @@ def parse_tools_and_mcp(tools_table: Mapping[str, Any] | None,
         notices.append(Problem(
             file, base, "makes its own network calls, which the egress guard does not filter.",
             "declare only servers you trust, and set allowed_tools to the tools needed."))
+        if has_url and _url_has_credentials(raw["url"]):
+            notices.append(Problem(
+                file, _join(base, "url"),
+                "contains what looks like a credential (user info, or a secret query "
+                "parameter).",
+                "move it to a header: headers = { Authorization = { env = \"NAME\" } }."))
         for table_name in ("env", "headers"):
             for entry, value in raw.get(table_name, {}).items():
                 key = _join(_join(base, table_name), entry)

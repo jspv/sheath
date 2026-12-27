@@ -127,7 +127,7 @@ def test_all_problems_reported(tmp_path):
     (_toml(extra="[limits]\nmax_output_tokens = true"), "limits.max_output_tokens"),
     (_toml(extra='[sandbox]\nnetwork = "yes"'), "sandbox.network"),
     (_toml(agent='bundles = "code"'), "agent.bundles"),
-    (_toml(extra="[sandbox]\npip_packages = [1]"), "sandbox.pip_packages"),
+    (_toml(extra="[sandbox]\npip_packages = [1]"), "sandbox.pip_packages[0]"),
     (_toml(extra="[sandbox]\ntimeout_s = true"), "sandbox.timeout_s"),
     (_toml(model="name = 3").replace('name = "gpt-6.1-sol"\n', ""), "model.name"),
     (_toml(top="sandbox = 3"), "sandbox"),
@@ -347,7 +347,7 @@ def test_instructions_not_utf8(tmp_path):
 
 def test_unknown_bundle(tmp_path):
     [problem] = _on(_errors(tmp_path, _toml(agent='bundles = ["code", "shell"]')),
-                    "agent.bundles")
+                    "agent.bundles[1]")
     assert "shell" in problem.message
     for name in ("code", "files", "web", "deliver"):
         assert name in problem.fix
@@ -528,8 +528,8 @@ def test_problems_name_the_given_file():
 def test_pattern_applies_per_array_item():
     _, problems = _check({"description": "d", "refs": ["a:b", "nope", "c:d"]})
     [problem] = problems
-    assert problem.key == "refs"
-    assert "item 2" in problem.message
+    assert problem.key == "refs[1]"
+    assert "item" not in problem.message
     assert "mod:attr" in problem.fix
 
 

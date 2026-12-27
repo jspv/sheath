@@ -57,7 +57,8 @@ def test_package_init_reference(tmp_path):
 def test_bad_refs(tmp_path, ref, files):
     problems = _errors(tmp_path, f'[tools]\npython = ["json:dumps", "{ref}"]\n', files)
     [problem] = problems
-    assert problem.key.startswith("tools.python")
+    assert problem.key == "tools.python[1]"
+    assert "item" not in problem.message
     assert "Fix:" in str(problem)
     if ref.startswith("no_such"):
         assert "not importable in this environment" in problem.message
@@ -224,3 +225,40 @@ def test_parse_names_the_given_file(tmp_path):
     assert {p.key for p in problems} == {"tools.python[0]", "mcp.s", "mcp.s.args"}
     assert tools == ()
     assert "s" not in mcp
+
+
+@pytest.mark.parametrize("url", [
+    "https://user:pw0rd@mcp.example/x",
+    "https://mcp.example/x?api_key=abc123",
+    "https://mcp.example/x?a=1&access_token=abc123",
+])
+def test_url_credentials_are_noticed(tmp_path, url):
+    p = _load(tmp_path, f'[mcp.s]\nurl = "{url}"\n')
+    [notice] = [n for n in p.notices if n.key == "mcp.s.url"]
+    assert "header" in notice.fix
+    assert url not in _text(p.notices) and "abc123" not in _text(p.notices)
+    assert "pw0rd" not in _text(p.notices)
+
+
+def test_url_credentials_never_appear_in_problems(tmp_path):
+    problems = _errors(tmp_path, '[mcp.s]\nurl = "ftp://user:pw0rd@x.example/?token=abc123"\n')
+    assert "pw0rd" not in _text(problems) and "abc123" not in _text(problems)
+
+
+def test_plain_url_has_no_credential_notice(tmp_path):
+    p = _load(tmp_path, '[mcp.s]\nurl = "https://mcp.example/x?page=2&author=bob"\n')
+    assert not [n for n in p.notices if n.key == "mcp.s.url"]
+
+
+@pytest.mark.parametrize("name", ["API_KEY", "X-Auth-Token", "GITHUB_TOKEN", "DB_PASSWORD",
+                                  "ApiKey", "authToken", "AUTH_MODE", "apikey"])
+def test_credential_names_match(tmp_path, name):
+    p = _load(tmp_path, f'[mcp.s]\ncommand = "uv"\nenv = {{ "{name}" = "zq9" }}\n')
+    assert any(n.key.startswith("mcp.s.env") and "credential" in n.message
+               for n in p.notices)
+
+
+@pytest.mark.parametrize("name", ["AUTHOR", "AUTHORITY", "KEYBOARD", "TOKENIZER", "MONKEY"])
+def test_non_credential_names_do_not_match(tmp_path, name):
+    p = _load(tmp_path, f'[mcp.s]\ncommand = "uv"\nenv = {{ {name} = "zq9" }}\n')
+    assert not [n for n in p.notices if "credential" in n.message]

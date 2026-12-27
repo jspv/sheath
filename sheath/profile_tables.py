@@ -201,6 +201,12 @@ def _kind(value: Any) -> str:
     return type(value).__name__
 
 
+class _ItemError(str):
+    """A message about one item of an array; ``index`` is its 0-based position."""
+
+    index: int
+
+
 def _coerce(value: Any, tp: Any) -> tuple[Any, str | None]:
     """``(converted, None)`` when ``value`` fits the annotation ``tp``, else ``(None, message)``.
     Arrays become tuples, an integer becomes a float where a float is declared, a boolean is
@@ -219,10 +225,12 @@ def _coerce(value: Any, tp: Any) -> tuple[Any, str | None]:
         if not isinstance(value, list):
             return None, f"expected {_describe(tp)}; got {_kind(value)}."
         items = []
-        for i, item in enumerate(value, start=1):
+        for i, item in enumerate(value):
             converted, error = _coerce(item, typing.get_args(tp)[0])
             if error is not None:
-                return None, f"item {i}: {error}"
+                message = _ItemError(error)
+                message.index = i
+                return None, message
             items.append(converted)
         return tuple(items), None
     if tp is bool:
@@ -406,14 +414,15 @@ class _Checker:
             return True, out
         converted, error = _coerce(value, form)
         if error is not None:
-            self.problem(dotted, error, _type_fix(name, key), file=file)
+            at = f"{dotted}[{error.index}]" if isinstance(error, _ItemError) else dotted
+            self.problem(at, str(error), _type_fix(name, key), file=file)
             return False, None
         if key.pattern is not None:
             strings = converted if isinstance(converted, tuple) else (converted,)
             for i, s in enumerate(strings, start=1):
                 if isinstance(s, str) and not re.fullmatch(key.pattern, s):
-                    where = f"item {i}: " if isinstance(converted, tuple) else ""
-                    self.problem(dotted, f"{where}is not {key.pattern_hint}.",
+                    at = f"{dotted}[{i - 1}]" if isinstance(converted, tuple) else dotted
+                    self.problem(at, f"is not {key.pattern_hint}.",
                                  f"write it as {key.pattern_hint}.", file=file)
                     return False, None
         if key.nonempty and converted == ():
