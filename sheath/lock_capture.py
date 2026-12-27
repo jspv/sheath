@@ -18,23 +18,27 @@ import importlib.metadata as md
 import json
 import os
 import platform
+import re
 import sys
 import tempfile
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from .behaviors import Behaviors
 from .bundles import subagent_instructions
 from .handles import HandleStore
 from .lock import AgentLock, CodeLock, Lock, LockError, ToolLock
 from .paths import PathEscapesRootError, safe_path
+from .profile_tools import _name_is_credential
 from .profiles import Profile
 from .prompts import PromptOverrides, render
 from .session import Session
 
 __all__ = [
+    "REVIEWED_CONFIG_KEYS",
     "WORKSPACE",
     "capture_code",
     "capture_config",
@@ -50,6 +54,16 @@ WORKSPACE = "<workspace>"   # stands in for the workspace path in any captured t
 _NOT_LIMITS = ("model", "root_dir", "cleanup", "sandbox", "fetch", "search", "documents")
 _MODEL_KEYS = ("provider", "base_url", "azure_endpoint", "api_version", "client_factory",
                "store")
+_URL_KEYS = ("base_url", "azure_endpoint")
+
+# A captured key whose name suggests a secret stops the capture unless it is listed here, so a
+# secret-bearing config field added later cannot reach a lock before someone decides how to
+# record it. Each entry was reviewed: model.api_key holds "env:NAME", the two token keys are
+# counts. A role's own name is not checked (role.<name>.* keys are matched with it replaced).
+REVIEWED_CONFIG_KEYS = ("model.api_key", "limits.max_output_tokens",
+                        "limits.max_context_window_tokens")
+_SECRETISH = re.compile(r"key|token|secret|password", re.IGNORECASE)
+_ROLE_PREFIX = re.compile(r"^role\.[^.]+\.")
 
 
 def capture_static(profile: Profile) -> Lock:
@@ -144,7 +158,10 @@ def capture_config(profile: Profile) -> dict[str, Any]:
         out.update(_flat("spawn", profile.spawn))
     model = profile.model
     for key in _MODEL_KEYS:
-        out[f"model.{key}"] = _value(getattr(model, key))
+        value = getattr(model, key)
+        if key in _URL_KEYS and value is not None:
+            value = _redact_url(value)
+        out[f"model.{key}"] = _value(value)
     out["model.api_key"] = "none" if model.api_key is None else f"env:{model.api_key.name}"
     for name, role in profile.subagents.items():
         p = f"role.{name}"
@@ -155,7 +172,39 @@ def capture_config(profile: Profile) -> dict[str, Any]:
         out[f"{p}.message_to"] = _value(role.message_to)
         out[f"{p}.write_to"] = _value(role.write_to)
         out.update(_flat(f"{p}.behaviors", role.behaviors or Behaviors()))
+    _refuse_secretish(out)
     return out
+
+
+def _refuse_secretish(config: Mapping[str, Any]) -> None:
+    for key in config:
+        named = _ROLE_PREFIX.sub("role.<name>.", key)
+        if _SECRETISH.search(named) and key not in REVIEWED_CONFIG_KEYS:
+            raise LockError(f"config key {key!r} looks like it holds a secret and has not been "
+                            "reviewed for the lock; record it by reference (as model.api_key "
+                            "is) or leave it out, then add it to REVIEWED_CONFIG_KEYS.")
+
+
+def _redact_url(url: str) -> str:
+    """``url`` with its user info shown as ``***`` and the value of each query parameter that
+    names a credential replaced by ``***``; anything else as written."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "***"
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = "***@" + netloc.rpartition("@")[2]
+    query = parts.query
+    if query:
+        pairs = [p.partition("=") for p in query.split("&")]
+        if any(_name_is_credential(unquote(k)) for k, _, _ in pairs):
+            query = "&".join(
+                k + (sep and "=" + ("***" if _name_is_credential(unquote(k)) else v))
+                for k, sep, v in pairs)
+    if (netloc, query) == (parts.netloc, parts.query):
+        return url
+    return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
 
 
 def capture_models(profile: Profile) -> dict[str, str]:
@@ -170,30 +219,50 @@ def capture_models(profile: Profile) -> dict[str, str]:
 
 def capture_code(profile: Profile) -> tuple[CodeLock, ...]:
     """A sha256 of every file under the profile's ``tools/`` folder (``__pycache__`` and
-    ``*.pyc`` excluded), by path relative to the folder. A link out of the folder is never
-    read: its digest is of the link's target path."""
+    ``*.pyc`` excluded), by path relative to the folder. A linked folder that stays inside the
+    profile folder is walked like any other; a link out of the folder (file or folder) is never
+    read, nor is a link back to a folder being walked: its digest is of the link's target."""
     root = profile.root
     folder = root / "tools"
     if not folder.is_dir():
         return ()
     out: list[CodeLock] = []
-    for here, dirs, files in os.walk(folder, followlinks=False):
-        dirs[:] = [d for d in dirs if d != "__pycache__"]
-        for name in files:
-            if name.endswith(".pyc"):
-                continue
-            path = Path(here) / name
-            rel = path.relative_to(root).as_posix()
+    _walk(root, folder, "tools", {folder.resolve()}, out)
+    return tuple(sorted(out, key=lambda c: c.path))
+
+
+def _link_digest(path: Path) -> str:
+    target = os.fsencode(os.readlink(path))
+    return hashlib.sha256(b"link: " + target).hexdigest()
+
+
+def _walk(root: Path, here: Path, rel_here: str, walking: set[Path],
+          out: list[CodeLock]) -> None:
+    """Digest the files under ``here`` (reached as ``rel_here``); ``walking`` holds the
+    resolved folders on the way down, so a link loop ends."""
+    for entry in sorted(os.scandir(here), key=lambda e: e.name):
+        rel = f"{rel_here}/{entry.name}"
+        path = Path(entry.path)
+        if entry.is_symlink():
             try:
                 target = safe_path(root, rel)
-            except PathEscapesRootError:
-                data = b"link outside the profile folder: " + os.fsencode(os.readlink(path))
-            else:
-                if not target.is_file():
-                    continue
-                data = target.read_bytes()
-            out.append(CodeLock(rel, hashlib.sha256(data).hexdigest()))
-    return tuple(sorted(out, key=lambda c: c.path))
+            except (PathEscapesRootError, OSError):
+                out.append(CodeLock(rel, _link_digest(path)))
+                continue
+            if target.is_dir():
+                if target in walking:
+                    out.append(CodeLock(rel, _link_digest(path)))
+                else:
+                    _walk(root, path, rel, walking | {target}, out)
+                continue
+            if target.is_file() and not entry.name.endswith(".pyc"):
+                out.append(CodeLock(rel, hashlib.sha256(target.read_bytes()).hexdigest()))
+            continue
+        if entry.is_dir(follow_symlinks=False):
+            if entry.name != "__pycache__":
+                _walk(root, path, rel, walking | {path.resolve()}, out)
+        elif entry.is_file(follow_symlinks=False) and not entry.name.endswith(".pyc"):
+            out.append(CodeLock(rel, hashlib.sha256(path.read_bytes()).hexdigest()))
 
 
 # --- agents -----------------------------------------------------------------------------------
@@ -265,6 +334,9 @@ def static_agents(profile: Profile) -> tuple[AgentLock, ...]:
             frags["delegation.provider"] = render("delegation.provider", ov)
         if spawn is not None:
             frags["delegation.top_messaging"] = render("delegation.top_messaging", ov)
+            # Every child it spawns gets its overrides, this preamble among them: locked as the
+            # template, since each child's path and grants are filled in when it is spawned.
+            frags["subagent"] = render("subagent", ov, path="<path>", grants="<grants>")
         agents = [AgentLock(
             path="", fragments={k: _scrub(v, roots) for k, v in frags.items()},
             instructions=None,

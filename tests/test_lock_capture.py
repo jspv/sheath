@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sys
 
 import pytest
@@ -358,6 +359,43 @@ def test_static_is_deterministic(tmp_path):
 
 # --- the same text a run sends --------------------------------------------------------------
 
+_BUILTIN = {*CORE_TOOL_NAMES, *(n for names in BUNDLE_TOOL_NAMES.values() for n in names)}
+
+
+class SchemaRecorder(RecordingChatClient):
+    """Also records the JSON Schema of each function tool it is sent, by name."""
+
+    def __init__(self, script) -> None:
+        super().__init__(script)
+        self.schemas: dict[str, str] = {}
+
+    def _inner_get_response(self, *, messages, stream, options, **kwargs):
+        for t in options.get("tools") or []:
+            if hasattr(t, "parameters"):
+                self.schemas.setdefault(t.name, json.dumps(t.parameters(), sort_keys=True,
+                                                           indent=1))
+        return super()._inner_get_response(messages=messages, stream=stream, options=options,
+                                           **kwargs)
+
+
+# Locked as templates, not sent as such: input_trees only when a tree is staged, and the top
+# agent's subagent preamble only to the children it spawns.
+_NOT_SENT = {"": {"input_trees", "subagent"}}
+
+
+def _assert_sent(agent, request, schemas) -> None:
+    for name, body in agent.fragments.items():
+        if name in _NOT_SENT.get(agent.path, {"input_trees"}):
+            continue
+        assert body in request.instructions, name
+    locked = {t.name: t for t in agent.tools if t.source == "builtin"}
+    sent = {n for n in request.tools if n in _BUILTIN}
+    assert sent == set(locked)
+    for name, t in locked.items():
+        assert request.tools[name] == t.description, name
+        assert schemas[name] == t.parameters, name
+
+
 def test_fragments_match_a_real_run(tmp_path):
     folder = write_profile(tmp_path, BASE + """\
 [behaviors]
@@ -373,43 +411,24 @@ read_file = "Read one file."
 """, {"agents/a.toml": 'description = "A."\n'})
     profile = load_profile(folder)
     lock = capture_static(profile)
-    schemas: dict[str, str] = {}
-
-    class SchemaRecorder(RecordingChatClient):
-        def _inner_get_response(self, *, messages, stream, options, **kwargs):
-            for t in options.get("tools") or []:
-                if hasattr(t, "parameters"):
-                    schemas.setdefault(t.name, json.dumps(t.parameters(), sort_keys=True,
-                                                          indent=1))
-            return super()._inner_get_response(messages=messages, stream=stream,
-                                               options=options, **kwargs)
-
     client = SchemaRecorder([text("ok")])
     Sheath.from_profile(profile, client=client, client_factory=fake_client_factory).solve("go")
-    request = client.requests[0]
-    top = _agent(lock)
-    for name, body in top.fragments.items():
-        if name == "input_trees":
-            continue     # per run: only sent when a tree is staged
-        assert body in request.instructions, name
-    for t in top.tools:
-        if t.source == "builtin":
-            assert request.tools[t.name] == t.description, t.name
-            assert schemas[t.name] == t.parameters, t.name
+    _assert_sent(_agent(lock), client.requests[0], client.schemas)
 
 
 def test_role_fragments_match_a_real_run(tmp_path):
     folder = write_profile(tmp_path, BASE + '[spawn]\nmodels = ["m1"]\nmax_depth = 2\n', {
+        "instructions/core.append.md": "TOP-ONLY-CORE.\n",
         "agents/a.toml": ('description = "A."\ncan_spawn = true\nbundles = ["files"]\n'
                           'write_to = ["shared/./x"]\n[behaviors]\nverify = true\ntodos = true\n'
                           '[tool_descriptions]\nread_file = "A reads."\n'
                           '[instructions.override]\nsubagent = { append = "Table." }\n')})
     profile = load_profile(folder)
     lock = capture_static(profile)
-    built: list[RecordingChatClient] = []
+    built: list[SchemaRecorder] = []
 
-    def factory(model: str) -> RecordingChatClient:
-        built.append(RecordingChatClient([text("done")]))
+    def factory(model: str) -> SchemaRecorder:
+        built.append(SchemaRecorder([text("done")]))
         return built[-1]
 
     top = RecordingChatClient([
@@ -419,12 +438,136 @@ def test_role_fragments_match_a_real_run(tmp_path):
         tool_call("background_agents_get_task_results", {"task_id": 1}, "c3"),
         text("ok")])
     Sheath.from_profile(profile, client=top, client_factory=factory).solve("go")
-    (request,) = [r for c in built for r in c.requests][:1]
+    (client,) = [c for c in built if c.requests]
+    request = client.requests[0]
     a = _agent(lock, "a")
     assert a.write_to == ("shared/x",)
-    for name, body in a.fragments.items():
-        if name == "input_trees":
-            continue
-        assert body in request.instructions, name
-    for t in a.tools:
-        assert request.tools[t.name] == t.description, t.name
+    assert "TOP-ONLY-CORE." not in request.instructions
+    assert "TOP-ONLY-CORE." not in a.fragments["core"]
+    _assert_sent(a, request, client.schemas)
+
+
+# --- what a spawned child inherits ------------------------------------------------------------
+
+def test_spawn_locks_the_top_agents_subagent_preamble(tmp_path):
+    lock = _capture(tmp_path, '[spawn]\nmodels = ["m1"]\n[instructions.override]\n'
+                              'subagent = { append = "SPAWNED-PREAMBLE-OVERRIDE." }\n')
+    preamble = _agent(lock).fragments["subagent"]
+    assert preamble == FRAGMENTS["subagent"].default + "\n\nSPAWNED-PREAMBLE-OVERRIDE."
+    assert "<path>" in preamble and "<grants>" in preamble      # filled per spawned child
+    assert "SPAWNED-PREAMBLE-OVERRIDE." in lock_to_toml(lock)
+
+
+def test_no_spawn_no_top_subagent_preamble(tmp_path):
+    lock = _capture(tmp_path, '[instructions.override]\nsubagent = { append = "X." }\n',
+                    {"agents/a.toml": 'description = "A."\n'})
+    assert "subagent" not in _agent(lock).fragments
+
+
+def test_a_spawning_roles_preamble_override_is_locked(tmp_path):
+    lock = _capture(tmp_path, '[spawn]\nmodels = ["m1"]\nmax_depth = 2\n', {
+        "agents/a.toml": ('description = "A."\ncan_spawn = true\n'
+                          '[instructions.override]\nsubagent = { replace = "Mine: <path> '
+                          '<grants> ROLE-CHILD-OVERRIDE." }\n')})
+    assert _agent(lock, "a").fragments["subagent"] == "Mine: a  ROLE-CHILD-OVERRIDE."
+
+
+# --- secrets in config ----------------------------------------------------------------------
+
+@pytest.mark.parametrize("key", ["base_url", "azure_endpoint"])
+def test_endpoint_credentials_never_reach_the_lock(tmp_path, monkeypatch, key):
+    monkeypatch.setenv("EXAMPLE_KEY", "k")
+    provider = "" if key == "base_url" else 'provider = "azure_openai"\n'
+    url = "https://user:tok-SECRET-1@models.example.test/v1?api_key=tok-SECRET-2&v=1"
+    lock = _capture(tmp_path, base=BASE.replace('name = "m1"\n', f'name = "m1"\n{provider}'
+                                                f'{key} = "{url}"\n'
+                                                'api_key = { env = "EXAMPLE_KEY" }\n'))
+    out = lock_to_toml(lock)
+    assert "tok-SECRET" not in out and "user:" not in out
+    assert lock.config[f"model.{key}"] == "https://***@models.example.test/v1?api_key=***&v=1"
+
+
+def test_plain_endpoint_unchanged(tmp_path, monkeypatch):
+    monkeypatch.setenv("EXAMPLE_KEY", "k")
+    url = "https://models.example.test:8443/v1?v=1"
+    lock = _capture(tmp_path, base=BASE.replace('name = "m1"\n', f'name = "m1"\nbase_url = '
+                                                f'"{url}"\napi_key = {{ env = "EXAMPLE_KEY" }}\n'))
+    assert lock.config["model.base_url"] == url
+
+
+_SECRETISH = re.compile(r"key|token|secret|password", re.IGNORECASE)
+
+
+def test_no_config_key_names_a_secret(tmp_path):
+    """Every config dataclass field is captured; a key whose name suggests a secret fails here
+    until it is reviewed and added to the capture's allow-list."""
+    from sheath.lock_capture import REVIEWED_CONFIG_KEYS
+
+    lock = _capture(tmp_path, '[spawn]\nmodels = ["m1"]\n', {
+        "agents/a.toml": 'description = "A."\n'})
+    flagged = {k for k in lock.config
+               if _SECRETISH.search(re.sub(r"^role\.[^.]+\.", "role.<name>.", k))}
+    assert flagged <= set(REVIEWED_CONFIG_KEYS)
+    assert "model.api_key" in REVIEWED_CONFIG_KEYS
+
+
+def test_a_new_secretish_config_field_fails(tmp_path):
+    import dataclasses
+
+    from sheath.lock import LockError
+
+    @dataclasses.dataclass
+    class FetchWithToken(FetchConfig):
+        auth_token: str = "tok-SECRET"
+
+    profile = load_profile(write_profile(tmp_path, BASE))
+    profile = dataclasses.replace(profile, config=dataclasses.replace(
+        profile.config, fetch=FetchWithToken()))
+    with pytest.raises(LockError, match="fetch.auth_token"):
+        capture_static(profile)
+
+
+def test_a_role_named_like_a_secret_is_fine(tmp_path):
+    lock = _capture(tmp_path, files={"agents/secret_keeper.toml": 'description = "S."\n'})
+    assert lock.config["role.secret_keeper.can_spawn"] is False
+
+
+# --- linked folders under tools/ ------------------------------------------------------------
+
+def test_a_linked_folder_inside_the_profile_is_walked(tmp_path):
+    import os
+
+    folder = write_profile(tmp_path, BASE, {"tools/__init__.py": "", "lib_real/x.py": "X=1\n"})
+    os.symlink(folder / "lib_real", folder / "tools" / "lib")
+    lock = capture_static(load_profile(folder))
+    assert [c.path for c in lock.code] == ["tools/__init__.py", "tools/lib/x.py"]
+    assert lock.code[1].sha256 == hashlib.sha256(b"X=1\n").hexdigest()
+
+
+def test_a_linked_folder_outside_the_profile_is_recorded_by_target(tmp_path):
+    import os
+
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "y.py").write_text("SECRET_CODE = 1\n", encoding="utf-8")
+    folder = write_profile(tmp_path, BASE, {"tools/__init__.py": ""})
+    os.symlink(outside, folder / "tools" / "ext")
+    lock = capture_static(load_profile(folder))
+    assert [c.path for c in lock.code] == ["tools/__init__.py", "tools/ext"]
+    assert lock.code[1].sha256 == hashlib.sha256(
+        b"link: " + os.fsencode(str(outside))).hexdigest()
+    # Retargeting the link changes its digest.
+    other = tmp_path / "other"
+    other.mkdir()
+    (folder / "tools" / "ext").unlink()
+    os.symlink(other, folder / "tools" / "ext")
+    assert capture_static(load_profile(folder)).code[1] != lock.code[1]
+
+
+def test_a_link_loop_under_tools_terminates(tmp_path):
+    import os
+
+    folder = write_profile(tmp_path, BASE, {"tools/__init__.py": ""})
+    os.symlink(folder / "tools", folder / "tools" / "again")
+    lock = capture_static(load_profile(folder))
+    assert [c.path for c in lock.code] == ["tools/__init__.py", "tools/again"]
