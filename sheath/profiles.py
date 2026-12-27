@@ -16,7 +16,7 @@ import os
 import tomllib
 import unicodedata
 import typing
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -29,7 +29,7 @@ from .paths import PathEscapesRootError, safe_path
 from .profile_tables import (NO_DEFAULT, Choice, Key, MapOf, Problem, Table, _Checker,  # noqa: F401
                              _coerce, _dataclass_keys, _describe, _join, _kind, _sentence,
                              _where, check_document)
-from .prompts import PromptOverrides
+from .prompts import FRAGMENTS, Override, PromptOverrides, _known_tool_names
 from .subagents import SpawnPolicy, validate_spawn_policy
 
 PROFILE_FILE = "sheath.toml"
@@ -119,6 +119,18 @@ PROFILE_DOCUMENT = Table(doc="A sheath profile (sheath.toml).", keys={
                                               "environment or in .env instead."})),
     "documents": Key(Table(target=DocumentConfig, doc="DocumentConfig fields.",
                            keys=_dataclass_keys(DocumentConfig))),
+    "instructions": Key(Table(doc="Overrides of the built-in instruction texts.", keys={
+        "override": Key(MapOf(
+            Key(Table(keys={
+                "replace": Key(str, doc="Replace the fragment's text."),
+                "append": Key(str, doc="Add a paragraph after the fragment's text."),
+            }), doc="Set exactly one of replace or append."),
+            doc="Fragment overrides, by fragment name (see `sheath instructions`)."),
+            doc="Overrides by fragment name; instructions/<fragment>.md files do the same."),
+    })),
+    "tool_descriptions": Key(MapOf(
+        Key(str, doc="The new description."),
+        doc="Replacement descriptions of built-in tools, by tool name.")),
     "spawn": Key(Table(target=SpawnPolicy,
                        doc="SpawnPolicy fields: bounds on sub-agents the model creates; omit the "
                            "table for no spawning.",
@@ -133,6 +145,89 @@ PROFILE_TABLES: Mapping[str, Table] = MappingProxyType(
 # The tables whose values become SheathConfig's nested configs (field name == table name).
 _CONFIG_PARTS = ("sandbox", "fetch", "search", "documents")
 
+
+
+# --- instruction overrides ---------------------------------------------------------------------
+
+def parse_overrides(table: Mapping[str, Any] | None, tool_table: Mapping[str, Any] | None, *,
+                    file: str, override_key: str = "instructions.override",
+                    tools_key: str = "tool_descriptions",
+                    folder_files: Sequence[tuple[str, str, Override]] | None = None,
+                    ) -> tuple[PromptOverrides | None, list[Problem], list[Problem]]:
+    """Merge the overrides one file declares into a ``PromptOverrides``.
+
+    ``table`` and ``tool_table`` are the checked values of the file's override table (fragment
+    name -> ``{replace}`` or ``{append}``) and tool-description table (tool name -> text), found
+    at ``override_key`` and ``tools_key``. ``folder_files`` holds ``(fragment, path, Override)``
+    read from ``instructions/``. Returns ``(overrides or None when nothing is overridden,
+    problems, notices)``; problems name ``file`` (or the folder file) and a key relative to it.
+    """
+    problems: list[Problem] = []
+    notices: list[Problem] = []
+    # fragment -> [(where it came from, file, key, override)]
+    found: dict[str, list[tuple[str, str, str, Override]]] = {}
+    known = ", ".join(FRAGMENTS)
+
+    for name, rel, ov in folder_files or ():
+        if name not in FRAGMENTS:
+            problems.append(Problem(rel, "", f"{name!r} is not a known instruction fragment.",
+                                    f"rename the file to one of: {known}."))
+            continue
+        found.setdefault(name, []).append((rel, rel, "", ov))
+    for name, raw in (table or {}).items():
+        key = _join(override_key, name)
+        if name not in FRAGMENTS:
+            problems.append(Problem(file, key, "is not a known instruction fragment.",
+                                    f"use one of: {known}."))
+            continue
+        if len(raw) != 1:
+            problems.append(Problem(file, key, "must set exactly one of replace or append.",
+                                    'write `{ replace = "..." }` or `{ append = "..." }`.'))
+            continue
+        found.setdefault(name, []).append((f"{file} {key}", file, key, Override(**raw)))
+
+    fragments: dict[str, Override] = {}
+    for name, sources in found.items():
+        if len(sources) > 1:
+            _, last_file, last_key, _ = sources[-1]
+            problems.append(Problem(
+                last_file, last_key,
+                "is set by more than one source: " + " and ".join(s[0] for s in sources) + ".",
+                "keep one of them."))
+            continue
+        where, src_file, src_key, ov = sources[0]
+        try:
+            PromptOverrides(fragments={name: ov})
+        except (TypeError, ValueError) as e:
+            problems.append(Problem(src_file, src_key, _sentence(str(e)),
+                                    "keep every <placeholder> of the default in the text; "
+                                    "it is filled in when the prompt is built."))
+            continue
+        fragments[name] = ov
+        if FRAGMENTS[name].protective:
+            notices.append(Problem(
+                src_file, src_key,
+                "overrides a fragment that carries a safety statement; the code still enforces "
+                "confinement, but the model is no longer told about it.",
+                "keep the safety statement in your text, or remove the override."))
+
+    descriptions: dict[str, str] = {}
+    tools = ", ".join(_known_tool_names())
+    for tool, text in (tool_table or {}).items():
+        key = _join(tools_key, tool)
+        if tool not in _known_tool_names():
+            problems.append(Problem(file, key, "is not a built-in tool.", f"use one of: {tools}."))
+            continue
+        try:
+            PromptOverrides(tool_descriptions={tool: text})
+        except (TypeError, ValueError) as e:
+            problems.append(Problem(file, key, _sentence(str(e)), "write a non-empty description."))
+            continue
+        descriptions[tool] = text
+
+    overrides = (PromptOverrides(fragments=fragments, tool_descriptions=descriptions)
+                 if fragments or descriptions else None)
+    return overrides, problems, notices
 
 
 # --- the loader ------------------------------------------------------------------------------
@@ -207,39 +302,73 @@ class _Loader(_Checker):
                          "correct the syntax at that line and column.")
             return None
 
-    def markdown(self, rel: str, *, key: str, explicit: bool) -> str | None:
+    def markdown(self, rel: str, *, key: str, explicit: bool,
+                 file: str = PROFILE_FILE) -> str | None:
         """The text of the Markdown file ``rel`` (from the folder), trailing newlines stripped.
         ``None`` when an implicit default is absent. A path that leaves the folder, through
         ``..``, an absolute path or a symlink, is an error and is never read."""
+        def problem(key: str, message: str, fix: str) -> None:
+            self.problem(key, message, fix, file=file)
+
         if not rel.strip():
-            self.problem(key, "is empty.",
+            problem(key, "is empty.",
                          "name a Markdown file in the profile folder, or remove the key.")
             return None
         if any(unicodedata.category(c).startswith("C") for c in rel):
-            self.problem(key, "contains a control character.", "name a plain file path.")
+            problem(key, "contains a control character.", "name a plain file path.")
             return None
         try:
             target = safe_path(self.root, rel)
             exists, is_file = target.exists(), target.is_file()
         except PathEscapesRootError:
-            self.problem(key, f"{json.dumps(rel)} resolves outside the profile folder; it was "
+            problem(key, f"{json.dumps(rel)} resolves outside the profile folder; it was "
                               "not read.",
                          "name a file inside the profile folder (paths are relative to it).")
             return None
         except (OSError, ValueError) as e:
-            self.problem(key, f"is not a usable path ({getattr(e, 'strerror', None) or e}).",
+            problem(key, f"is not a usable path ({getattr(e, 'strerror', None) or e}).",
                          "name a file inside the profile folder (paths are relative to it).")
             return None
         if not exists:
             if explicit:
-                self.problem(key, f"{json.dumps(rel)} does not exist.",
+                problem(key, f"{json.dumps(rel)} does not exist.",
                              "create it, or correct the path (relative to the profile folder).")
             return None
         if not is_file:
-            self.problem(key, f"{json.dumps(rel)} is not a file.", "name a Markdown file.")
+            problem(key, f"{json.dumps(rel)} is not a file.", "name a Markdown file.")
             return None
         text = self.read_text(target)
         return None if text is None else text.rstrip("\n")
+
+    def scan_instructions(self) -> list[tuple[str, str, Override]]:
+        """The overrides in ``instructions/``: ``<fragment>.md`` replaces and
+        ``<fragment>.append.md`` appends. Anything else in the folder is a problem."""
+        folder = self.root / "instructions"
+        if not folder.is_dir():
+            return []
+        found: list[tuple[str, str, Override]] = []
+        for entry in sorted(folder.iterdir(), key=lambda e: e.name):
+            rel = self.rel(entry) if entry.parent == folder else f"instructions/{entry.name}"
+            if entry.is_dir():
+                self.problem("", "is a folder; instructions/ holds only Markdown files.",
+                             "remove it, or move its files up into instructions/.", file=rel)
+                continue
+            if entry.suffix != ".md":
+                self.problem("", "is not a Markdown file.",
+                             "name overrides <fragment>.md or <fragment>.append.md, or remove "
+                             "the file.", file=rel)
+                continue
+            stem = entry.name[:-len(".md")]
+            append = stem.endswith(".append")
+            name = stem[:-len(".append")] if append else stem
+            text = self.markdown(rel, key="", explicit=True, file=rel)
+            if text is None:
+                continue
+            if not text.strip():
+                self.problem("", "is empty.", "write the text, or delete the file.", file=rel)
+                continue
+            found.append((name, rel, Override(append=text) if append else Override(replace=text)))
+        return found
 
     # -- rules across keys --
 
@@ -333,6 +462,17 @@ class _Loader(_Checker):
                                          key="agent.instructions",
                                          explicit="instructions" in raw_agent)
 
+        folder_files = self.scan_instructions()
+        overrides = None
+        if (PROFILE_FILE, "instructions") not in self.bad and \
+                (PROFILE_FILE, "tool_descriptions") not in self.bad:
+            overrides, found, notices = parse_overrides(
+                self.values.get("instructions", {}).get("override"),
+                self.values.get("tool_descriptions"), file=PROFILE_FILE,
+                folder_files=folder_files)
+            self.problems.extend(found)
+            self.notices.extend(notices)
+
         model = self.construct("model", ModelSpec, self.values.get("model", {}))
         behaviors = self.construct("behaviors", Behaviors, self.values.get("behaviors", {}))
         config = self.build_config(model.name if model is not None else None)
@@ -349,7 +489,7 @@ class _Loader(_Checker):
             behaviors=behaviors,
             config=config,
             agent_instructions=instructions,
-            prompt_overrides=None,
+            prompt_overrides=overrides,
             tools=(),
             mcp=MappingProxyType({}),
             subagents=MappingProxyType({}),

@@ -397,9 +397,11 @@ class _Checker:
                     self.problem(item_dotted, "is not a valid name.",
                                  f"use {form.name_hint or 'another name'}.", file=file)
                     continue
+                before = len(self.problems)
                 ok, converted = self.check_value(item, form.value, item_dotted, item_name,
                                                  file=file, tables=tables)
-                if ok:
+                # A named table with a problem inside is dropped whole, not returned half-checked.
+                if ok and len(self.problems) == before:
                     out[item_name] = converted
             return True, out
         converted, error = _coerce(value, form)
