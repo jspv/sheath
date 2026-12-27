@@ -883,7 +883,8 @@ CRM_URL=https://crm-test.example.com CRM_TOKEN=... sheath test my-agent
 ```
 
 The lock records the variable's name, not its value, so this is not drift. A tool in `tools/`
-can read its own variable the same way.
+can read an environment variable itself (`os.environ`) to choose its target; the lock digests
+the tool's code, not the variable.
 
 ### A test case
 
@@ -899,7 +900,8 @@ inputs = ["fixtures/sales.csv"]
 timeout_s = 300
 
 [[check]]
-answer_contains = "12.5"
+# The figure, bounded: accepts 12.5 and +12.50; rejects -12.5, 112.5 and 12.55.
+answer_matches = '(?<![\d.\-−])\+?12\.50?(?!\d)'
 
 [[check]]
 tool_called = "run_python"
@@ -921,7 +923,7 @@ The checks:
 
 | Check | Passes when |
 |---|---|
-| `answer_contains = "12.5"` | The final answer contains the text (case-sensitive). |
+| `answer_contains = "revenue"` | The final answer contains the text (case-sensitive). |
 | `answer_not_contains = "I estimate"` | The final answer does not contain the text. |
 | `answer_matches = '(?i)\beast\b'` | The Python regular expression matches somewhere in the answer (`re.search`). |
 | `tool_called = "run_python"` | The top agent or any sub-agent role called the tool. The report names which. |
@@ -941,6 +943,9 @@ The rules, checked when the cases load, before any case runs:
   an absolute path or a `..` segment is an error. An input that is a link resolving outside the
   folder is an error too. (A `file_exists` path that a link carries out of the workspace fails
   its check at run time, and what it points to is not looked at.)
+- An input that is the profile folder itself (`"."`), its `sheath.lock`, or a path through a
+  `.env` or `.sheath` is an error: staged, the model could read the secrets, the lock or old
+  workspaces. Name the fixture files, or a fixtures folder.
 - An input that does not exist, and a regular expression that does not compile, are errors.
 - A case has no `[behaviors]`, model or instructions of its own. It tests the profile as it is;
   to compare models, use `--model`.
@@ -949,8 +954,14 @@ The rules, checked when the cases load, before any case runs:
 
 **Make the expected answer exact, and say where it came from.** Put a small fixture in the
 profile, compute the answer from it by hand or with a script, and write the computation in a
-comment in the case, as the example does. Check the figure, not the wording around it:
-`answer_contains = "12.5"` passes for `12.5%` and for `+12.50%`.
+comment in the case, as the example does. Check the figure, not the wording around it, and
+bound the figure. A bare `answer_contains` with a number also matches bigger or negative
+numbers: `answer_contains = "12.5"` passes for `-12.5%`, `112.5%` and `12.55%`. The example's
+`answer_matches` above refuses a digit, a point or a minus sign before the figure and a digit
+after it, so it passes for `12.5%` and `+12.50%` and for none of those.
+
+Keep fixtures in a folder of their own, such as `fixtures/`, and stage that folder or its
+files. A folder input stages everything in it, so a fixtures folder should hold no secrets.
 
 Test cases and fixtures are not part of the agent: the lock does not record them, so adding or
 editing one is not drift. Only files under `tools/` are digested, so keep fixtures out of
@@ -983,14 +994,15 @@ The exit code:
 The text report has a summary line, then for each case `PASS`, `FAIL` or `ERROR`, each check
 with its result, the final answer, the tools used, the lock check's notices (`lock:`), and the
 kept workspace. Here the first case is from a real run of the example with the local sandbox
-(so the lock check reports the backend), and the second shows a wrong answer:
+(so the lock check reports the backend). The second is an illustrative wrong answer, not from
+a run:
 
 ```text
 $ SHEATH_SANDBOX_BACKEND=local sheath test csv-analyst --root work
 sheath test csv-analyst: 2 cases, 1 passed, 1 failed, 0 errors
 
 PASS revenue-change (28.9s)
-  pass answer_contains "12.5": the answer contains "12.5".
+  pass answer_matches "(?<![\\d.\\-\u2212])\\+?12\\.50?(?!\\d)": the answer matches "(?<![\\d.\\-\u2212])\\+?12\\.50?(?!\\d)" (found "+12.50").
   pass tool_called "run_python": tool "run_python" was called by the top agent.
   answer: **+12.50%** — total revenue increased from **800 in Q2** to **900 in Q3**.
 
@@ -1005,7 +1017,7 @@ PASS revenue-change (28.9s)
 
 FAIL top-region (23.2s)
   FAIL answer_matches "(?i)\\beast\\b": looked for a match of "(?i)\\beast\\b" in the answer; none found. Answer: "North, with 342."
-  FAIL answer_contains "382": looked for "382" in the answer; it is not there. Answer: "North, with 342."
+  FAIL answer_matches "(?<![\\d.,\\-\u2212])382(?![.,]?\\d)": looked for a match of "(?<![\\d.,\\-\u2212])382(?![.,]?\\d)" in the answer; none found. Answer: "North, with 342."
   pass tool_called "run_python": tool "run_python" was called by the top agent.
   answer: North, with 342.
   tools: run_python
@@ -1028,7 +1040,9 @@ is the top agent), `drift` (the lock notices, or `null`), `workspace`, `error` a
 When the cases cannot run (a wrong command line, a case file with errors, an unknown case, no
 cases), it gives `{"profile": ..., "errors": [...], "exit_code": 1}`; each error has `file`,
 `key`, `message` and `fix` when it came from a file, or `message` alone. `profile` is `null`
-when the command line could not be read.
+when the command line could not be read. An unexpected failure of `sheath test` itself gives
+the same form with `exit_code` 2, its message redacted of the profile's declared secrets. A
+tool's own `print()` goes to stderr under `--json`, so it cannot break the document.
 
 **`--model NAME`** runs the top agent on another model, to compare models on the same cases.
 It covers the top agent only: roles in `agents/` and spawned agents keep the model they have.
@@ -1062,18 +1076,25 @@ from sheath import test_profile
 
 report = test_profile("my-agent")        # every case; test_profile(path, ["name"]) for some
 print(report.format())                   # the text report
-assert report.cases and report.exit_code == 0, report.format()
+assert report.exit_code == 0, report.format()
 ```
 
 `test_profile(path, cases=None, *, model=None, jobs=1, root_dir=None, on_status=None,
 **kwargs)` takes a folder or a loaded `Profile`, and returns a `ProfileTestReport`:
-`.cases` (each a `CaseResult`), `.exit_code` (0, 1 or 2, as the CLI's for cases that ran),
-`.format()` (the text report) and `.to_json()` (the `--json` report as data). A profile with no
-cases gives an empty `.cases` and exit code 0, so check `report.cases` too. `atest_profile` is
-its async twin. Other keywords are `Sheath.from_profile` keywords (section 8), so a host can
-pass `on_publish=` or its own middleware. `model=` combined with a host `client=`, `config=`
-or `subagents=` raises `ValueError`, since those decide the model themselves. A profile or case
-file with errors raises `ProfileError`, before any case runs.
+`.cases` (each a `CaseResult`), `.exit_code` (0, 1 or 2, as the CLI's), `.format()` (the text
+report) and `.to_json()` (the `--json` report as data). A profile with no cases gives an empty
+`.cases` and exit code 1, as the CLI's. `atest_profile` is its async twin. Other keywords are
+`Sheath.from_profile` keywords (section 8), so a host can pass `on_publish=` or its own
+middleware.
+
+These raise before any case runs:
+
+- `jobs` below 1 raises `ValueError`.
+- `model=` combined with a host `client=`, `config=` or `subagents=` raises `ValueError`, since
+  those decide the model themselves.
+- A keyword that is not a `Sheath.from_profile` keyword (a typo) raises `TypeError`, as does
+  one of the runner's own (`_observe`, `_lock_folder`, `_lock_warn`, `_lock_check`).
+- A profile or case file with errors raises `ProfileError`.
 
 pytest does not collect `test_profile` or `atest_profile` when a test module imports them, so
 the code above can sit in a host's own test suite.

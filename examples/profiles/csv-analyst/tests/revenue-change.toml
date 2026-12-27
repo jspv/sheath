@@ -2,13 +2,13 @@
 # The expected figure comes from fixtures/sales.csv:
 #   Q2 total = 312 + 188 + 300 = 800; Q3 total = 342 + 176 + 382 = 900.
 #   percent_change(800, 900) = (900 - 800) / 800 * 100 = +12.50%.
-# "12.5" matches the answer whether the agent writes 12.5% or +12.50%.
 task = "What is the percent change in total revenue from Q2 to Q3?"
 inputs = ["fixtures/sales.csv"]
 timeout_s = 300
 
 [[check]]
-answer_contains = "12.5"
+# The figure, bounded: accepts 12.5 and +12.50; rejects -12.5, 112.5 and 12.55.
+answer_matches = '(?<![\d.\-−])\+?12\.50?(?!\d)'
 
 [[check]]
 tool_called = "run_python"   # the instructions say to compute every figure in run_python

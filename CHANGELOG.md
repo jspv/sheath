@@ -143,19 +143,23 @@ loop ends.
   `tool_not_called` (by the top agent or any role), `file_exists` (under the run's workspace)
   and `handle_kind`. Checks are deterministic; no model grades. Unknown keys, unknown checks,
   paths leaving the folder or workspace, missing inputs and bad regular expressions are errors
-  at load, naming the file, the key and the fix. A case has no behaviors or model of its own.
+  at load, naming the file, the key and the fix. So is an input that would show the model the
+  profile's own files: the folder itself, its `sheath.lock`, or a path through a `.env` or
+  `.sheath`. A case has no behaviors or model of its own.
   `sheath schema --test` prints the case schema.
 - **New:** `sheath test <dir> [case ...] [--model NAME] [-j N] [--json] [-v] [--root DIR]` runs
   each case in its own conversation with the real model and tools, keeps each workspace, and
   reports pass or fail per check, the answer, the tools used, the lock check's notices and the
   workspace. Exit 0 all pass, 1 a failed check (and for usage errors, case-file errors, unknown
   cases or no cases), 2 a run error; 2 wins. With `--json`, stdout is exactly one JSON document, error
-  paths included. `--model` replaces the top agent's model only (roles keep theirs), and the
+  paths included: a tool's `print()` goes to stderr, and an unexpected failure is an error
+  document with exit code 2. `--model` replaces the top agent's model only (roles keep theirs), and the
   report says so. Drift is reported, never failed, even when a host escalates
   `SheathDriftWarning`. One case's error or timeout does not stop the others.
 - **New:** `test_profile`, `atest_profile`, `ProfileTestReport` and `CaseResult` in the Python
-  API. pytest does not collect `test_profile` or `atest_profile` when a test module imports
-  them.
+  API. A report with no cases has exit code 1, as the CLI's. A keyword that is not a
+  `Sheath.from_profile` keyword raises `TypeError` before any case runs. pytest does not
+  collect `test_profile` or `atest_profile` when a test module imports them.
 - **New:** the guide's section 12, "Testing a profile: sheath test", and two test cases with a
   fixture CSV in `examples/profiles/csv-analyst/`. The profile template's `AGENTS.md` loop now
   runs `sheath test` between `sheath validate` and `sheath lock`; `sheath init` writes no

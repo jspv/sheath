@@ -297,29 +297,50 @@ def test_drift_is_reported_not_failed(tmp_path):
     assert report.exit_code == 0
 
 
+def _host_recorder(seen: list[tuple[str, str]], who: str):
+    """A host's own function middleware: records ``(who, tool)`` and calls on."""
+    from agent_framework import FunctionMiddleware
+
+    class HostRecorder(FunctionMiddleware):
+        async def process(self, context, call_next):
+            seen.append((who, str(context.function.name)))
+            await call_next()
+
+    return HostRecorder()
+
+
 def test_the_recorder_is_not_a_host_addition(tmp_path):
     """The runner's recorder is never named on the not-locked line, and the host's own
-    subagent_middleware is wrapped, not replaced."""
+    middleware (the top agent's agent_kwargs middleware and its subagent_middleware) still runs
+    beside it: wrapped, not replaced."""
     d = _profile(tmp_path, {"delegate": _case("delegate it", 'tool_called = "list_files"')},
                  files={"agents/helper.toml": HELPER})
     lock_profile(d)
     paths: list[str] = []
+    seen: list[tuple[str, str]] = []
 
-    def host_middleware(path: str):
+    def host_subagent_middleware(path: str):
         paths.append(path)
-        return []
+        return [_host_recorder(seen, f"host role {path}")]
 
     def factory(model: str):
         return StubChatClient([tool_call("list_files", {}, "r1"), text("role done")])
 
     client = ByTask({"delegate": [_start("helper"), _wait(), text("ok")]})
     report = test_profile(d, client=client, client_factory=factory,
-                          subagent_middleware=host_middleware, root_dir=tmp_path / "ws")
+                          subagent_middleware=host_subagent_middleware,
+                          agent_kwargs={"middleware": [_host_recorder(seen, "host top")]},
+                          root_dir=tmp_path / "ws")
     (case,) = report.cases
     assert case.error is None, case.error
-    assert case.drift == "not locked: subagent_middleware, client, client_factory"
+    assert case.drift == "not locked: middleware, subagent_middleware, client, client_factory"
     assert paths == ["helper"]
+    # The host's two middlewares saw the calls...
+    assert ("host role helper", "list_files") in seen
+    assert ("host top", "background_agents_start_task") in seen
+    # ...and so did the runner's recorder.
     assert ("helper", "list_files") in case.tools_used
+    assert (None, "background_agents_start_task") in case.tools_used
 
 
 def test_the_recorder_alone_adds_nothing_to_the_lock_report(tmp_path):
@@ -550,3 +571,26 @@ def test_model_with_a_host_value_is_refused_before_any_case_runs(tmp_path, keywo
     with pytest.raises(ValueError, match=keyword):
         asyncio.run(atest_profile(d, model="other", **{keyword: object()}))
     assert client.requests == {}
+
+
+def test_no_cases_gives_exit_1(tmp_path):
+    d = _profile(tmp_path, {"hi": _case("say hi", 'answer_contains = "ok"')})
+    report = test_profile(d, cases=[], client=ByTask({"say hi": [text("ok")]}),
+                          root_dir=tmp_path / "ws")
+    assert report.cases == () and report.exit_code == 1
+    assert ProfileTestReport(profile="p", model_override=None, cases=()).exit_code == 1
+
+
+@pytest.mark.parametrize("keyword", ["on_publsh", "_observe", "_lock_folder", "_lock_warn",
+                                     "_lock_check"])
+def test_a_bad_keyword_is_refused_once_before_any_case_runs(tmp_path, keyword):
+    d = _profile(tmp_path, {"a": _case("alpha", 'answer_contains = "x"'),
+                            "b": _case("beta", 'answer_contains = "x"')})
+    client = ByTask({"alpha": [text("x")], "beta": [text("x")]})
+    with pytest.raises(TypeError, match=keyword):
+        test_profile(d, client=client, root_dir=tmp_path / "ws", **{keyword: False})
+    with pytest.raises(TypeError, match=keyword):
+        asyncio.run(atest_profile(d, client=client, root_dir=tmp_path / "ws",
+                                  **{keyword: False}))
+    assert client.requests == {}
+    assert not (tmp_path / "ws").exists()

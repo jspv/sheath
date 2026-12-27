@@ -64,13 +64,25 @@ def test_example_cases_load():
 def test_example_expected_answers_follow_from_the_fixture():
     totals = _fixture_totals()
     q2, q3 = sum(totals["Q2"].values()), sum(totals["Q3"].values())
-    (change,) = _expected("revenue-change", "answer_contains")
-    assert float(change) == pytest.approx((q3 - q2) / q2 * 100)
+    x = (q3 - q2) / q2 * 100
+    assert _expected("revenue-change", "answer_contains") == []   # a bare figure is too loose
+    (change,) = _expected("revenue-change", "answer_matches")
+    for right in (f"{x:+.2f}%", f"{x:g}%", f"**{x:+.2f}%** of revenue", f"rose {x:g}."):
+        assert re.search(change, right), right
+    for wrong in (f"{-x:+.2f}%", f"{-x:g}%", f"\u2212{x:g}%", f"1{x:g}%", f"1{x:.2f}%",
+                  f"{x:g}5%", f"{x - 2:g}%"):
+        assert not re.search(change, wrong), wrong
     top = max(totals["Q3"], key=totals["Q3"].get)
-    assert _expected("top-region", "answer_contains") == [str(totals["Q3"][top])]
-    (pattern,) = _expected("top-region", "answer_matches")
-    assert re.search(pattern, top) and not any(
-        re.search(pattern, r) for r in totals["Q3"] if r != top)
+    value = totals["Q3"][top]
+    assert _expected("top-region", "answer_contains") == []
+    region, figure = _expected("top-region", "answer_matches")
+    assert re.search(region, top) and not any(
+        re.search(region, r) for r in totals["Q3"] if r != top)
+    for right in (f"{top}, with {value}.", f"{value}", f"{value}, the most"):
+        assert re.search(figure, right), right
+    for wrong in (f"1{value}", f"1,{value}", f"-{value}", f"{value}0", f"{value}.5",
+                  f"{value},000", *(str(v) for r, v in totals["Q3"].items() if r != top)):
+        assert not re.search(figure, wrong), wrong
 
 
 def _correct_client(answers: dict[str, str]) -> StubChatClient:
@@ -98,6 +110,18 @@ def test_example_cases_fail_for_a_wrong_answer(tmp_path, offline_run):
     wrong = {k: "About 10%, north." for k in ANSWERS}
     report = test_profile(EXAMPLE, root_dir=tmp_path / "r", _client=_correct_client(wrong))
     assert report.exit_code == 1, report.format()
+    # Both cases FAIL (a check failed), not ERROR (the run broke), and on the answer checks.
+    assert all(c.error is None and not c.passed for c in report.cases), report.format()
+    failed = {c.name: [(r.check.kind, r.check.value) for r in c.checks if not r.passed]
+              for c in report.cases}
+    assert failed == {
+        "revenue-change": [("answer_matches", v)
+                           for v in _expected("revenue-change", "answer_matches")],
+        "top-region": [("answer_matches", v) for v in _expected("top-region", "answer_matches")],
+    }
+    assert all(v for v in failed.values())
+    text_ = report.format()
+    assert "FAIL revenue-change" in text_ and "FAIL top-region" in text_
 
 
 def test_example_lock_unaffected_by_tests_folder(shipped_backend):
@@ -111,7 +135,7 @@ def test_example_lock_unaffected_by_tests_folder(shipped_backend):
 
 def test_guide_mentions_sheath_test():
     guide = GUIDE.read_text(encoding="utf-8")
-    for term in ("sheath test", "--json", "--model", "-j", "test_profile", "atest_profile",
+    for term in ("sheath test", "--json", "--model", "-j 4", "test_profile", "atest_profile",
                  "ProfileTestReport", "timeout_s", "sheath schema --test",
                  "sheath lock --check --static", *CHECK_KINDS):
         assert term in guide, term
@@ -179,3 +203,33 @@ def test_agents_md_sample_case_names_no_real_fixture():
     named = re.findall(r'inputs = \["([^"]+)"\]', body)
     assert named
     assert not any((EXAMPLE / path).exists() for path in named)
+
+
+def _report_check_lines(case_name: str, answer: str) -> list[str]:
+    """The check lines the text report prints for ``answer`` to the example's case."""
+    import json
+
+    from sheath.profile_tests import RunRecord, evaluate
+
+    (case,) = load_cases(EXAMPLE, [case_name])
+    run = RunRecord(final_text=answer, tools_used=((None, "run_python"),), handle_kinds=(),
+                    workspace=None)
+    out = []
+    for check in case.checks:
+        r = evaluate(check, run)
+        out.append(f"  {'pass' if r.passed else 'FAIL'} {check.kind} {json.dumps(check.value)}: "
+                   f"{r.detail}")
+    return out
+
+
+LIVE_ANSWER = ("**+12.50%** — total revenue increased from **800 in Q2** to **900 in Q3**.")
+
+
+def test_guide_sample_report_check_lines_are_what_evaluate_gives():
+    guide = GUIDE.read_text(encoding="utf-8")
+    sample = guide[guide.index("$ SHEATH_SANDBOX_BACKEND=local sheath test csv-analyst"):]
+    sample = sample[:sample.index("```")]
+    assert LIVE_ANSWER in sample
+    for line in [*_report_check_lines("revenue-change", LIVE_ANSWER),
+                 *_report_check_lines("top-region", "North, with 342.")]:
+        assert line + "\n" in sample, line

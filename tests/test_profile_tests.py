@@ -230,3 +230,51 @@ def test_handle_kind():
     bad = evaluate(Check("handle_kind", "dataframe"), run)
     assert not bad.passed and "dataframe" in bad.detail and "json" in bad.detail
     assert not evaluate(Check("handle_kind", "text"), _run()).passed
+
+
+# --- inputs that would show the model the profile's own files -----------------------------------
+
+PROFILE_FILES = {".env": "TOKEN=s\n", "sheath.lock": "{}\n", "fixtures/a.csv": "a\n",
+                 ".sheath/sessions/old/x.txt": "old\n"}
+
+
+@pytest.mark.parametrize("raw", [".", "./", ".env", "fixtures/../.env", "sheath.lock",
+                                 "./sheath.lock", ".sheath", ".sheath/sessions/old/x.txt"])
+def test_an_input_that_exposes_the_profile_is_refused(tmp_path, raw):
+    root = _profile(tmp_path, {"x": f'task = "t"\ninputs = ["{raw}"]\n'
+                                    '[[check]]\nanswer_contains = "x"\n'}, PROFILE_FILES)
+    (p,) = _problems(root)
+    assert p.file == "tests/x.toml" and p.key == "inputs[0]"
+    assert p.fix, p
+
+
+@pytest.mark.parametrize("raw", [".", "./", ".env", "sheath.lock", ".sheath"])
+def test_the_refusal_names_the_fixtures(tmp_path, raw):
+    root = _profile(tmp_path, {"x": f'task = "t"\ninputs = ["{raw}"]\n'
+                                    '[[check]]\nanswer_contains = "x"\n'}, PROFILE_FILES)
+    (p,) = _problems(root)
+    assert "name the fixture files, or a fixtures folder" in p.fix
+    assert "not read" in p.message
+
+
+def test_a_link_to_the_env_file_is_refused(tmp_path):
+    root = _profile(tmp_path, {"x": 'task = "t"\ninputs = ["data.csv"]\n'
+                                    '[[check]]\nanswer_contains = "x"\n'}, PROFILE_FILES)
+    (root / "data.csv").symlink_to(root / ".env")
+    (p,) = _problems(root)
+    assert p.key == "inputs[0]" and ".env" in p.message
+
+
+def test_a_fixtures_folder_is_still_an_input(tmp_path):
+    root = _profile(tmp_path, {"x": 'task = "t"\ninputs = ["fixtures", "fixtures/a.csv"]\n'
+                                    '[[check]]\nanswer_contains = "x"\n'}, PROFILE_FILES)
+    (case,) = load_cases(root)
+    assert case.inputs == ((root / "fixtures").resolve(), (root / "fixtures/a.csv").resolve())
+
+
+def test_timeout_s_doc_says_what_is_not_counted():
+    from sheath.profile_schema import case_schema
+
+    assert case_schema()["properties"]["timeout_s"]["description"] == (
+        "Seconds the model run may take (building the agent, starting MCP servers and staging "
+        "inputs are not counted); a positive number.")

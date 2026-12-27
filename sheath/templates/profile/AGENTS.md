@@ -26,7 +26,7 @@ This folder defines one sheath agent. It is meant to be edited by a person or a 
   inputs = ["fixtures/data.csv"]
 
   [[check]]
-  answer_contains = "1250"      # computed from fixtures/data.csv; say how in a comment
+  answer_matches = '\b1,?250\b'   # computed from fixtures/data.csv; say how in a comment
   ```
 
   `sheath init` writes no `tests/` folder; write the first case from a task whose answer you

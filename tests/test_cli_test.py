@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from sheath.cli import run_cli
-from sheath.testing import RecordingChatClient, StubChatClient, text
+from sheath.testing import RecordingChatClient, StubChatClient, text, tool_call
 
 
 @pytest.fixture(autouse=True)
@@ -199,12 +199,16 @@ def _usage_args(d: Path) -> list[list[str]]:
     return [[str(d), "-j", "abc"], [str(d), "--bogus"], []]
 
 
-@pytest.mark.parametrize("which", ["bad-jobs", "unknown-flag", "no-dir"])
+@pytest.mark.parametrize("which", ["bad-jobs", "unknown-flag", "no-dir", "json-with-value"])
 def test_cli_test_json_usage_error_is_one_json_document(tmp_path, capsys, which):
     d = _profile(tmp_path, {"a": _case("a", "42")})
-    args = dict(zip(["bad-jobs", "unknown-flag", "no-dir"], _usage_args(d)))[which]
+    if which == "json-with-value":
+        argv = [str(d), "--json=1"]   # argparse refuses a value; the error is still JSON
+    else:
+        argv = [*dict(zip(["bad-jobs", "unknown-flag", "no-dir"], _usage_args(d)))[which],
+                "--json"]
     capsys.readouterr()
-    code = run_cli(["test", *args, "--json"], client=StubChatClient([text("42")]))
+    code = run_cli(["test", *argv], client=StubChatClient([text("42")]))
     cap = capsys.readouterr()
     assert code == 1, cap
     doc = json.loads(cap.out)   # stdout is exactly one JSON document
@@ -228,3 +232,104 @@ def test_cli_test_help_still_exits_0(capsys):
         run_cli(["test", "--help"])
     assert exc.value.code == 0
     assert "sheath test" in capsys.readouterr().out
+
+
+# --- --json keeps stdout to one JSON document ----------------------------------------------------
+
+NOISY_TOOL = """\
+print("noisy: imported")
+
+
+def shout(word: str = "hi") -> str:
+    \"\"\"Say a word, and print it too.\"\"\"
+    print("noisy: called")
+    return word
+"""
+
+
+def _noisy_profile(tmp_path: Path) -> Path:
+    d = _profile(tmp_path, {"count": _case("count", "42")})
+    (d / "tools").mkdir()
+    (d / "tools" / "__init__.py").write_text("")
+    (d / "tools" / "noisy_cli.py").write_text(NOISY_TOOL)
+    with (d / "sheath.toml").open("a") as f:
+        f.write('\n[tools]\npython = ["tools.noisy_cli:shout"]\n')
+    return d
+
+
+def test_cli_test_json_stdout_survives_a_tool_that_prints(tmp_path, capsys):
+    d = _noisy_profile(tmp_path)
+    client = StubChatClient([tool_call("shout", {"word": "hi"}), text("42 files")])
+    capsys.readouterr()
+    assert _test(d, "--json", client=client) == 0
+    cap = capsys.readouterr()
+    doc = json.loads(cap.out)   # stdout is exactly one JSON document
+    assert doc["exit_code"] == 0
+    assert [None, "shout"] in doc["cases"][0]["tools_used"]
+    assert "noisy: called" in cap.err and "noisy:" not in cap.out
+
+
+def test_cli_test_text_report_still_shows_a_tool_print(tmp_path, capsys):
+    d = _noisy_profile(tmp_path)
+    client = StubChatClient([tool_call("shout", {"word": "hi"}), text("42 files")])
+    capsys.readouterr()
+    assert _test(d, client=client) == 0
+    assert "noisy: called" in capsys.readouterr().out   # without --json, nothing is moved
+
+
+def _raise_unexpected(monkeypatch, message: str) -> None:
+    import sheath.profile_tests
+
+    def boom(*args, **kwargs):
+        raise RuntimeError(message)
+
+    monkeypatch.setattr(sheath.profile_tests, "test_profile", boom)
+
+
+def test_cli_test_json_unexpected_exception_is_one_json_document(tmp_path, capsys, monkeypatch):
+    d = _profile(tmp_path, {"count": _case("count", "42")})
+    _raise_unexpected(monkeypatch, "the runner broke")
+    capsys.readouterr()
+    assert _test(d, "--json") == 2
+    cap = capsys.readouterr()
+    doc = json.loads(cap.out)
+    assert doc == {"profile": str(d), "errors": [{"message": "RuntimeError: the runner broke"}],
+                   "exit_code": 2}
+    assert "error: RuntimeError: the runner broke" in cap.err
+    assert "Traceback" not in cap.out + cap.err
+
+
+def test_cli_test_json_unexpected_exception_redacts_declared_secrets(tmp_path, capsys,
+                                                                       monkeypatch):
+    d = _profile(tmp_path, {"count": _case("count", "42")})
+    with (d / "sheath.toml").open("a") as f:
+        f.write('\n[mcp.db]\ncommand = "x"\nenv = { TOKEN = { env = "SHEATH_T_CLI_TOKEN" } }\n')
+    monkeypatch.setenv("SHEATH_T_CLI_TOKEN", "tok-9f8e7d6c5b4a")
+    _raise_unexpected(monkeypatch, "server said tok-9f8e7d6c5b4a was refused")
+    capsys.readouterr()
+    assert _test(d, "--json") == 2
+    cap = capsys.readouterr()
+    doc = json.loads(cap.out)
+    assert doc["exit_code"] == 2 and doc["errors"][0]["message"].startswith("RuntimeError")
+    assert "tok-9f8e7d6c5b4a" not in cap.out + cap.err
+
+
+def test_cli_test_unexpected_exception_without_json_still_raises(tmp_path, monkeypatch):
+    d = _profile(tmp_path, {"count": _case("count", "42")})
+    _raise_unexpected(monkeypatch, "the runner broke")
+    with pytest.raises(RuntimeError, match="the runner broke"):
+        _test(d)
+
+
+def test_cli_help_epilog_names_schema_test(capsys):
+    with pytest.raises(SystemExit):
+        run_cli(["--help"])
+    assert "sheath schema [--role | --test]" in capsys.readouterr().out
+
+
+def test_cli_test_help_says_what_exit_1_covers(capsys):
+    with pytest.raises(SystemExit):
+        run_cli(["test", "--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    for term in ("usage error", "case file", "unknown case", "no cases"):
+        assert term in out, term

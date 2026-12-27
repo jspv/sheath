@@ -66,7 +66,8 @@ CASE_DOCUMENT = Table(doc="A test case for a profile (tests/<name>.toml). Its ch
     "inputs": Key(tuple[str, ...], default=(),
                   doc="Files in the profile folder staged for the run."),
     "timeout_s": Key(float, default=DEFAULT_TIMEOUT_S,
-                     doc="Seconds the run may take; a positive number."),
+                     doc="Seconds the model run may take (building the agent, starting MCP "
+                         "servers and staging inputs are not counted); a positive number."),
 })
 
 CHECK_KEY = "check"
@@ -151,6 +152,8 @@ class _CaseLoader(_Checker):
             self.problem(key, f"{json.dumps(raw)} leaves the profile folder; it was not read.",
                          fix, file=rel)
             return None
+        if self._exposes_profile(key, raw, PurePosixPath(raw.replace("\\", "/")).parts, rel):
+            return None
         try:
             resolved = safe_path(self.root, raw)
         except PathEscapesRootError:
@@ -161,12 +164,34 @@ class _CaseLoader(_Checker):
             self.problem(key, f"is not a usable path ({getattr(e, 'strerror', None) or e}).",
                          fix, file=rel)
             return None
+        # Again on the resolved path, so a link to one of these is refused too.
+        if self._exposes_profile(key, raw, resolved.relative_to(self.root.resolve()).parts, rel):
+            return None
         if not resolved.exists():
             self.problem(key, f"{json.dumps(raw)} does not exist.",
                          "create it, or correct the path (relative to the profile folder).",
                          file=rel)
             return None
         return resolved
+
+    def _exposes_profile(self, key: str, raw: str, parts: tuple[str, ...], rel: str) -> bool:
+        """Refuse an input that is the profile folder itself, ``sheath.lock``, or any path
+        through a ``.env`` or ``.sheath``: staged, the model could read its secrets, its lock
+        or old workspaces. ``parts`` is the path relative to the folder."""
+        names = [part.casefold() for part in parts if part not in ("", ".")]
+        if not names:
+            what = "is the profile folder itself, with its .env, sheath.lock and workspaces"
+        elif names == ["sheath.lock"]:
+            what = "is the profile's sheath.lock"
+        elif ".env" in names:
+            what = "is or is inside a .env file, which holds secrets"
+        elif ".sheath" in names:
+            what = "is or is inside .sheath, which holds old workspaces"
+        else:
+            return False
+        self.problem(key, f"{json.dumps(raw)} {what}; staged, the model could read it, so it "
+                     "was not read.", "name the fixture files, or a fixtures folder.", file=rel)
+        return True
 
     def load_checks(self, raw: Any, rel: str) -> tuple[Check, ...]:
         if not isinstance(raw, list) or not raw or not all(isinstance(c, dict) for c in raw):
@@ -377,7 +402,10 @@ class ProfileTestReport:
 
     @property
     def exit_code(self) -> int:
-        """2 when any case had a run error, else 1 when any check failed, else 0."""
+        """2 when any case had a run error, else 1 when any check failed or no case ran (as
+        ``sheath test`` exits for a profile with no cases), else 0."""
+        if not self.cases:
+            return 1
         if any(c.error is not None for c in self.cases):
             return 2
         return 0 if all(c.passed for c in self.cases) else 1
@@ -514,6 +542,7 @@ def _input_ids(inputs: Sequence[Path]) -> list[str]:
     return out
 
 
+# A test seam: a test replaces it to make opening the conversation raise.
 async def _open(sheath: Any, conv_id: str) -> Any:
     return await sheath.aopen(conv_id, keep=True)
 
@@ -614,6 +643,11 @@ def _redacted(text: str, redact: Callable[[str], str] | None) -> str:
         return text.split(":", 1)[0]
 
 
+# The runner's own Sheath.from_profile keywords: a host that passed one would change what the
+# runner records or reports.
+_RUNNER_KEYWORDS = frozenset({"_observe", "_lock_folder", "_lock_warn", "_lock_check"})
+
+
 async def atest_profile(path: str | os.PathLike | Profile, cases: Sequence[str] | None = None,
                         *, model: str | None = None, jobs: int = 1,
                         root_dir: str | os.PathLike | None = None,
@@ -627,6 +661,17 @@ async def atest_profile(path: str | os.PathLike | Profile, cases: Sequence[str] 
     from .api import _declared_redactor
     from .profiles import Profile, load_profile
 
+    from .api import _INIT_KEYWORDS
+
+    # A typo would otherwise fail every case separately, after each built its agent.
+    private = sorted(set(sheath_kwargs) & _RUNNER_KEYWORDS)
+    if private:
+        raise TypeError(f"test_profile() does not take {', '.join(private)}: the runner sets "
+                        "it for each case itself")
+    unknown = sorted(set(sheath_kwargs) - _INIT_KEYWORDS)
+    if unknown:
+        raise TypeError(f"test_profile() got unexpected keyword arguments: {', '.join(unknown)} "
+                        "(other keywords must be Sheath.from_profile keywords)")
     if isinstance(jobs, bool) or not isinstance(jobs, int) or jobs < 1:
         raise ValueError(f"jobs must be an integer >= 1, got {jobs!r}")
     if model is not None:
@@ -685,14 +730,18 @@ def test_profile(path: str | os.PathLike | Profile, cases: Sequence[str] | None 
 
     The tools each agent called are recorded by middleware the lock check does not count as a
     host addition. Drift against ``sheath.lock`` is reported in each case's ``drift`` and
-    never fails it (the text report labels it ``lock:``); it is not given as a ``SheathDriftWarning``, so a warnings filter that
-    makes that an error does not stop the run. ``model`` replaces the top agent's model for the run (roles keep the
-    model they had); the lock check then reports the change as drift, and the report says
-    the model was overridden. ``on_status`` receives every case's status events.
+    never fails it (the text report labels it ``lock:``). It is not given as a
+    ``SheathDriftWarning``, so a warnings filter that makes that an error does not stop the
+    run. ``model`` replaces the top agent's model for the run (roles keep the model they had);
+    the lock check then reports the change as drift, and the report says the model was
+    overridden. ``on_status`` receives every case's status events.
 
-    Raises ``ProfileError`` when the profile or a case cannot be loaded, and ``ValueError``
-    for ``jobs`` below 1 or for ``model`` combined with ``client``, ``config`` or ``subagents``
-    (checked before any case runs). Sync: from async code use ``atest_profile``."""
+    Raises, before any case runs: ``ProfileError`` when the profile or a case cannot be
+    loaded; ``ValueError`` for ``jobs`` below 1 or for ``model`` combined with ``client``,
+    ``config`` or ``subagents``; ``TypeError`` for a keyword that is not a
+    ``Sheath.from_profile`` keyword, or is one of the runner's own (``_observe``,
+    ``_lock_folder``, ``_lock_warn``, ``_lock_check``). Sync: from async code use
+    ``atest_profile``."""
     import asyncio
 
     return asyncio.run(atest_profile(path, cases, model=model, jobs=jobs, root_dir=root_dir,
