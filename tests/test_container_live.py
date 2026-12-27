@@ -9,6 +9,7 @@ from sheath.container_runtime import require_usable_runtime
 from sheath.handles import HandleStore
 from sheath.sandbox import LocalSubprocessSandbox
 from sheath.sandbox_container import ContainerSandbox
+from tests.test_sandbox import _HOSTILE_VALUES, check_hostile_save, check_save_round_trips
 
 
 
@@ -290,3 +291,21 @@ def test_helpers_are_in_scope_without_an_import(croot):
     res = sb.run_code("d = load('h1'); len(d)\n")
     assert res.error is None, res.error
     assert res.result == 3
+
+
+def test_save_round_trips(croot):
+    check_save_round_trips(*_container(croot))
+
+
+@pytest.mark.parametrize("name", _HOSTILE_VALUES)
+def test_hostile_save(croot, name):
+    check_hostile_save(*_container(croot), name)
+
+
+def test_large_frame_as_last_expression(croot):
+    sb, store = _container(croot)
+    res = sb.run_code("import pandas as pd\npd.DataFrame({'a': range(5000), 'b': 'x'})\n")
+    assert res.error is None, res.error
+    (hid,) = res.new_handles
+    assert res.result == {"handle": hid, "n_rows": 5000, "n_cols": 2}
+    assert list(store.get(hid)["a"]) == list(range(5000))

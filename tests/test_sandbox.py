@@ -599,3 +599,359 @@ def test_publish_is_in_scope_when_enabled(tmp_path):
     sb.publisher = lambda path, **kw: {"path": path}
     res = sb.run_code("'publish' in globals()\n")
     assert res.result is True
+
+
+# --- save() and emit() keep every row of every type ----------------------------------------
+
+_SAVE_ROUND_TRIPS = (
+    "import pandas as pd\n"
+    "save('series', pd.Series(range(100), name='n', index=[f'r{i}' for i in range(100)]))\n"
+    "save('tuple', (1, 'two', 3.5))\n"
+    "save('set', {3, 1, 2})\n"
+    "save('mixed', pd.DataFrame({'a': [1, 'x', None], 'b': [1, 2, 3]}, index=[5, 6, 7]))\n"
+)
+
+
+def check_save_round_trips(sb, store):
+    """Shared with the container tests."""
+    import pandas as pd
+
+    res = sb.run_code(_SAVE_ROUND_TRIPS)
+    assert res.error is None, res.error
+    assert res.new_handles == ["series", "tuple", "set", "mixed"]
+    series = store.get("series")
+    assert list(series["n"]) == list(range(100))
+    assert list(series.index) == [f"r{i}" for i in range(100)]
+    assert store.get("tuple") == [1, "two", 3.5]
+    assert store.get("set") == [1, 2, 3]
+    assert store.summary("tuple")["note"] == "stored as JSON from tuple"
+    summary = store.summary("mixed")
+    assert summary["kind"] == "json"
+    assert "pd.DataFrame(**load(id))" in summary["note"]
+    expected = pd.DataFrame({"a": [1, "x", None], "b": [1, 2, 3]}, index=[5, 6, 7])
+    pd.testing.assert_frame_equal(pd.DataFrame(**store.get("mixed")), expected)
+    # And the same through load(), in a later run.
+    res = sb.run_code("import pandas as pd\n"
+                      "[len(load('series')), load('tuple'), load('set'),\n"
+                      " len(pd.DataFrame(**load('mixed')))]\n")
+    assert res.result == [100, [1, "two", 3.5], [1, 2, 3], 3]
+
+
+_HOSTILE_VALUES = {
+    "cyclic": "v = []\nv.append(v)\n",
+    "deep": "v = []\nfor _ in range(1_000_000):\n    v = [v]\n",
+    "endless": "import itertools\nv = itertools.count()\n",
+    "raises": ("class V:\n"
+               "    def _no(self, *a, **k):\n        raise RuntimeError('no')\n"
+               "    __str__ = __repr__ = __iter__ = __len__ = __bool__ = __eq__ = _no\n"
+               "    __hash__ = __getattr__ = __reduce_ex__ = _no\n"
+               "v = V()\n"),
+    "exits": ("class V:\n"
+              "    def __str__(self):\n        raise SystemExit(0)\n"
+              "v = V()\n"),
+}
+
+
+def check_hostile_save(sb, store, name):
+    """Shared with the container tests. The run ends in a handle or an error, and the
+    sandbox still works."""
+    res = sb.run_code(_HOSTILE_VALUES[name] + "save('bad', v)\n")
+    assert res.new_handles == ["bad"] or res.error
+    if res.new_handles:
+        store.get("bad")
+        assert "may be incomplete" in store.summary("bad")["note"]
+    else:
+        assert "save('bad')" in res.error and len(res.error) < 2000
+    assert sb.run_code("1 + 1\n").result == 2
+
+
+def test_save_round_trips(tmp_path):
+    check_save_round_trips(*_sandbox(tmp_path))
+
+
+@pytest.mark.parametrize("name", _HOSTILE_VALUES)
+def test_hostile_save(tmp_path, name):
+    check_hostile_save(*_sandbox(tmp_path), name)
+
+
+def test_failed_save_can_be_caught_and_leaves_nothing_behind(tmp_path):
+    sb, store = _sandbox(tmp_path)
+    res = sb.run_code(
+        "import os\n"
+        "class V:\n    def __str__(self):\n        raise RuntimeError('no')\n"
+        "errors = []\n"
+        "for bad in (V(), '\\ud800'):\n"
+        "    try:\n        save('x', bad)\n"
+        "    except ValueError as e:\n        errors.append(str(e))\n"
+        "left = sorted(os.listdir(os.environ['SHEATH_RUN_DIR']))\n"
+        "save('x', 'fine')\n"
+        "emit([errors, left])\n")
+    assert res.error is None, res.error
+    errors, left = res.result
+    assert errors == ["save('x'): str() raised RuntimeError",
+                      "save('x'): the text is not valid Unicode"]
+    assert left == ["registry.json"]
+    assert store.get("x") == "fine"
+
+
+def test_frame_parquet_rejects_leaves_no_partial_file(tmp_path):
+    sb, store = _sandbox(tmp_path)
+    res = sb.run_code(
+        "import os, pandas as pd\n"
+        "save('dup', pd.DataFrame([[1, 2], [3, 4]], columns=['a', 'a']))\n"
+        "sorted(os.listdir(os.environ['SHEATH_RUN_DIR']))\n")
+    assert res.error is None, res.error
+    assert res.result == ["new_handles.jsonl", "registry.json", "save_1.json"]
+    assert store.get("dup") == {"columns": ["a", "a"], "index": [0, 1],
+                                "data": [[1, 2], [3, 4]]}
+
+
+def test_rebuild_note_comes_first_and_is_never_cut(tmp_path):
+    import pandas as pd
+
+    sb, store = _sandbox(tmp_path)
+    res = sb.run_code(
+        "import pandas as pd\n"
+        "class ANameThatIsFarTooLongForANoteOfTwoHundredCharactersToHoldInFull:\n    pass\n"
+        "cols = pd.MultiIndex.from_tuples([('a', 1), ('b', 2)], names=['x', 'y'])\n"
+        "odd = ANameThatIsFarTooLongForANoteOfTwoHundredCharactersToHoldInFull()\n"
+        "save('f', pd.DataFrame([[1, 2], ['q', odd]], columns=cols))\n"
+        "save('s', pd.Series([1, 'a'], name='n'))\n")
+    assert res.error is None, res.error
+    note = store.summary("f")["note"]
+    recipe = ("frame stored as JSON; rebuild: d=load(id); df=pd.DataFrame(d['data'],d['index'],"
+              "pd.MultiIndex.from_tuples(d['columns'],names=d['column_names']))")
+    assert note.startswith(recipe + "; stored as text") and len(note) == 200
+    d = store.get("f")
+    df = pd.DataFrame(d["data"], d["index"],
+                      pd.MultiIndex.from_tuples(d["columns"], names=d["column_names"]))
+    assert df[("a", 1)].tolist() == [1, "q"]
+    assert store.summary("s")["note"].startswith(
+        "frame stored as JSON; rebuild it with pd.DataFrame(**load(id))")
+
+
+def test_saved_bytes_can_be_recovered(tmp_path):
+    import base64
+
+    sb, store = _sandbox(tmp_path)
+    res = sb.run_code("save('b', bytes(range(256)))\n")
+    assert res.error is None, res.error
+    assert "base64.b64decode(load(id))" in store.summary("b")["note"]
+    assert base64.b64decode(store.get("b")) == bytes(range(256))
+
+
+def test_odd_save_source_does_not_lose_the_record(tmp_path):
+    sb, store = _sandbox(tmp_path)
+    res = sb.run_code("save('a', [1], source={1, 2})\n"
+                      "save('b', [1], source='x' * 9_000_000)\n")
+    assert res.error is None, res.error
+    assert res.new_handles == ["a", "b"]
+    assert len(store.summary("b")["source"]) == 200
+
+
+@pytest.mark.parametrize("value", [
+    "{'a': [1, 2.5, None, True, 'é'], 'b': {'c': (1, 2)}, 'd': []}",
+    "{1: 'a', 2: 'b'}",
+    "{1: 'a', '1': 'b'}",
+    "{True: 1, None: 2}",
+    "[{'t': dt.datetime(2026, 1, 2, 3), 'd': dt.date(2026, 1, 2), 'x': decimal.Decimal('1.50')}]",
+    "[pd.Timestamp('2026-01-02'), pd.NaT, pd.NA, np.int64(3), np.float32(0.5), np.bool_(True)]",
+    "[np.datetime64('2026-01-02'), P(1, 2), Color.RED, {3, 1}, b'xy', 10 ** 5000]",
+    "collections.defaultdict(list, a=[1])",
+    "[collections.Counter('aab'), collections.OrderedDict(z=1)]",
+    "nested(99)", "nested(100)", "nested(101)", "nested(102)", "nested(500)",
+    "[shared, shared]",
+    "[float('nan'), float('inf')]",
+])
+def test_quick_json_writer_agrees_with_the_converter(tmp_path, value):
+    body = (
+        "import collections, datetime as dt, decimal, enum, json\n"
+        "import numpy as np, pandas as pd\n"
+        "import _normalize, sheath_sandbox as h\n"
+        "P = collections.namedtuple('P', 'x y')\n"
+        "class Color(enum.Enum):\n    RED = 'red'\n"
+        "shared = [1, 2]\n"
+        "def nested(n):\n    v = 1\n    for _ in range(n):\n        v = [v]\n    return v\n"
+        f"v = {value}\n"
+        "n = _normalize.normalize(v)\n"
+        "h.save('x', v)\n"
+        "text = (h._RUN / 'save_1.json').read_text()\n"
+        "rec = json.loads(h._NEW.read_text())\n"
+        "assert text == json.dumps(n.value), (text, n.value)\n"
+        "assert rec.get('note') == n.note, (rec, n.note)\n")
+    proc, _, _ = _run_child(tmp_path, body)
+    assert proc.returncode == 0, proc.stderr
+
+
+def _saved_result(res):
+    """The id emit() saved its value under, checked against the run's handles."""
+    import re
+
+    hid = res.result["handle"]
+    assert re.fullmatch(r"result-[0-9a-f]{8}", hid) and res.new_handles == [hid]
+    return hid
+
+
+def test_large_frame_as_last_expression(tmp_path):
+    sb, store = _sandbox(tmp_path)
+    res = sb.run_code("import pandas as pd\n"
+                      "df = pd.DataFrame({'a': range(5000), 'b': 'x'})\ndf\n")
+    assert res.error is None, res.error
+    hid = _saved_result(res)
+    assert res.result == {"handle": hid, "n_rows": 5000, "n_cols": 2}
+    assert list(store.get(hid)["a"]) == list(range(5000))
+
+
+def test_small_frame_as_last_expression(tmp_path):
+    sb, _ = _sandbox(tmp_path)
+    make = ("import pandas as pd\n"
+            "df = pd.DataFrame({'region': ['EU', 'US', 'EU'], 'n': [1, 2, 3]})\n")
+    assert sb.run_code(make + "df.head(2)\n").result == [
+        {"region": "EU", "n": 1}, {"region": "US", "n": 2}]
+    assert sb.run_code(make + "df.groupby('region').sum()\n").result == [
+        {"region": "EU", "n": 4}, {"region": "US", "n": 2}]
+    # A filtered frame keeps its labels, and a mixed frame its integers.
+    assert sb.run_code(make + "df[df.n > 1].assign(f=0.5)\n").result == [
+        {"index": 1, "region": "US", "n": 2, "f": 0.5},
+        {"index": 2, "region": "EU", "n": 3, "f": 0.5}]
+    assert sb.run_code(make + "df[df.n > 9]\n").result == []
+
+
+@pytest.mark.parametrize("expr, expected", [
+    ("pd.Series([1, 2], name='n')", [{"n": 1}, {"n": 2}]),
+    ("pd.Series(['EU', 'EU']).value_counts()", [{"index": "EU", "count": 2}]),
+    ("np.arange(3)", [0, 1, 2]),
+    ("np.arange(4).reshape(2, 2)", [[0, 1], [2, 3]]),
+    ("pd.DataFrame({'a': [1]}).columns", ["a"]),
+    ("pd.DataFrame({'t': [pd.NaT, pd.Timestamp('2026-01-02')]})",
+     [{"t": None}, {"t": "2026-01-02T00:00:00"}]),
+    ("pd.DataFrame({'a': [1, 2]}, index=[False, True])",
+     [{"index": False, "a": 1}, {"index": True, "a": 2}]),
+    ("np.int64(3)", 3),
+    ("(x * 2 for x in range(3))", [0, 2, 4]),
+])
+def test_small_values_are_emitted_as_data(tmp_path, expr, expected):
+    sb, _ = _sandbox(tmp_path)
+    res = sb.run_code(f"import numpy as np, pandas as pd\n{expr}\n")
+    assert res.error is None, res.error
+    assert res.result == expected and res.new_handles == []
+
+
+@pytest.mark.parametrize("frame, shape", [
+    ("pd.DataFrame([[1, 2]], columns=['a', 'a'])", (1, 2)),             # repeated name
+    ("pd.DataFrame([[1, 2]], columns=[1, '1'])", (1, 2)),               # alike once in JSON
+    ("pd.DataFrame({'k': [1]}, index=pd.Index(['r'], name='k'))", (1, 1)),  # reset_index fails
+    ("pd.DataFrame({'a': ['x' * 9000]})", (1, 1)),                      # over 8,192 bytes
+    ("pd.Series(range(5000), name='s')", (5000, 1)),
+    ("np.zeros((3000, 3))", (3000, 3)),
+])
+def test_frames_that_are_not_records_are_saved(tmp_path, frame, shape):
+    sb, store = _sandbox(tmp_path)
+    res = sb.run_code(f"import numpy as np, pandas as pd\n{frame}\n")
+    assert res.error is None, res.error
+    hid = _saved_result(res)
+    assert (res.result["n_rows"], res.result["n_cols"]) == shape
+    assert store.summary(hid)["bytes"] > 0
+
+
+def test_emitting_a_frame_reads_an_iterator_in_it_once(tmp_path):
+    sb, store = _sandbox(tmp_path)
+    res = sb.run_code("import pandas as pd\n"
+                      "pd.DataFrame({'a': [[iter(range(5000))]]})\n")
+    assert res.error is None, res.error
+    assert store.get(_saved_result(res))["data"] == [[[list(range(5000))]]]
+
+
+def test_emit_over_the_cap_is_saved(tmp_path):
+    sb, store = _sandbox(tmp_path)
+    res = sb.run_code("emit(['x' * 100] * 20_000)\n")
+    assert res.error is None, res.error
+    hid = _saved_result(res)
+    assert res.result == {"handle": hid}
+    assert store.get(hid) == ["x" * 100] * 20_000
+    res = sb.run_code("'é' * 2_000_000\n")
+    assert store.get(_saved_result(res)) == "é" * 2_000_000
+
+
+def test_emit_error_is_readable_and_catchable(tmp_path):
+    sb, _ = _sandbox(tmp_path)
+    bad = "class V:\n    def __str__(self):\n        raise RuntimeError('no')\n"
+    res = sb.run_code(bad + "V()\n")
+    assert res.result is None and "emit(): str() raised RuntimeError" in res.error
+    res = sb.run_code(bad + "try:\n    emit(V())\nexcept ValueError as e:\n    emit(str(e))\n")
+    assert res.result == "emit(): str() raised RuntimeError"
+
+
+# --- notes and records are untrusted ---------------------------------------------------------
+
+def _forge(records: str) -> str:
+    return ("import json, os\n"
+            "run = os.environ['SHEATH_RUN_DIR']\n"
+            "f = open(os.path.join(run, 'new_handles.jsonl'), 'a')\n"
+            "def rec(id, **extra):\n"
+            "    open(os.path.join(run, id + '.txt'), 'w').write('data')\n"
+            "    f.write(json.dumps({'id': id, 'kind': 'text', 'file': id + '.txt',\n"
+            "                        'source': 's', **extra}) + '\\n')\n"
+            f"{records}f.close()\n")
+
+
+def test_forged_note_is_bounded(tmp_path):
+    sb, store = _sandbox(tmp_path)
+    res = sb.run_code(_forge("rec('long', note='n' * 10_000)\n"
+                             "rec('number', note=7)\n"
+                             "rec('nested', note={'a': ['b']})\n"
+                             "rec('null', note=None)\n"
+                             "rec('digest', digest='0' * 64, bytes=1, preview='forged')\n"))
+    assert res.error is None, res.error
+    assert store.summary("long")["note"] == "n" * 200
+    for hid in ("number", "nested", "null", "digest"):
+        assert "note" not in store.summary(hid)
+    assert store.summary("digest")["preview"] == "data" and store.get("digest") == "data"
+
+
+def test_record_that_json_cannot_parse_is_rejected_not_raised(tmp_path):
+    sb, _ = _sandbox(tmp_path)
+    res = sb.run_code(_forge("f.write('[' * 200_000 + '\\n')\n"
+                             "f.write('9' * 5_000 + '\\n')\n"
+                             "rec('ok')\n"))
+    assert res.new_handles == ["ok"]
+    assert "2 handle record(s) rejected" in res.error
+
+
+def test_publish_request_that_json_cannot_parse_is_skipped(tmp_path):
+    sb, _ = _sandbox(tmp_path)
+    sb.publisher = lambda path, **kw: {"path": path}
+    res = sb.run_code(
+        "import os\n"
+        "f = open(os.path.join(os.environ['SHEATH_RUN_DIR'], 'publish.jsonl'), 'w')\n"
+        "f.write('[' * 200_000 + '\\n' + '9' * 5_000 + '\\n' + '{\"path\": \"a\"}\\n')\n"
+        "f.close()\n")
+    assert res.published == [{"path": "a"}]
+
+
+@pytest.mark.parametrize("cell", ["cyclic", "deep"])
+@pytest.mark.parametrize("wrap", ["{'a': [v]}", "{'a': [{'k': (v,)}, None]}",
+                                  "{'a': [np.array([v, None], dtype=object)]}"])
+def test_frame_with_an_endless_cell_does_not_crash_the_run(tmp_path, cell, wrap):
+    # pyarrow follows nested cells without a limit, and overflows the C stack.
+    sb, store = _sandbox(tmp_path)
+    res = sb.run_code("import numpy as np, pandas as pd\n" + _HOSTILE_VALUES[cell]
+                      + f"save('f', pd.DataFrame({wrap}))\n")
+    assert res.error is None, res.error
+    assert res.new_handles == ["f"]
+    assert "may be incomplete" in store.summary("f")["note"]
+
+
+def test_nested_cells_are_still_stored_as_parquet(tmp_path):
+    sb, store = _sandbox(tmp_path)
+    res = sb.run_code("import pandas as pd\n"
+                      "save('f', pd.DataFrame({'a': [[1, 2], [3]], 'b': [{'k': [1]}] * 2}))\n")
+    assert res.error is None, res.error
+    assert store.summary("f")["kind"] == "dataframe"
+    assert [list(x) for x in store.get("f")["a"]] == [[1, 2], [3]]
+
+
+def test_a_crash_without_output_is_reported(tmp_path):
+    sb, _ = _sandbox(tmp_path)
+    res = sb.run_code("import os\nos.kill(os.getpid(), 9)\n")
+    assert res.error == "sheath: the script crashed or was killed (exit code -9)"

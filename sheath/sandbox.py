@@ -190,7 +190,10 @@ class _OrchestratedSandbox:
 
             new_handles, ingest_error = self._ingest_new_handles(run_dir)
             published, publish_error = self._process_publications(run_dir, launched.exit_code)
-            base_error = (launched.stderr.strip() or None) if launched.exit_code != 0 else None
+            code = launched.exit_code
+            base_error = (launched.stderr.strip() or None) if code != 0 else None
+            if base_error is None and (code < 0 or code > 128):   # by a signal, e.g. no memory
+                base_error = f"sheath: the script crashed or was killed (exit code {code})"
             error = "\n".join(p for p in (base_error, emit_error, ingest_error, publish_error)
                                if p) or None
 
@@ -251,14 +254,15 @@ class _OrchestratedSandbox:
                 name = validate_segment(rec["file"], what="handle payload name")
                 handle = self.store.adopt_file(id=rec["id"], kind=rec["kind"],
                                                src=run_dir / name,
-                                               source=rec.get("source", "run_python"))
+                                               source=rec.get("source", "run_python"),
+                                               note=rec.get("note"))
                 ids.append(handle.id)
             except HandleIdReuseError as e:
                 reused_count += 1
                 if len(reused) <= _MAX_REPORTED_IDS:  # stop tracking once past the display cap
                     reused[str(e.handle_id)[:_MAX_REPORTED_ID_LEN]] = None
-            except (json.JSONDecodeError, ValueError, KeyError, TypeError, AttributeError,
-                    OSError):
+            except (ValueError, KeyError, TypeError, AttributeError, OSError,
+                    RecursionError):   # JSONDecodeError is a ValueError
                 rejected += 1
         parts = []
         if reused_count:
@@ -305,7 +309,7 @@ class _OrchestratedSandbox:
         for line in lines[:_MAX_PUBLISH_REQUESTS]:
             try:
                 req = json.loads(line)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):   # JSONDecodeError is a ValueError
                 continue
             if not isinstance(req, dict):
                 continue
