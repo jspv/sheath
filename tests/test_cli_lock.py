@@ -721,3 +721,24 @@ def test_check_names_version_only_differences(tmp_path, capsys):
     out = capsys.readouterr().out
     assert out == (f"ok: {d} matches its {LOCK_FILE} (versions differ: sheath 0.0.1 -> "
                    f"{current}; re-lock to record them)\n")
+
+
+def test_lock_runs_when_the_frameworks_warning_class_moved(tmp_path, monkeypatch, capsys):
+    """The framework's experimental-warning class is private: if it moves, sheath lock still
+    works (the notice is then shown), and no other command is affected."""
+    import builtins
+
+    import sheath.cli as cli
+
+    assert not hasattr(cli, "ExperimentalWarning")       # not imported with the CLI
+    real = builtins.__import__
+
+    def moved(name, globals=None, *args, **kwargs):
+        if name == "agent_framework._feature_stage" and (globals or {}).get(
+                "__name__") == "sheath.cli":
+            raise ImportError("moved")
+        return real(name, globals, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", moved)
+    assert _lock(_profile(tmp_path)) == 0
+    assert "wrote" in capsys.readouterr().out

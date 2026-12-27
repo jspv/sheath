@@ -461,9 +461,7 @@ def test_plain_url_query_values_are_kept():
     # mixed-case flags
     (["--Env", "MODE=x"], ["--Env", "MODE=***"]),
     (["--ENV=MODE=x"], ["--ENV=MODE=***"]),
-    (["-E", "MODE=x"], ["-E", "MODE=***"]),
     (["--Header", "Accept: x"], ["--Header", "Accept: ***"]),
-    (["-EMODE=x"], ["-EMODE=***"]),
     # flags inside one item, split as a shell would
     (["-c", "curl -H 'Authorization: Bearer x1secret'"],
      ["-c", "curl -H 'Authorization: ***'"]),
@@ -503,3 +501,40 @@ def test_argument_redaction_leaves_plain_items(args):
     from sheath.profile_tools import _redacted_args
 
     assert _redacted_args(args) == args
+
+
+# --- targeted round: a token as the user part, and -E -----------------------------------------
+
+GHP = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+SKU = "sk-abcdefghijklmnopqrstuvwxyz012345"
+
+
+@pytest.mark.parametrize("args, expected", [
+    (["-u", f"{GHP}:x-oauth-basic"], ["-u", "***"]),       # a token as the user name
+    (["-u", GHP], ["-u", "***"]),
+    (["-u", f"{SKU}:"], ["-u", "***"]),
+    ([f"--user={GHP}:x-oauth-basic"], ["--user=***"]),
+    ([f"-u{GHP}:"], ["-u***"]),
+    (["-c", f"curl -u {GHP}:x https://x"], ["-c", "curl -u *** https://x"]),
+])
+def test_a_token_shaped_user_is_redacted_whole_in_the_lock_and_noticed(tmp_path, args, expected):
+    from sheath.lock_capture import capture_static
+    from sheath.profile_tools import _credential_args, _redacted_args
+
+    assert _redacted_args(args) == expected
+    assert _credential_args(args) == [len(args) - 1]
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uv"\nargs = ' + json.dumps(args) + "\n")
+    assert [n.key for n in p.notices if n.key.startswith("mcp.s.args")] == [
+        f"mcp.s.args[{len(args) - 1}]"]
+    recorded = json.dumps(capture_static(p).config["mcp.s.args"])
+    assert GHP not in recorded and SKU not in recorded
+
+
+@pytest.mark.parametrize("args", [["-E", "server.py"], ["-E", "-m", "srv"],
+                                  ["-Es", "server.py"]])
+def test_python_dash_capital_e_takes_no_value(tmp_path, args):
+    from sheath.profile_tools import _redacted_args
+
+    assert _redacted_args(args) == args
+    p = _load(tmp_path, '[mcp.s]\ncommand = "python"\nargs = ' + json.dumps(args) + "\n")
+    assert not [n for n in p.notices if n.key.startswith("mcp.s.args")]

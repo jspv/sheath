@@ -134,6 +134,9 @@ class Sheath:
         self._on_status = on_status
         self._manager = None
         self._lock_check: Any = None   # a LockCheck when built by from_profile
+        # A profile-built Sheath's redaction of the secrets its MCP servers declare, applied
+        # to a run's error text (Result.error).
+        self._redact: Callable[[str], str] | None = None
 
     def _make_client(self):
         if self._client is not None:
@@ -215,6 +218,7 @@ class Sheath:
                                                    root_dir=Path(root_dir))
         sheath = cls(**merged)
         sheath._lock_check = check
+        sheath._redact = _declared_redactor(profile)
         return sheath
 
     def _sessions(self):
@@ -289,6 +293,7 @@ class Sheath:
                 tools, keep=keep, agent_instructions=agent_instructions,
                 agent_kwargs=agent_kwargs, subagents=subagents, spawn=spawn,
                 behaviors=behaviors, prompt_overrides=prompt_overrides))
+        conv.redact = self._redact
         if sink is not None:
             conv.session.subscribe(sink)
         if check is not None:
@@ -363,6 +368,17 @@ class Sheath:
                                        agent_kwargs=agent_kwargs, subagents=subagents,
                                        spawn=spawn, behaviors=behaviors,
                                        prompt_overrides=prompt_overrides))
+
+
+def _declared_redactor(profile: Profile) -> Callable[[str], str] | None:
+    """``text`` with every secret ``profile``'s MCP servers declare redacted; ``None`` for a
+    profile that declares none."""
+    from .lock_capture import declared_servers, redact_declared
+
+    servers = declared_servers(profile)
+    if not servers:
+        return None
+    return lambda text: redact_declared(text, servers)
 
 
 def _given(**kwargs: Any) -> dict[str, Any]:

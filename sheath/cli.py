@@ -10,8 +10,6 @@ from importlib import resources
 from pathlib import Path
 from typing import Callable
 
-from agent_framework._feature_stage import ExperimentalWarning
-
 from .api import Sheath, check_profile, diff_profile, lock_profile
 from .config import SheathConfig
 from .lock import LOCK_FILE, LockError, SheathDriftWarning, compare, read_lock
@@ -199,8 +197,13 @@ def _cmd_lock(argv: list[str]) -> int:
             # The framework flags some of what sheath builds (its agent loop middleware) as
             # experimental; that is for a run to say, not for a lock command. Only here, for
             # this command: a library call leaves the process's filters alone.
-            warnings.filterwarnings("ignore", category=ExperimentalWarning,
-                                    module=r"sheath(\.|$)")
+            try:
+                from agent_framework._feature_stage import ExperimentalWarning
+            except ImportError:      # moved: the notice is then shown, nothing else breaks
+                pass
+            else:
+                warnings.filterwarnings("ignore", category=ExperimentalWarning,
+                                        module=r"sheath(\.|$)")
             if args.check:
                 return _lock_check(args.dir, static=args.static)
             if args.diff:

@@ -784,7 +784,8 @@ agent.solve("...")    # raises SheathDriftWarning on drift
 
 Escalated, the top agent's drift raises before the drifted request reaches the model, and every
 later request of that conversation (another `aask`, a follow-up AG-UI message) raises too, so no
-drifted request is ever sent. A declared
+drifted request is ever sent. A model snapshot drift, found when the first answer arrives,
+stops the conversation's later requests the same way. A declared
 role's drift stops that role before its request is sent: its task fails with a short fixed
 message, `sub-agent stopped: profile drift (see the lock report)`, so the model that delegated
 never sees the report. The warning is raised from `solve`, `asolve` or `aask` when the turn
@@ -797,8 +798,9 @@ What the run-time check does not cover:
 - **Sub-agents spawned on the fly** (not declared in `agents/`) are not checked. Their
   instructions come from the locked `subagent` fragment, and the spawn policy is locked config.
 - **The snapshot check** covers the top agent's first response only, and only when sheath builds
-  its client from the profile's `[model]`: a host `client` or `client_factory` may run another
-  model, so its answers are not compared with the snapshot.
+  its client from the profile's `[model]`: a host `client` may run another model, so its
+  answers are not compared with the snapshot. A `client_factory` alone serves the sub-agents;
+  the top agent's client is still the profile's, and it is still checked.
 - `sheath lock`'s own capture never triggers the check.
 
 ### What is not locked: host additions

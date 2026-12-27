@@ -29,7 +29,7 @@ left out of the comparison: tools a host supplied (at build, per call or per run
 AG-UI frontend tools), the instructions as sent when instructions, behaviors, overrides,
 bundles, config, spawn or sub-agents come from the host, and the built-in tools when one of
 those but the instructions does; the deliver bundle's tools and text when ``on_publish``
-switches it on; the model snapshot with a host client or client factory. What the host's
+switches it on; the model snapshot with a host client. What the host's
 values leave out is still compared where it comes from the profile alone, as ``--static``
 compares it: the agent's own instructions (unless the host's ``agent_instructions`` replace
 them), its fragments and its built-in tools as the profile's overrides describe them.
@@ -153,9 +153,10 @@ class LockCheck:
         self.roles_replaced = "subagents" in host
         self.replaced = frozenset(host) & _REPLACES_INSTRUCTIONS
         self.publishing = "on_publish" in host
-        # A ready client, or a factory, the host gave may run another model than the
-        # profile's [model]: the model snapshot is not compared then.
-        self.client_given = bool({"client", "client_factory"} & set(host))
+        # A ready client the host gave may run another model than the profile's [model]: the
+        # top agent's snapshot is not compared then. A client_factory alone serves only the
+        # sub-agents (the top agent's client is still the profile's), so it is.
+        self.client_given = "client" in host
         self.locked: Lock | None = None
         self.static: Lock | None = None
         self.static_drift: tuple[Any, ...] = ()
@@ -310,15 +311,16 @@ class _FirstRequest(ChatMiddleware):
     def __init__(self, state: _ConversationCheck, path: str) -> None:
         self._state, self._path = state, path
         self._seen = False
-        # An agent whose escalated drift stopped it stays stopped for the conversation: the
-        # top agent's warning (raised again), or True for a role.
-        self._stopped: SheathDriftWarning | bool = False
+        # A role whose escalated drift stopped it stays stopped for the conversation (the top
+        # agent's stop is the conversation's: ``_ConversationCheck.stopped``).
+        self._stopped = False
 
     async def process(self, context: Any, call_next: Any) -> None:
-        if isinstance(self._stopped, SheathDriftWarning):
-            # A later request of the conversation (another ask, a follow-up AG-UI message):
-            # its drifted request is never sent.
-            raise SheathDriftWarning(*self._stopped.args)
+        stopped = self._state.stopped if self._path == "" else None
+        if stopped is not None:
+            # A later request of the conversation (another ask, a follow-up AG-UI message)
+            # after an escalated drift of its request or its model snapshot: never sent.
+            raise SheathDriftWarning(*stopped.args)
         if self._stopped:
             # A later task on it, or a continued one: its drifted request is never sent.
             raise _RoleStopped(ROLE_STOPPED)
@@ -331,7 +333,7 @@ class _FirstRequest(ChatMiddleware):
             try:
                 self._state.request(self._path, context)
             except SheathDriftWarning as e:
-                self._stopped = e
+                self._state.stopped = e
                 raise
         else:
             try:
@@ -366,6 +368,9 @@ class _ConversationCheck:
         self._built_ids = set(self._built)
         self._run_tools: dict[int, Any] = {}
         self.requested = False         # the top agent's first request has been seen
+        # The top agent's escalated drift (its request's, or its model snapshot's): every
+        # later request of the conversation raises it again.
+        self.stopped: SheathDriftWarning | None = None
         self._responded = False
 
     def defer(self, error: BaseException) -> None:
@@ -600,7 +605,11 @@ class _ConversationCheck:
             self.fail(e)
             return
         if report is not None:
-            self.give(report)
+            try:
+                self.give(report)
+            except SheathDriftWarning as e:
+                self.stopped = e
+                raise
 
     def _snapshot_report(self, model: str) -> DriftReport | None:
         locked, static = self.check.locked, self.check.static

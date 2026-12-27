@@ -155,10 +155,10 @@ def _is_local_ref(ref: str) -> bool:
 
 
 _HEADER_ITEM = re.compile(r"(?P<name>[A-Za-z0-9_-]+):(?P<space>\s*)(?P<value>\S.*)", re.DOTALL)
-# Each takes a NAME=value / Name: value. Long flags match in any case; short ones as written,
-# -E too (-h, help, does not take one).
+# Each takes a NAME=value / Name: value. Long flags match in any case; short ones only as
+# written (python's -E and -h, help, take no value).
 _VALUE_FLAGS_LONG = ("--env", "--header")
-_VALUE_FLAGS_SHORT = ("-e", "-E", "-H")
+_VALUE_FLAGS_SHORT = ("-e", "-H")
 # Each takes user[:password]: the part after the first ":" is redacted.
 _USER_FLAGS_LONG = ("--user",)
 _USER_FLAGS_SHORT = ("-u",)
@@ -171,8 +171,12 @@ def _is_flag(arg: str, long: tuple[str, ...], short: tuple[str, ...]) -> bool:
 
 
 def _redact_userpass(item: str) -> str:
-    """``user:password`` with the password as ``***``; an item with no password as it is."""
+    """``user:password`` with the password as ``***``; the whole item when the user part is
+    itself a credential (a token given as the user name, as GitHub's ``<token>:x-oauth-basic``
+    is); an item with neither as it is."""
     user, sep, password = item.partition(":")
+    if _looks_like_credential("", user):
+        return _REDACTED
     return user + ":" + _REDACTED if sep and password else item
 
 
@@ -240,10 +244,11 @@ def _redacted_args(args: tuple[str, ...] | list[str], *,
                    _free: Any = None) -> list[str]:
     """``args`` with every literal credential replaced by ``***``, the rest of its item kept.
 
-    - After a value-carrying flag (``-e``, ``-E``, ``-H``, and ``--env``, ``--header`` in any
-      case) the item's value is redacted whatever its name (``MODE=***``, ``Accept: ***``), the
-      whole item when it has no ``=`` or ``:`` (``-H "Bearer x"``). After ``-u`` or ``--user``,
-      the part after the first ``:`` (``bob:***``). After a flag whose name is a credential's
+    - After a value-carrying flag (``-e``, ``-H``, and ``--env``, ``--header`` in any case) the
+      item's value is redacted whatever its name (``MODE=***``, ``Accept: ***``), the whole
+      item when it has no ``=`` or ``:`` (``-H "Bearer x"``). After ``-u`` or ``--user``, the
+      part after the first ``:`` (``bob:***``), or the whole item when the user part is itself
+      token-shaped (``<token>:x-oauth-basic``). After a flag whose name is a credential's
       (``--password``), the whole item.
     - A joined ``--flag=rest``, ``-eNAME=value``, ``-HName: value`` or ``-uuser:password`` is
       treated as ``rest`` after its flag.

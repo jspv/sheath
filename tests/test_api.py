@@ -320,3 +320,24 @@ def test_final_text_keeps_every_message_after_the_last_tool_result():
     unanswered = AgentResponse(messages=[Message(role="assistant",
                                                  contents=[text("stopped"), call])])
     assert final_text(unanswered) == "stopped"
+
+
+def test_final_text_keeps_the_answer_beside_a_hosted_tool_result():
+    """A hosted tool's call and result can share the answer's message (OpenAI Responses puts
+    web_search_call, code_interpreter_call and mcp_call there): the text after the result
+    is the answer."""
+    from agent_framework import AgentResponse, Content, Message
+
+    from sheath.conversation import final_text
+
+    response = AgentResponse(messages=[Message(role="assistant", contents=[
+        text("Searching first."),
+        Content.from_mcp_server_tool_call(call_id="c1", tool_name="t", server_name="s"),
+        Content.from_mcp_server_tool_result(call_id="c1", output="x"),
+        text("The answer is 42.")])])
+    assert final_text(response) == "The answer is 42."
+    later = AgentResponse(messages=[
+        Message(role="assistant", contents=[
+            Content.from_mcp_server_tool_result(call_id="c1", output="x"), text("Part one.")]),
+        Message(role="assistant", contents=[text("Part two.")])])
+    assert final_text(later) == "Part one.\nPart two."

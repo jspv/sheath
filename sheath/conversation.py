@@ -37,17 +37,28 @@ _CLOSED = "conversation is closed"
 
 
 def final_text(response: Any) -> str:
-    """The run's answer: the text of the messages after its last tool result. A model often
-    writes a line beside a tool call ("I'll fetch both pages first"); the framework's
-    ``response.text`` joins that narration with the answer, so it is left out here. A run
-    with no tool result answers with all of its text."""
+    """The run's answer: the text after its last tool result. A model often writes a line
+    beside a tool call ("I'll fetch both pages first"); the framework's ``response.text``
+    joins that narration with the answer, so it is left out here. The scan is by content, not
+    by message: a hosted tool's result can share the answer's message (OpenAI Responses puts
+    web_search_call, code_interpreter_call and mcp_call there), and the text after it in that
+    message is kept. Each message's kept text is joined as the framework joins it. A run with
+    no tool result answers with all of its text."""
     messages = list(getattr(response, "messages", None) or [])
-    last = -1
+    last = (-1, -1)
     for i, message in enumerate(messages):
-        # function_result, and a hosted tool's (mcp_server_tool_result, shell_tool_result...)
-        if any(str(getattr(c, "type", "")).endswith("_result") for c in message.contents):
-            last = i
-    return "\n".join(t for m in messages[last + 1:] if (t := m.text))
+        for j, content in enumerate(message.contents):
+            # function_result, and a hosted tool's (mcp_server_tool_result, ...)
+            if str(getattr(content, "type", "")).endswith("_result"):
+                last = (i, j)
+    parts = []
+    for i, message in enumerate(messages[max(last[0], 0):], start=max(last[0], 0)):
+        after = last[1] if i == last[0] else -1
+        texts = [c.text for c in message.contents[after + 1:]
+                 if getattr(c, "type", None) == "text" and c.text]
+        if texts:
+            parts.append(" ".join(texts))
+    return "\n".join(parts)
 
 
 class Conversation:
@@ -64,6 +75,9 @@ class Conversation:
         # Raised from the turn once it ends: an escalated lock drift of a sub-agent, which
         # stopped that sub-agent's task (sheath.lock_runtime).
         self._deferred_errors: list[BaseException] = []
+        # Applied to a run's error text: a profile-built Sheath's redaction of the secrets
+        # its MCP servers declare.
+        self.redact: Callable[[str], str] | None = None
 
     @classmethod
     async def acreate(cls, *, id: str, config: SheathConfig, client: Any,
@@ -135,6 +149,8 @@ class Conversation:
                 raise   # a host escalated lock drift to an error: it aborts the run
             except Exception as e:  # noqa: BLE001 - surface, don't crash the conversation
                 error = f"{type(e).__name__}: {e}"
+                if self.redact is not None:   # a profile's declared secrets (an HTTP
+                    error = self.redact(error)  # error quotes the URL it requested)
             finally:
                 # Tasks belong to the turn: none keeps running once it ends.
                 await self.session.cancel_subagents()

@@ -932,11 +932,6 @@ def test_snapshot_not_compared_with_a_host_client(tmp_path):
     assert _sheath_events(run.events) == ["not locked: client", "model: m1-2"]
 
 
-def test_snapshot_not_compared_with_a_host_client_factory(tmp_path):
-    d = _factory_profile(tmp_path)
-    _with_snapshot(d, "m1-1")
-    run = _run(d, client=None, client_factory=lambda m: StubChatClient([text("r")]))
-    assert run.warnings == []
 
 
 def test_check_failure_line_redacts_declared_secrets(tmp_path, monkeypatch):
@@ -954,3 +949,56 @@ def test_check_failure_line_redacts_declared_secrets(tmp_path, monkeypatch):
     (line,) = [m for m in _sheath_events(run.events) if m.startswith("sheath: the lock check")]
     assert "pwsecret1" not in line and "urlsecret2" not in line
     assert "could not reach" in line
+
+
+# --- targeted round -------------------------------------------------------------------------------
+
+def test_escalated_snapshot_drift_stops_every_later_request(tmp_path):
+    d = _factory_profile(tmp_path)         # answers as m1-2
+    _with_snapshot(d, "m1-1")
+    events: list = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", SheathDriftWarning)
+        sheath = Sheath.from_profile(d, on_status=events.append)
+
+        async def main():
+            conv = await sheath.aopen("c")
+            try:
+                for _ in range(2):
+                    with pytest.raises(SheathDriftWarning, match="answered as m1-2"):
+                        await conv.aask("go")
+            finally:
+                await sheath.aclose_sessions()
+
+        asyncio.run(main())
+    assert len(_reports(events)) == 1
+
+
+def test_snapshot_still_compared_with_only_a_host_client_factory(tmp_path):
+    """client_factory alone serves the sub-agents: the top agent's client is still built from
+    the profile's [model], so its snapshot is still compared."""
+    d = _factory_profile(tmp_path)
+    _with_snapshot(d, "m1-1")
+    run = _run(d, client=None, client_factory=lambda m: StubChatClient([text("r")]))
+    (report,) = run.warnings
+    assert "  ~ model: m1 answered as m1-2 (locked: m1-1)" in report
+
+
+class _FailsWith(StubChatClient):
+    def __init__(self, message: str) -> None:
+        super().__init__([text("ok")])
+        self.message = message
+
+    def _inner_get_response(self, *, messages, stream, options, **kwargs):
+        raise RuntimeError(self.message)
+
+
+def test_a_run_error_has_the_profiles_declared_secrets_redacted(tmp_path):
+    url = "http://bob:pwsecret1@127.0.0.1:9/mcp?code=urlsecret2"
+    d = _profile(tmp_path, f'[mcp.remote]\nurl = "{url}"\n')   # tools= replaces the server
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = Sheath.from_profile(d, client=_FailsWith(f"Client error for url '{url}'"),
+                                     tools=[extra_tool]).solve("go")
+    assert result.error is not None and "Client error for url" in result.error
+    assert "pwsecret1" not in result.error and "urlsecret2" not in result.error

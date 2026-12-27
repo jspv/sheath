@@ -156,6 +156,7 @@ class SessionManager:
                 client_factory=self._sheath._subagent_client_factory(),
                 subagent_middleware=self._sheath._subagent_middleware,
             )
+        conv.redact = self._sheath._redact
         # Subscribed once per conversation, here at creation: resuming an id must not add it again.
         if self._sheath._on_status is not None:
             conv.session.subscribe(self._sheath._on_status)
