@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
 
 from .paths import PathEscapesRootError, safe_path
 from .profile_tables import Choice, Key, MapOf, Problem, Table, _join
@@ -136,6 +136,39 @@ def _url_has_credentials(url: str) -> bool:
                 or any(_param_is_credential(k, v) for k, v in parse_qsl(parts.fragment)))
 
 
+def _redact_url(url: str) -> str:
+    """``url`` with its user info shown as ``***`` and the value of each query or fragment
+    parameter that carries a credential (by its name, or its value's shape) replaced by
+    ``***``; anything else as written. Note: a
+    credential in a URL path is not detected; keep secrets in env (or a header)."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "***"
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = "***@" + netloc.rpartition("@")[2]
+    query, fragment = _redact_params(parts.query), _redact_params(parts.fragment)
+    if (netloc, query, fragment) == (parts.netloc, parts.query, parts.fragment):
+        return url
+    return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
+
+
+def _redact_params(text: str) -> str:
+    """``a=1&token=x`` with the value of each parameter that carries a credential (by its
+    name or its value's shape: ``_param_is_credential``) as ``***``."""
+    if not text:
+        return text
+    pairs = [p.partition("=") for p in text.split("&")]
+
+    def secret(k: str, v: str) -> bool:
+        return _param_is_credential(unquote(k.replace("+", " ")), unquote(v.replace("+", " ")))
+
+    if not any(secret(k, v) for k, _, v in pairs):
+        return text
+    return "&".join(k + (sep and "=" + ("***" if secret(k, v) else v)) for k, sep, v in pairs)
+
+
 def _dotenv_names() -> set[str]:
     """The variable names ``./.env`` sets, parsed by python-dotenv exactly as the build reads
     the file (names only: each value is dropped as soon as it is parsed). A name with no value
@@ -164,6 +197,7 @@ _USER_FLAGS_LONG = ("--user",)
 _USER_FLAGS_SHORT = ("-u",)
 _BARE_FLAG = re.compile(r"--?[A-Za-z0-9][A-Za-z0-9_-]*")   # a flag alone, nothing joined to it
 _REDACTED = "***"
+_URL_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://.*", re.DOTALL)  # a token: may hold spaces
 
 
 def _is_flag(arg: str, long: tuple[str, ...], short: tuple[str, ...]) -> bool:
@@ -173,16 +207,12 @@ def _is_flag(arg: str, long: tuple[str, ...], short: tuple[str, ...]) -> bool:
 def _redact_userpass(item: str) -> str:
     """``user:password`` with the password as ``***``; the whole item when the user part is
     itself a credential (a token given as the user name, as GitHub's ``<token>:x-oauth-basic``
-    is); any other item as it is. A path or a URL is not ``user:password``: an item with ``/``
-    before its first ``:`` (``./srv:8080``), a drive path (``C:\\srv\\x.py``) or a URL
-    (``https://host``). A ``\\`` in the user part is kept as one (``DOMAIN\\user:password``)."""
+    is); any other item as it is. Fail safe: any item with a ``:`` and something after it is
+    taken as ``user:password``, a path or a URL too (``C:***``, ``https:***``)."""
     user, sep, password = item.partition(":")
     if _looks_like_credential("", user):
         return _REDACTED
-    drive = len(user) == 1 and user.isalpha() and password[:1] in ("/", "\\")
-    if not sep or not password or "/" in user or drive or password.startswith("//"):
-        return item
-    return user + ":" + _REDACTED
+    return user + ":" + _REDACTED if sep and password else item
 
 
 def _redact_flag_value(item: str) -> str:
@@ -198,11 +228,16 @@ def _redact_flag_value(item: str) -> str:
 
 
 def _redact_token(token: str) -> str | None:
-    """A free token with its credential replaced by ``***``, or ``None`` when it has none: the
-    value of ``NAME=value`` where the name is a credential's, a token-shaped token, or a
-    token-shaped value."""
+    """A free token with its credential replaced by ``***``, or ``None`` when it has none: a
+    URL's credentials (``_redact_url``: its user info, a credential parameter's value), as the
+    token or as the value of ``NAME=url``; the value of ``NAME=value`` where the name is a
+    credential's; a token-shaped token; or a token-shaped value."""
     name, sep, value = token.partition("=")
     assignment = bool(sep and name and value)
+    if _URL_TOKEN.fullmatch(token) and (red := _redact_url(token)) != token:
+        return red
+    if assignment and _URL_TOKEN.fullmatch(value) and (red := _redact_url(value)) != value:
+        return name + "=" + red
     if assignment and _name_is_credential(name):
         return name + "=" + _REDACTED
     if not token.startswith("-") and _looks_like_credential("", token):
@@ -253,8 +288,8 @@ def _redacted_args(args: tuple[str, ...] | list[str], *,
       item's value is redacted whatever its name (``MODE=***``, ``Accept: ***``), the whole
       item when it has no ``=`` or ``:`` (``-H "Bearer x"``). After ``-u`` or ``--user``, the
       part after the first ``:`` (``bob:***``), or the whole item when the user part is itself
-      token-shaped (``<token>:x-oauth-basic``); an item there that is neither (a path, a URL,
-      ``API_KEY=x``, ``--token=x``) gets the rules below, as any item does. After a flag whose name is a credential's
+      token-shaped (``<token>:x-oauth-basic``). Any item there with a ``:`` counts, a path or
+      a URL too; one without (``API_KEY=x``, ``--token=x``) gets the rules below. After a flag whose name is a credential's
       (``--password``), the whole item.
     - A joined ``--flag=rest``, ``-eNAME=value``, ``-HName: value`` or ``-uuser:password`` is
       treated as ``rest`` after its flag.

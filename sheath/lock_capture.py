@@ -37,7 +37,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit
 
 from .behaviors import Behaviors
 from .bundles import subagent_instructions
@@ -46,7 +46,7 @@ from .handles import HandleStore
 from .lock import AgentLock, CodeLock, Lock, LockError, McpLock, ToolLock, lock_to_toml
 from .paths import PathEscapesRootError, safe_path
 from .profile_tools import (EnvRef, McpSpec, _looks_like_credential, _param_is_credential,
-                            _redacted_args)
+                            _redact_url, _redacted_args)
 from .profiles import Profile
 from .prompts import PromptOverrides, render
 from .session import Session
@@ -279,39 +279,6 @@ def _refuse_secretish(config: Mapping[str, Any]) -> None:
             raise LockError(f"config key {key!r} looks like it holds a secret and has not been "
                             "reviewed for the lock; record it by reference (as model.api_key "
                             "is) or leave it out, then add it to REVIEWED_CONFIG_KEYS.")
-
-
-def _redact_url(url: str) -> str:
-    """``url`` with its user info shown as ``***`` and the value of each query or fragment
-    parameter that carries a credential (by its name, or its value's shape) replaced by
-    ``***``; anything else as written. Note: a
-    credential in a URL path is not detected; keep secrets in env (or a header)."""
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        return "***"
-    netloc = parts.netloc
-    if "@" in netloc:
-        netloc = "***@" + netloc.rpartition("@")[2]
-    query, fragment = _redact_params(parts.query), _redact_params(parts.fragment)
-    if (netloc, query, fragment) == (parts.netloc, parts.query, parts.fragment):
-        return url
-    return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
-
-
-def _redact_params(text: str) -> str:
-    """``a=1&token=x`` with the value of each parameter that carries a credential (by its
-    name or its value's shape: ``_param_is_credential``) as ``***``."""
-    if not text:
-        return text
-    pairs = [p.partition("=") for p in text.split("&")]
-
-    def secret(k: str, v: str) -> bool:
-        return _param_is_credential(unquote(k.replace("+", " ")), unquote(v.replace("+", " ")))
-
-    if not any(secret(k, v) for k, _, v in pairs):
-        return text
-    return "&".join(k + (sep and "=" + ("***" if secret(k, v) else v)) for k, sep, v in pairs)
 
 
 def declared_servers(profile: Profile) -> list[McpSpec]:

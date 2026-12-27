@@ -677,7 +677,10 @@ changed. It records:
 Secrets never enter it. A `{ env = "NAME" }` value is recorded by its name, never its value, and
 `search.api_key` is left out. MCP `args`, `env` and `headers` are redacted on a best-effort
 basis, but a token in the path of a server's URL cannot be told apart from the rest of the path.
-Keep secrets out of `args` and URLs; pass them as `{ env = "NAME" }` in `env` or `headers`.
+In `args`, the user info of any URL is redacted (`https://***@host`), and after `-u` or `--user`
+an item containing `:` is treated as `user:password` (`bob:***`), a path or a URL too, so
+`-u C:\srv\x.py` is recorded as `C:***` and noticed at load. Keep secrets out of `args` and
+URLs; pass them as `{ env = "NAME" }` in `env` or `headers`.
 
 Not locked: the code of an MCP server. Its declaration and the tools it lists are recorded,
 but a server script inside the profile folder (`args = ["servers/x.py"]`) gets no digest, so

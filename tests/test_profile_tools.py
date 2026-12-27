@@ -565,12 +565,71 @@ def test_an_item_after_a_user_flag_that_is_not_user_password_gets_the_usual_rule
     assert secret not in json.dumps(capture_static(p).config["mcp.s.args"])
 
 
-@pytest.mark.parametrize("args", [
-    ["-u", "C:\\srv\\server.py"], ["-u", "https://example.com/mcp"],
-    ["--user", "./srv:8080"], ["--user=https://example.com/mcp"], ["-uC:\\srv\\server.py"],
-    ["-c", "curl -u https://example.com/mcp"],
+B64 = "/Zm9vYmFyYmF6cXV4cXV1eHF1dXhxdXV4cXV1eA=="
+
+
+@pytest.mark.parametrize(("args", "expected", "secret"), [
+    (["-u", "x:/pw"], ["-u", "x:***"], "/pw"),
+    (["-u", "x:\\pw"], ["-u", "x:***"], "\\pw"),
+    (["-u", "a:" + B64], ["-u", "a:***"], B64),
+    (["-u", "bob://secret"], ["-u", "bob:***"], "secret"),
+    (["-u", "user:///x"], ["-u", "user:***"], "///x"),
+    (["-u", "/x:secret"], ["-u", "/x:***"], "secret"),
+    (["-u", "user/name:pw"], ["-u", "user/name:***"], "pw"),
+    (["-u", "a/b:secret"], ["-u", "a/b:***"], "secret"),
+    (["--user=/x:secret"], ["--user=/x:***"], "secret"),
+    (["-u/x:secret"], ["-u/x:***"], "secret"),
+    (["-u", "https://bob:pw@host"], ["-u", "https:***"], "pw"),
+    (["--user=https://bob:pw@host"], ["--user=https:***"], "pw"),
+    (["-u", "./srv:8080"], ["-u", "./srv:***"], "8080"),
+    # Fail safe: a path or URL after a user flag is redacted and noticed too.
+    (["-u", "C:\\srv\\server.py"], ["-u", "C:***"], "server.py"),
+    (["-uC:\\srv\\server.py"], ["-uC:***"], "server.py"),
+    (["-u", "https://example.com/mcp"], ["-u", "https:***"], "example.com"),
+    (["-c", "curl -u /x:secret https://x"], ["-c", "curl -u /x:*** https://x"], "secret"),
+    (["-c", "curl -u https://bob:pw@host"], ["-c", "curl -u https:***"], "pw"),
 ])
-def test_a_path_or_url_after_a_user_flag_is_not_redacted_or_noticed(tmp_path, args):
+def test_any_item_with_a_colon_after_a_user_flag_is_user_password(tmp_path, args, expected,
+                                                                  secret):
+    from sheath.lock_capture import capture_static
+    from sheath.profile_tools import _credential_args, _redacted_args
+
+    assert _redacted_args(args) == expected
+    assert _credential_args(args) == [len(args) - 1]
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uv"\nargs = ' + json.dumps(args) + "\n")
+    assert [n.key for n in p.notices if n.key.startswith("mcp.s.args")] == [
+        f"mcp.s.args[{len(args) - 1}]"]
+    assert secret not in json.dumps(capture_static(p).config["mcp.s.args"])
+
+
+@pytest.mark.parametrize(("args", "expected"), [
+    (["https://bob:pw@host"], ["https://***@host"]),
+    (["postgres://u:pw@h/db"], ["postgres://***@h/db"]),
+    (["ftp://bob:pw@h"], ["ftp://***@h"]),
+    (["--url", "https://bob:pw@host"], ["--url", "https://***@host"]),
+    (["--url=https://bob:pw@host"], ["--url=https://***@host"]),
+    (["URL=https://bob:pw@host"], ["URL=https://***@host"]),
+    (["-c", "curl https://bob:pw@host"], ["-c", "curl https://***@host"]),
+    (["-c", "curl 'https://bob:pw@host/a b'"], ["-c", "curl 'https://***@host/a b'"]),
+])
+def test_url_user_info_is_redacted_in_every_item_and_noticed(tmp_path, args, expected):
+    from sheath.lock_capture import capture_static
+    from sheath.profile_tools import _credential_args, _redacted_args
+
+    assert _redacted_args(args) == expected
+    assert _credential_args(args) == [len(args) - 1]
+    p = _load(tmp_path, '[mcp.s]\ncommand = "uv"\nargs = ' + json.dumps(args) + "\n")
+    assert [n.key for n in p.notices if n.key.startswith("mcp.s.args")] == [
+        f"mcp.s.args[{len(args) - 1}]"]
+    assert "pw" not in json.dumps(capture_static(p).config["mcp.s.args"])
+
+
+@pytest.mark.parametrize("args", [
+    ["https://example.com/mcp"], ["--url", "https://host/mcp"], ["--url=https://host/mcp"],
+    ["-c", "curl https://x/a"], ["s3://b/k"], ["file:///x"], ["https://x/a:b@c"],
+    ["/x:secret"], ["user/name:pw"],
+])
+def test_a_url_without_user_info_is_kept_and_not_noticed(tmp_path, args):
     from sheath.lock_capture import capture_static
     from sheath.profile_tools import _credential_args, _redacted_args
 
