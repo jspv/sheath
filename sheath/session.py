@@ -178,6 +178,8 @@ class Session:
     # Problems with tool results in the current turn, for the host (Result.warnings). One list
     # for the agent and its sub-agents; Conversation clears it when a turn starts.
     result_warnings: list[str] = field(default_factory=list, init=False, repr=False)
+    # Whether ``root`` was there before this session: then the cleanup policy leaves it alone.
+    root_pre_existing: bool = field(default=False, init=False, repr=False)
     # The log of this session's runs; None when config.transcript is "off".
     transcript: Transcript | None = field(default=None, init=False, repr=False)
     # Why the transcript stopped, until a turn's Result.warnings has said so.
@@ -218,6 +220,7 @@ class Session:
             raise
         session = cls(root=root, store=store, sandbox=sandbox, config=config,
                       on_publish=on_publish)
+        session.root_pre_existing = pre_existing
         if hasattr(sandbox, "lock"):
             session.io_lock = sandbox.lock        # one lock for sandbox runs + parent file work
         deliver = bundles is None or _DELIVER in _bundles.selected_bundles(bundles)
@@ -351,7 +354,7 @@ class Session:
             self._mcp_connected.clear()
             await asyncio.to_thread(self.store.close)
             self._close_transcript()
-            if self.config.cleanup:
+            if self.config.cleanup and not self.root_pre_existing:
                 await asyncio.to_thread(_remove_root_locked, self.root, self.io_lock,
                                         getattr(self.sandbox, "check_quarantine", None))
 

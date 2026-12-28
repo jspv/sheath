@@ -169,7 +169,7 @@ result = h.solve(
 result.final_text   # the answer
 result.handles      # dict of handle summaries produced during the run
 result.files        # user-meaningful files written under the session root
-result.session_dir  # the workspace: scripts, handles, transcript (solve() deletes it unless keep=True)
+result.session_dir  # the workspace: scripts, handles, transcript (solve() deletes it unless keep=True or it was there before)
 result.error        # None, or a string if the run failed or did not finish
 result.warnings     # problems the run survived, e.g. a tool result over the size limit
 ```
@@ -324,7 +324,7 @@ If you already hold a fully-built MAF chat client (your own custom-auth Azure / 
 
 The sheath serves both one-shot and continuous (multi-turn) interactions from any frontend.
 
-- **One-shot** (`solve`) is ephemeral — it runs and **cleans up its workspace** when done. Pass `keep=True` to retain the audit trail (`result.session_dir`), [transcript](#session-transcript) included.
+- **One-shot** (`solve`) is ephemeral — it runs and **cleans up its workspace** when done. A `root_dir` that was there before the run is never deleted; the run's files are left in it. Pass `keep=True` to retain the audit trail (`result.session_dir`), [transcript](#session-transcript) included.
 - **Continuous** keeps a persistent workspace (handles + sandbox files) and conversation history across turns, until you close it (or an optional idle TTL expires). Closing deletes the workspace unless `SheathConfig.keep_conversation_workspaces=True` (or `aopen(id, keep=True)` for one conversation; `agui_stream` follows the config): then close, `aclose_sessions()` and idle expiry release the conversation but leave `<root_dir>/.sheath/sessions/<id>` on disk as the audit trail, for you or a reaper to remove. Re-opening a kept id resumes its files and handles.
 
 ```python
@@ -570,7 +570,7 @@ with open(result.session_dir / ".sheath" / "transcript.jsonl") as f:
             print(event["id"], "from", event["source"], "made by", event["created_by"])
 ```
 
-**Where it lives.** The file is readable and writable by its owner only (mode 0600), and is kept or deleted with its workspace: `solve()` deletes both unless `keep=True`, the CLI keeps both, and closing a conversation deletes both unless its workspace is kept. Later turns, and a reopened workspace, add to the same file, which has no size limit. The file tools do not show it to the model, but code in `run_python` can read it, and on the `local` tier change it. If it cannot be written, the run goes on, one entry in `Result.warnings` says so and recording stops. A streaming `agent.run` that you drop before its end is recorded when the session closes.
+**Where it lives.** The file is readable and writable by its owner only (mode 0600), and is kept or deleted with its workspace: `solve()` deletes both unless `keep=True` or the folder was there before the run, the CLI keeps both, and closing a conversation deletes both unless its workspace is kept. Later turns, and a reopened workspace, add to the same file, which has no size limit. The file tools do not show it to the model, but code in `run_python` can read it, and on the `local` tier change it. If it cannot be written, the run goes on, one entry in `Result.warnings` says so and recording stops. A streaming `agent.run` that you drop before its end is recorded when the session closes.
 
 **Secrets: redaction is best effort, so treat the file as sensitive.** These values are replaced by `[redacted]`:
 

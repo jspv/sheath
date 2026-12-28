@@ -191,3 +191,29 @@ def test_the_cli_reports_a_refused_root_without_a_traceback(tmp_path):
              "PYTHONPATH": str(Path(__file__).parents[1])})
     assert done.returncode == 2, done.stderr
     assert "root_dir" in done.stderr and "Traceback" not in done.stderr
+
+
+# --- a folder that was there before the run is never deleted -------------------------------------
+
+@pytest.mark.parametrize("cleanup", [False, True])
+def test_a_one_shot_does_not_delete_a_folder_that_was_there_before(tmp_path, cleanup):
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "precious.csv").write_text("a,b")
+    result = _sheath(data, cleanup=cleanup).solve("hi")
+    assert result.error is None
+    assert (data / "precious.csv").read_text() == "a,b"
+
+
+def test_a_one_shot_still_deletes_a_folder_it_made(tmp_path):
+    h = _sheath(tmp_path / "new")
+    h.solve("hi")
+    assert not (tmp_path / "new").exists()
+
+
+def test_the_cleanup_setting_spares_a_folder_that_was_there_before(tmp_path):
+    (tmp_path / "precious.csv").write_text("a,b")
+    _create(tmp_path, cleanup=True)
+    assert (tmp_path / "precious.csv").exists()
+    _create(tmp_path / "new", cleanup=True)
+    assert not (tmp_path / "new").exists()

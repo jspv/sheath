@@ -300,11 +300,12 @@ class Sheath:
                      spawn: SpawnPolicy | None = None,
                      behaviors: Behaviors | None = None,
                      prompt_overrides: PromptOverrides | None = None) -> Result:
-        """Run one ephemeral one-shot: open a Conversation, ask, reap the workspace (unless ``keep``).
+        """Run one ephemeral one-shot: open a Conversation, ask, reap the workspace (unless ``keep``,
+        or ``config.root_dir`` was there before the run: such a folder is never deleted).
 
         The one-shot uses ``config.root_dir`` verbatim. With ``root_dir=None`` each call gets its own
         auto-allocated dir, so parallel ``solve``/``asolve`` calls are isolated. With a **pinned**
-        ``root_dir`` they share that dir — and since the default reaps it on completion, concurrent
+        ``root_dir`` they share that dir — and since the one that made it reaps it on completion, concurrent
         one-shots on the same pinned root are unsafe (the first to finish deletes it mid-run). For
         concurrent one-shots either leave ``root_dir`` unset or use a separate Sheath per call.
         """
@@ -318,6 +319,8 @@ class Sheath:
                 tools, keep=keep, agent_instructions=agent_instructions,
                 agent_kwargs=agent_kwargs, subagents=subagents, spawn=spawn,
                 behaviors=behaviors, prompt_overrides=prompt_overrides))
+        if conv.session.root_pre_existing:
+            conv.reap_on_close = False   # the caller's folder, with whatever was in it
         conv.redact = self._redact
         if sink is not None:
             conv.session.subscribe(sink)

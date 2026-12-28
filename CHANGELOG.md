@@ -97,6 +97,9 @@ transcript](README.md#session-transcript) in the README.
   program loads (a folder it imports from, its environment, its own package) raises
   `sheath.workspace.UnsafeRootError`; the CLI exits 2. Use a folder of its own, or accept the risk
   with `SheathConfig(allow_importable_root=True)`.
+- **Behavior change:** `solve()` / `asolve()` and `SheathConfig(cleanup=True)` no longer delete a
+  `root_dir` that was there before the run, with everything in it. The run's own files stay in it
+  too. A folder that the run made is still deleted unless `keep=True`.
 - **Fix (security):** conversation ids that differ only in letter case shared one workspace on
   filesystems that ignore case, such as the macOS default. The second is now refused.
 

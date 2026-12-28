@@ -138,7 +138,7 @@ class SheathConfig:
     # its environment), where what the model writes could run outside the sandbox. By default
     # that raises UnsafeRootError. Conversations have folders of their own, so it is not for them.
     allow_importable_root: bool = False
-    cleanup: bool = False  # delete the root on async-context exit (throwaway runs)
+    cleanup: bool = False  # delete the root on async-context exit, if the session made it
     idle_ttl_s: float | None = None  # continuous-session idle TTL (None = never expire)
     # Leave a continuous conversation's workspace (<root_dir>/.sheath/sessions/<id>) on disk when it is closed or
     # expires, e.g. when the workspace is the audit trail. aopen(keep=...) overrides it.

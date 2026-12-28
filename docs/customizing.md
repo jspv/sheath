@@ -535,7 +535,8 @@ if result.error or result.warnings:        # failed or unfinished; or problems i
     print(result.error, result.warnings)
 ```
 
-`solve` deletes the workspace when it is done; pass `keep=True` to keep it, at
+`solve` deletes the workspace when it is done, unless `root_dir` is a folder that was there
+before; pass `keep=True` to keep it, at
 `result.session_dir`. See [Incomplete runs and
 warnings](../README.md#incomplete-runs-and-warnings).
 

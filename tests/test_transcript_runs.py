@@ -820,9 +820,13 @@ def test_second_turn_appends(tmp_path):
 
 
 def test_kept_and_deleted_with_the_workspace(tmp_path):
-    h = Sheath(SheathConfig(root_dir=tmp_path / "r"), client=StubChatClient([text("ok")]))
-    assert _path(h.solve("x", keep=True).session_dir).exists()
-    assert not h.solve("x").session_dir.exists()
+    def solve(folder, **kwargs):
+        h = Sheath(SheathConfig(root_dir=tmp_path / folder), client=StubChatClient([text("ok")]))
+        return h.solve("x", **kwargs).session_dir
+
+    assert _path(solve("kept", keep=True)).exists()
+    assert _path(solve("kept")).exists()       # it was there before this run
+    assert not solve("new").exists()
 
 
 def test_idle_expiry(tmp_path):
