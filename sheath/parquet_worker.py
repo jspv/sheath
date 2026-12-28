@@ -1,10 +1,13 @@
 """Reads Parquet files that sandboxed code wrote, in a process of their own.
 
 pyarrow is not safe on hostile input: a few kilobytes can overflow the C stack, abort the
-process, or expand to gigabytes. So the host never opens such a file itself. ``ParquetWorker``
-starts this file as a script, sends it one JSON request per line, and gets one JSON line back.
-A file that crashes the reader, or takes it too long or too much memory, is refused with a
-reason, and the next request gets a new process.
+process, or expand to gigabytes. So the host never opens such a file before this process has.
+``ParquetWorker`` starts this file as a script, sends it one JSON request per line, and gets one
+JSON line back. A file that crashes the reader, or takes it too long or too much memory, is
+refused with a reason, and the next request gets a new process.
+
+To load a whole file, a new process first makes the very call the host will make, ``load()``, and
+throws the frame away. The host then does the same only if that stayed within the limits.
 
 The process is there to contain crashes and runaway memory. It runs as the host user, so it is
 not a sandbox for an attacker who can run code through a pyarrow bug.
@@ -31,18 +34,12 @@ from pathlib import Path
 from typing import Any
 
 MAX_SECONDS = 10.0
-MAX_LOAD_SECONDS = 60.0     # to read a whole file before the host loads it
 MAX_MEMORY_BYTES = 1024 * 1024 * 1024
-# What a frame may take in the host's memory, and how much of that may be Python objects (lists,
-# dicts, dates, ...), of which a tiny file can hold very many.
-MAX_LOADED_BYTES = 4 * 1024 * 1024 * 1024
-MAX_OBJECT_BYTES = 1024 * 1024 * 1024
-# pandas parses the metadata in a file with code that some inputs keep busy for minutes, while
-# every other thread waits. So its texts are limited, and so is the processor time for opening
-# a file and converting a few rows with all its metadata, which is no less for few rows.
-MAX_CONVERT_SECONDS = 2.0
-MAX_TYPE_METADATA_BYTES = 1024
-MAX_PANDAS_TEXT_CHARS = 10 * 1024
+# To load a whole file, which the host then repeats: 5 s, and 1 s more per 50 MB it takes on disk.
+LOAD_SECONDS = 5.0
+LOAD_BYTES_PER_SECOND = 50_000_000
+MAX_LOAD_SECONDS = 60.0
+MAX_LOAD_BYTES = 4 * 1024 * 1024 * 1024
 MAX_ROWS = 100
 PREVIEW_ROWS = 5
 PREVIEW_CHARS = 800
@@ -58,22 +55,17 @@ MAX_GROUP_BYTES = 16 * 1024 * 1024
 MAX_DECODED_ITEMS = 16_000_000
 MAX_SHOWN_ITEMS = 1_000_000
 
-# While a whole file is read: columns are read together up to this many of them and this many
-# bytes of their pages, and rows up to this many bytes at a time, as far as the footer tells.
-_SCAN_COLUMNS = 4000  # an open column takes about 70 KB
-_PAGE_BYTES = 64 * 1024 * 1024
-_BATCH_BYTES = 32 * 1024 * 1024
-_BATCH_ROWS = 65536
-
 _START_SECONDS = 30.0       # importing pandas and pyarrow, on a slow disk
 _IDLE_SECONDS = 30.0        # an unused process is stopped after this
 _RECYCLE_BYTES = 384 * 1024 * 1024  # a process that still holds this much is replaced
 _MAX_REPLY_BYTES = 4 * 1024 * 1024
 _MAX_REASON_CHARS = 200
 _POLL_SECONDS = 0.02
-# No more than any thread the host may run on (the smallest default is 512 KiB, macOS's for a
-# thread that Python did not start), so what fits in this process's stack fits in the host's.
-_STACK_BYTES = 512 * 1024
+# Less than any thread the host is likely to run on (the smallest default is 512 KiB, macOS's for
+# a thread that Python did not start), so what fits in this process's stack fits in the host's.
+_STACK_BYTES = 256 * 1024
+# pandas settings that decide how much memory a text column takes.
+_PANDAS_OPTIONS = ("future.infer_string", "mode.string_storage")
 
 
 # --- reading a file: in the worker, or in the host for a file it has just written itself ------
@@ -224,271 +216,17 @@ def _footer_stats(pf: Any) -> dict[str, dict[str, Any]]:
     return out
 
 
-class _LoadedSize:
-    """Adds up what a frame will take in memory, from batches of its columns. ``dtypes`` has the
-    pandas type of each column, or None where that isn't known."""
-
-    def __init__(self, dtypes: list[Any]) -> None:
-        self.dtypes = dtypes
-        self.data = self.objects = 0
-        self.columns: dict[int, list] = {}  # [rows, has nulls, bytes, counted, last dictionary]
-
-    def add(self, index: int, array: Any) -> None:
-        import numpy as np
-        import pyarrow as pa
-
-        while isinstance(array, pa.ExtensionArray):
-            array = array.storage
-        kind, dtype = array.type, self.dtypes[index]
-        column = self.columns.setdefault(index, [0, False, 0, 0, None])
-        column[0] += len(array)
-        column[1] |= array.null_count > 0
-        if isinstance(array, pa.DictionaryArray):
-            column[2] += array.indices.nbytes
-            places = [b and b.address for b in array.dictionary.buffers()]
-            if column[4] is None or places != column[4][0]:  # not the last batch's again
-                column[2] += array.dictionary.nbytes
-                column[4] = (places, array.dictionary)       # kept, so no other can move there
-        elif not pa.types.is_null(kind) and _held_as_objects(dtype, kind):
-            self.objects += _object_bytes(array)
-        else:
-            column[2] += array.nbytes
-        rows, nulls, size, counted, _ = column
-        if pa.types.is_null(kind):
-            size = 8 * rows
-        elif pa.types.is_integer(kind) or pa.types.is_floating(kind) or pa.types.is_boolean(kind):
-            width = 1 if pa.types.is_boolean(kind) else kind.bit_width // 8
-            if hasattr(dtype, "numpy_dtype") and not hasattr(dtype, "pyarrow_dtype"):
-                width += 1         # pandas' own nullable types have a mask
-            elif nulls and not pa.types.is_floating(kind) and (
-                    dtype is None or isinstance(dtype, np.dtype)):
-                width = 8          # floats or objects, to have a value for "missing"
-            if width != 1 or not hasattr(dtype, "pyarrow_dtype"):
-                size = width * rows
-        self.data += size - counted
-        column[3] = size
-        if self.objects > MAX_OBJECT_BYTES:
-            raise ValueError(f"it holds more than {MAX_OBJECT_BYTES >> 20} MiB of lists, dicts "
-                             "or other Python objects")
-        if self.data + self.objects > MAX_LOADED_BYTES:
-            raise ValueError(f"it holds more than {MAX_LOADED_BYTES >> 20} MiB of data")
-
-
-def _dtypes(schema: Any, frame: Any) -> list[Any]:
-    """The pandas type of each field of ``schema``, given an empty frame made from it. Goes by
-    position, as pandas does not always give a column the name it has in the file."""
-    wanted = (schema.pandas_metadata or {}).get("index_columns", [])
-    index = [name for name in wanted if isinstance(name, str)]
-    levels = [frame.index.get_level_values(i) for i in range(frame.index.nlevels)]
-    found: dict[int, Any] = {}
-    if len(index) == len(levels) == len(wanted):
-        found = {schema.get_field_index(name): level.dtype
-                 for name, level in zip(index, levels)}
-    columns = [i for i in range(len(schema)) if schema.field(i).name not in index]
-    if len(columns) == len(frame.columns):
-        found |= zip(columns, frame.dtypes)
-    return [found.get(i) for i in range(len(schema))]
-
-
-def _held_as_objects(dtype: Any, kind: Any) -> bool:
-    import numpy as np
-
-    if dtype is None:
-        return _becomes_objects(kind)
-    # Only plain columns and one kind of string column hold Python objects. The others (periods,
-    # intervals, Arrow's own types, ...) are arrays.
-    return dtype == np.dtype(object) or getattr(dtype, "storage", None) == "python"
-
-
-def _becomes_objects(kind: Any) -> bool:
-    """Whether pandas keeps a column of this Arrow type as Python objects."""
-    import pyarrow as pa
-
-    t = pa.types
-    if t.is_string(kind) or t.is_large_string(kind):
-        return pa.table({"s": pa.array([], kind)}).to_pandas()["s"].dtype == object
-    return (t.is_nested(kind) or t.is_date(kind) or t.is_time(kind) or t.is_decimal(kind)
-            or t.is_binary(kind) or t.is_large_binary(kind) or t.is_fixed_size_binary(kind))
-
-
-def _object_bytes(array: Any) -> int:
-    """About how much memory the values take as Python objects."""
-    import pyarrow as pa
-
-    if isinstance(array, pa.ExtensionArray):
-        return _object_bytes(array.storage)
-    if isinstance(array, pa.DictionaryArray):
-        return 8 * len(array) + _object_bytes(array.dictionary)
-    if isinstance(array, pa.MapArray):   # a list of tuples
-        return 200 * len(array) + _object_bytes(array.keys) + _object_bytes(array.items)
-    if pa.types.is_struct(array.type):   # a dict
-        return 200 * len(array) + sum(map(_object_bytes, array.flatten()))
-    if pa.types.is_nested(array.type) and hasattr(array, "flatten"):   # a NumPy array
-        items = array.flatten()
-        plain = pa.types.is_primitive(items.type) and not items.null_count
-        return 120 * len(array) + (items.nbytes if plain else _object_bytes(items))
-    return 64 * len(array) + array.nbytes
-
-
-def _leaves(kind: Any) -> int:
-    """How many Parquet columns hold an Arrow column of this type."""
-    import pyarrow as pa
-
-    if isinstance(kind, pa.BaseExtensionType):
-        return _leaves(kind.storage_type)
-    if not pa.types.is_nested(kind):
-        return 1
-    return sum(_leaves(kind.field(i).type) for i in range(kind.num_fields))
-
-
-def _read_plan(pf: Any) -> list[tuple[list[int], int]]:
-    """Which columns to read together, and how many rows at a time, so that a wide or long
-    ordinary file needs little memory at once. Goes by the largest row group."""
-    fields = list(pf.schema_arrow)
-    md = pf.metadata
-    groups = [md.row_group(i) for i in range(md.num_row_groups)]
-    if not groups or not fields:
-        return []
-    group = max(groups, key=lambda g: g.total_byte_size)
-    leaves = [_leaves(f.type) for f in fields]
-    names = {f.name for f in fields}
-    # A column is asked for by its path, in which "." separates a struct from its fields.
-    separable = (sum(leaves) == group.num_columns and len(names) == len(fields)
-                 and not any("." in name for name in names))
-    plan: list[tuple[list[int], int]] = []
-    together: list[int] = []
-    pages = values = first = 0
-
-    def finish() -> None:
-        per_row = max(1, (pages + 8 * values) // max(1, group.num_rows))
-        plan.append((together, max(1, min(_BATCH_ROWS, _BATCH_BYTES // per_row))))
-
-    for i, count in enumerate(leaves):
-        chunks = [group.column(j) for j in range(first, min(first + count, group.num_columns))]
-        first += count
-        size = sum(max(0, c.total_uncompressed_size) for c in chunks)
-        if separable and together and (pages + size > _PAGE_BYTES
-                                       or len(together) == _SCAN_COLUMNS):
-            finish()
-            together, pages, values = [], 0, 0
-        together.append(i)
-        pages += size
-        values += sum(max(0, c.num_values) for c in chunks)
-    finish()
-    return plan
-
-
-def _first(array: Any) -> Any:
-    """The first few values, without keeping the rest of them in memory."""
-    import pyarrow as pa
-
-    return pa.concat_arrays([array.slice(0, PREVIEW_ROWS), array.slice(0, 0)])
-
-
-def _check_metadata(path: Path | str) -> None:
-    """Raise ``ValueError`` if a text in the metadata, which pandas would parse, is very long."""
-    import base64
-
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    metadata = pq.read_metadata(path).metadata or {}
-    stored = base64.b64decode(metadata.get(b"ARROW:schema", b""))
-    if stored:
-        # Under another name of the same length the types stay unparsed, metadata and all.
-        key, other = b"ARROW:extension:name", b"ARROW:extension:nam_"
-        schema = pa.ipc.read_schema(pa.py_buffer(stored.replace(key, other)))
-        found = 0
-        waiting = list(schema)
-        while waiting:
-            field = waiting.pop()
-            own = field.metadata or {}
-            found += b"ARROW:extension:metadata" in own
-            if other in own and sum(map(len, own.values())) > MAX_TYPE_METADATA_BYTES:
-                raise ValueError("the metadata of an extension type is longer than 1 KB")
-            kind = field.type
-            if pa.types.is_dictionary(kind):
-                kind = kind.value_type
-            waiting += [kind.field(i) for i in range(kind.num_fields)]
-        if stored.count(b"ARROW:extension:metadata") > found:   # some are given twice
-            raise ValueError("the metadata of an extension type is malformed")
-
-    def check(value: Any, where: str = "") -> None:
-        if isinstance(value, dict):
-            for key, item in value.items():
-                check(key)
-                if key not in ("name", "field_name") or not isinstance(item, str):
-                    check(item, key)
-        elif isinstance(value, list):
-            for item in value:
-                if where != "index_columns" or not isinstance(item, str):   # else a name
-                    check(item, "columns" if where == "columns" else "")
-        elif isinstance(value, str) and len(value) > MAX_PANDAS_TEXT_CHARS:
-            raise ValueError("a text in the pandas metadata is longer than 10 KB")
-
-    check(json.loads(metadata.get(b"pandas", b"{}")))
-
-
-class _ProcessorTime:
-    """Ends this process when the blocks under it have together used too much processor time.
-    Not the elapsed time, or an ordinary file would be refused on a busy machine."""
-
-    def __init__(self, seconds: float) -> None:
-        self.left = seconds
-
-    def __enter__(self) -> None:
-        signal.setitimer(signal.ITIMER_PROF, max(self.left, 0.001))
-
-    def __exit__(self, *exc: object) -> None:
-        self.left, _ = signal.setitimer(signal.ITIMER_PROF, 0)
-
-
-def _check_load(path: Path | str) -> None:
-    """Do what ``load()`` does, but with little memory: decode every value, a batch at a time,
-    and turn only the first rows into a DataFrame. Raises ``ValueError`` if the whole frame
-    would take too much, and ends the process if converting it takes too long."""
-    import pyarrow as pa
-    import pyarrow.dataset as ds
-    import pyarrow.parquet as pq
-
-    limit = _ProcessorTime(MAX_CONVERT_SECONDS)
-    with limit:
-        _check_metadata(path)
-        pf = pq.ParquetFile(path)
-        schema = pf.schema_arrow
-        empty = schema.empty_table()
-        size = _LoadedSize(_dtypes(schema, empty.to_pandas()))
-        plan = _read_plan(pf)
-        del pf  # its copy of the footer is large for a wide file
-        # pandas reads through a dataset, which looks at parts of a file that ParquetFile
-        # doesn't. The options change how much is read ahead, not what is decoded.
-        dataset = ds.dataset(path, format=ds.ParquetFileFormat())
-    options = ds.ParquetFragmentScanOptions(use_buffered_stream=True, buffer_size=1024 * 1024,
-                                            pre_buffer=False)
-    head: dict[int, Any] = {}
-    for columns, rows in plan:
-        names = [schema.field(i).name for i in columns] if len(plan) > 1 else None
-        scanner = dataset.scanner(columns=names, batch_size=rows, batch_readahead=0,
-                                  fragment_readahead=0, fragment_scan_options=options)
-        for batch in scanner.to_batches():
-            if batch.num_columns != len(columns):
-                raise ValueError("its columns do not match its schema")
-            for i, array in zip(columns, batch.columns):
-                size.add(i, array)
-            if columns[0] not in head:
-                head |= zip(columns, map(_first, batch.columns))
-    scanner = batch = None
-    table = pa.table([head[i] for i in range(len(schema))], schema=schema) if head else empty
-    with limit:
-        frame = table.to_pandas()
-        frame.attrs = json.loads((schema.metadata or {}).get(b"PANDAS_ATTRS", b"{}"))  # as pandas
-
-
-def load(path: Any) -> Any:
-    """The whole file as a DataFrame. The host does this only once a worker has read it."""
+def load(file: Any) -> Any:
+    """The whole open file as a DataFrame. The host calls this only once a worker has."""
     import pandas as pd
 
-    return pd.read_parquet(path)
+    return pd.read_parquet(file, engine="pyarrow")
+
+
+def _identity(file: Any) -> list[int]:
+    """Changes when the file does. Nobody can set the last of these, the time of the change."""
+    st = os.fstat(file.fileno())
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
 
 
 # --- the worker process -----------------------------------------------------------------------
@@ -499,8 +237,46 @@ def _answer(request: dict[str, Any]) -> dict[str, Any]:
         return describe(path)
     if request["op"] == "inspect":
         return _inspect(path, request["rows"], request["stats"])
-    _check_load(path)
-    return {}
+    return _rehearse(path, request["threads"], request["options"])
+
+
+def _rehearse(path: str, threads: list[int], options: dict[str, Any]) -> dict[str, Any]:
+    """Load the file as the host is about to, with its settings."""
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    pa.set_cpu_count(threads[0])
+    pa.set_io_thread_count(threads[1])
+    for name, value in options.items():
+        pd.set_option(name, value)
+    with open(path, "rb") as file:
+        identity = _identity(file)
+        types = _unknown_types(pq.read_schema(file))
+        file.seek(0)
+        load(file)
+        if _identity(file) != identity:
+            raise ValueError("it changed while it was being read")
+    return {"file": identity, "types": types}
+
+
+def _unknown_types(schema: Any) -> list[str]:
+    """The extension types in the file that are not registered in this process."""
+    import pyarrow as pa
+
+    found = set()
+    waiting = list(schema)
+    while waiting:
+        field = waiting.pop()
+        kind = field.type
+        if isinstance(kind, pa.BaseExtensionType):
+            kind = kind.storage_type
+        else:
+            found.add((field.metadata or {}).get(b"ARROW:extension:name", b""))
+        if pa.types.is_dictionary(kind):
+            kind = kind.value_type
+        waiting += [kind.field(i) for i in range(kind.num_fields)]
+    return [name.decode("utf-8", "replace") for name in found if name]
 
 
 def _prepare() -> None:
@@ -510,7 +286,6 @@ def _prepare() -> None:
 
     import pandas as pd
     import pyarrow
-    import pyarrow.dataset  # noqa: F401
 
     sample = io.BytesIO()
     pd.DataFrame({"a": [1]}).to_parquet(sample)
@@ -519,17 +294,16 @@ def _prepare() -> None:
     pyarrow.set_io_thread_count(2)
 
 
-def _limit_resources() -> None:
-    """Limits the kernel enforces: no core files and, on Linux, address space."""
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+def _limit_address_space(memory: int) -> None:
+    """On Linux the kernel enforces a limit too; on macOS only the parent watches the memory."""
     try:
         used = int(Path("/proc/self/statm").read_text().split()[0]) * resource.getpagesize()
-        # Twice the real limit, which the parent watches: this one also counts memory that is
-        # reserved but not used, and pyarrow aborts when it runs out.
-        limit = used + 2 * MAX_MEMORY_BYTES
-        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+        # Twice the real limit, as this one also counts memory that is reserved but not used,
+        # and pyarrow aborts when it runs out.
+        hard = resource.getrlimit(resource.RLIMIT_AS)[1]
+        resource.setrlimit(resource.RLIMIT_AS, (used + 2 * memory, hard))
     except (OSError, ValueError):
-        pass  # macOS: the parent watches the memory instead
+        pass
 
 
 def _serve() -> None:
@@ -553,6 +327,7 @@ def _serve() -> None:
             request = json.loads(line)
             # If the parent is gone it can't stop this process, so the kernel does.
             signal.alarm(int(request["seconds"]) + 5)
+            _limit_address_space(request["memory"])
             try:
                 message = json.dumps(_answer(request) | {"id": request["id"]})
             except MemoryError:
@@ -566,7 +341,7 @@ def _serve() -> None:
     threading.stack_size(_STACK_BYTES)
     thread = threading.Thread(target=loop)
     thread.start()
-    _limit_resources()
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     reply(json.dumps({"ready": True}))
     thread.join()
     os._exit(0)  # an ordinary exit can wait for ever for Arrow's threads after an error
@@ -661,9 +436,36 @@ class ParquetWorker:
                     "null_count": None if nulls is None else _count(nulls)}
         return out
 
-    def check(self, path: Path) -> None:
-        """Read the whole file, as ``load()`` is about to, and see that it is not too large."""
-        self._ask({"op": "load", "path": str(path)}, MAX_LOAD_SECONDS)
+    def check(self, path: Path, file: Any) -> None:
+        """Raise unless ``load(file)`` is safe, where ``file`` is ``path`` opened for reading.
+        A process that has read nothing else does it first: what an earlier request left in its
+        caches could make this file seem quicker than it will be here."""
+        import pandas as pd
+        import pyarrow as pa
+
+        st = os.fstat(file.fileno())
+        on_disk = min(st.st_size, st.st_blocks * 512)  # a hole costs nothing to make
+        seconds = min(MAX_LOAD_SECONDS, LOAD_SECONDS + on_disk // LOAD_BYTES_PER_SECOND)
+        options = {}
+        for name in _PANDAS_OPTIONS:
+            try:
+                options[name] = pd.get_option(name)
+            except KeyError:  # not in this version of pandas
+                pass
+        reply = self._ask({"op": "load", "path": str(path), "options": options,
+                           "threads": [pa.cpu_count(), pa.io_thread_count()]},
+                          seconds, MAX_LOAD_BYTES, alone=True)
+        types = reply.get("types")
+        if not isinstance(types, list) or not all(isinstance(name, str) for name in types):
+            raise _malformed()
+        if len(types) > MAX_SCHEMA_COLS:
+            raise ParquetRefusedError("it uses too many extension types")
+        for name in types:
+            if _is_registered(name):
+                raise ParquetRefusedError(f"it uses the Arrow type {_line(name)!r}, which this "
+                                          "program has registered but the reader does not know")
+        if reply.get("file") != _identity(file):
+            raise ParquetRefusedError("it changed while it was being read")
 
     def close(self) -> None:
         self._closes += 1  # so that the request is not tried again
@@ -678,8 +480,11 @@ class ParquetWorker:
             self._idle = None
         _reap(self._running, self._owner)
 
-    def _ask(self, request: dict[str, Any], seconds: float | None = None) -> dict[str, Any]:
-        seconds = MAX_SECONDS if seconds is None else seconds
+    def _ask(self, request: dict[str, Any], seconds: float | None = None,
+             memory: int | None = None, *, alone: bool = False) -> dict[str, Any]:
+        """The answer to ``request``. ``alone`` gives it a process that serves no other."""
+        request = request | {"seconds": seconds or MAX_SECONDS,
+                             "memory": memory or MAX_MEMORY_BYTES}
         with self._lock:
             if self._idle is not None:
                 self._idle.cancel()
@@ -688,12 +493,14 @@ class ParquetWorker:
                 self._owner = os.getpid()
                 self._running = []
                 weakref.finalize(self, _reap, self._running, self._owner)
+            if alone:
+                self._stop()
             closes = self._closes
             while True:
                 reused = bool(self._running)
                 proc = self._process()
                 try:
-                    reply = _exchange(proc, request, seconds)
+                    reply = _exchange(proc, request)
                     break
                 except (_Broken, OSError) as e:
                     self._stop()
@@ -704,7 +511,7 @@ class ParquetWorker:
                 except BaseException:  # interrupted: the answer may still be on its way
                     self._stop()
                     raise
-            if (_resident(proc.pid) or 0) > _RECYCLE_BYTES:
+            if alone or (_resident(proc.pid) or 0) > _RECYCLE_BYTES:
                 self._stop()
             else:
                 self._idle = threading.Timer(_IDLE_SECONDS, _stop_idle,
@@ -740,7 +547,7 @@ class ParquetWorker:
                 f"the Parquet reader could not start: {type(e).__name__}") from None
         self._running.append(proc)
         try:
-            hello = _receive(proc, _START_SECONDS)
+            hello = _receive(proc, _START_SECONDS, MAX_MEMORY_BYTES)
             problem = None if hello.get("ready") is True else _line(hello.get("error"))
         except _Broken as e:
             problem = str(e)
@@ -760,23 +567,35 @@ def _stop_idle(ref: weakref.ref, proc: subprocess.Popen) -> None:
             worker._lock.release()
 
 
-def _exchange(proc: subprocess.Popen, request: dict[str, Any],
-              seconds: float) -> dict[str, Any]:
+def _is_registered(name: str) -> bool:
+    """Whether this process has an Arrow extension type of that name. There is no function for
+    that, so this reads an empty schema which uses it."""
+    import pyarrow as pa
+
+    field = pa.field("a", pa.null(), metadata={"ARROW:extension:name": name,
+                                               "ARROW:extension:metadata": ""})
+    try:
+        return pa.ipc.read_schema(pa.schema([field]).serialize()).field(0).type != pa.null()
+    except Exception:  # noqa: BLE001 - the type's own code, which wants another field
+        return True
+
+
+def _exchange(proc: subprocess.Popen, request: dict[str, Any]) -> dict[str, Any]:
     token = secrets.token_hex(8)  # so that no reply can be prepared for a later request
-    line = json.dumps(request | {"id": token, "seconds": seconds}) + "\n"
-    proc.stdin.write(line.encode())
-    reply = _receive(proc, seconds)
+    proc.stdin.write((json.dumps(request | {"id": token}) + "\n").encode())
+    reply = _receive(proc, request["seconds"], request["memory"])
     if reply.get("id") != token:
         raise _Broken("the Parquet reader gave a malformed answer")
     if reply.get("error") == "memory":
-        raise _Broken(_TOO_MUCH_MEMORY)
+        raise _Broken(_too_much(request["memory"]))
     return reply
 
 
-_TOO_MUCH_MEMORY = f"reading it takes more than {MAX_MEMORY_BYTES >> 20} MiB of memory"
+def _too_much(memory: int) -> str:
+    return f"reading it takes more than {memory >> 20} MiB of memory"
 
 
-def _receive(proc: subprocess.Popen, seconds: float) -> dict[str, Any]:
+def _receive(proc: subprocess.Popen, seconds: float, memory: int) -> dict[str, Any]:
     """One reply, while watching the process's time and memory."""
     deadline = time.monotonic() + seconds
     data = b""
@@ -786,16 +605,14 @@ def _receive(proc: subprocess.Popen, seconds: float) -> dict[str, Any]:
             if selector.select(_POLL_SECONDS):
                 chunk = os.read(proc.stdout.fileno(), 65536)
                 if not chunk:
-                    if _exit_code(proc) in (-signal.SIGPROF, -signal.SIGALRM):
-                        raise _TooSlow("converting it to a DataFrame takes too long")
                     raise _Broken("it crashed the Parquet reader")
                 data += chunk
                 if len(data) > _MAX_REPLY_BYTES:
                     raise _Broken("the Parquet reader's answer is too large")
             if time.monotonic() > deadline:
                 raise _TooSlow(f"reading it took more than {seconds:g} s")
-            if not data and (_resident(proc.pid) or 0) > MAX_MEMORY_BYTES:
-                raise _Broken(_TOO_MUCH_MEMORY)
+            if not data and (_resident(proc.pid) or 0) > memory:
+                raise _Broken(_too_much(memory))
     try:
         reply = json.loads(data)
     except (ValueError, RecursionError):
@@ -803,13 +620,6 @@ def _receive(proc: subprocess.Popen, seconds: float) -> dict[str, Any]:
     if not isinstance(reply, dict):
         raise _Broken("the Parquet reader gave a malformed answer")
     return reply
-
-
-def _exit_code(proc: subprocess.Popen) -> int | None:
-    try:
-        return proc.wait(1)
-    except subprocess.TimeoutExpired:
-        return None
 
 
 def _resident(pid: int) -> int | None:

@@ -5,6 +5,9 @@ open one therefore run in a process of their own, with a timeout.
 """
 
 import asyncio
+import base64
+import datetime
+import decimal
 import gc
 import json
 import os
@@ -15,13 +18,14 @@ import textwrap
 import threading
 import time
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
 from sheath import Session, SheathConfig, parquet_worker
-from sheath.handles import HandleStore
+from sheath.handles import HandleStore, HandleTamperedError
 from sheath.parquet_worker import (
     ParquetRefusedError,
     ParquetWorker,
@@ -153,6 +157,48 @@ def _index(descriptor):
     return lambda metadata: metadata.update(index_columns=[descriptor])
 
 
+def _colliding_index(path):
+    # Python hashes all these decimals alike, so building the index is quadratic. The first few
+    # rows are harmless. 400 KB held the host for 13 s.
+    values = [decimal.Decimal(i + 7) for i in range(5)]
+    values += [decimal.Decimal(i * (2**61 - 1)) for i in range(1, 40_000)]
+    ones = [1] * len(values)
+    column = {"pandas_type": "x", "numpy_type": "object", "metadata": None}
+    metadata = {"index_columns": ["a", "b"], "column_indexes": [],
+                "columns": [column | {"name": c, "field_name": c} for c in "abc"]}
+    table = pa.table({"a": pa.array(values, pa.decimal128(38, 0)), "b": ones, "c": ones})
+    pq.write_table(table.replace_schema_metadata({"pandas": json.dumps(metadata)}), path)
+
+
+def _cast_when_loaded(path):
+    # 600 million booleans in a few megabytes, which pandas is told to make eight bytes each.
+    column = {"name": "a", "field_name": "a", "pandas_type": "x", "metadata": None,
+              "numpy_type": "double[pyarrow]"}
+    metadata = {"index_columns": [], "column_indexes": [], "columns": [column]}
+    schema = pa.schema([("a", pa.bool_())], metadata={"pandas": json.dumps(metadata)})
+    rows = 1 << 26
+    table = pa.table([pa.repeat(pa.scalar(True), rows)], schema=schema)
+    with pq.ParquetWriter(path, schema) as writer:
+        for _ in range(9):
+            writer.write_table(table, row_group_size=rows)
+
+
+def _metadata_in_arrow_schema(path):
+    # The pandas metadata is only where Arrow keeps its copy of the schema.
+    _pandas_metadata(path, _column(numpy_type="1" * 10**6))
+    schema = pq.read_schema(path)
+    plain = schema.remove_metadata()
+    with pq.ParquetWriter(path, plain, store_schema=False) as writer:
+        writer.write_table(pa.table([[None]], schema=plain))
+        writer.add_key_value_metadata(
+            {"ARROW:schema": base64.b64encode(schema.serialize().to_pybytes())})
+
+
+def _many_timezones(path):
+    column = pa.array([1, 2], pa.timestamp("ns", "UTC"))
+    pq.write_table(pa.table({f"c{i}": column for i in range(30_000)}), path)
+
+
 _written: dict[str, bytes] = {}  # some take seconds to make
 _ALL = {"adopt", "reopen", "inspect", "stats", "get"}
 # name: (writer, the uses that must be refused; the others may work or be refused)
@@ -166,7 +212,7 @@ _HOSTILE = {
     "short-statistics-later": (lambda p: _short_statistics(p, 2), {"stats"}),
     "histogram": (_histogram, {"stats"}),
     "wrong-type": (_wrong_type, {"stats"}),
-    "expanding": (lambda p: _expanding(p, 10_000_000), {"get"}),
+    "expanding": (lambda p: _expanding(p, 10_000_000), set()),
     "expanding-more": (lambda p: _expanding(p, 100_000_000), {"get"}),
     "repeated-text": (_repeated_text, {"get"}),
     "repeated-numbers": (_repeated_numbers, {"get"}),
@@ -194,6 +240,12 @@ _HOSTILE = {
         {"kind": "range", "name": None, "start": 0, "stop": "9" * 20_000, "step": 1})), {"get"}),
     "index-of-lists": (lambda p: _pandas_metadata(p, _index([["a"]])), {"get"}),
     "metadata-depth": (lambda p: _pandas_metadata(p, lambda m: "[" * 300_000), {"get"}),
+    "colliding-index": (_colliding_index, {"get"}),
+    "cast-when-loaded": (_cast_when_loaded, {"get"}),
+    "metadata-in-arrow-schema": (_metadata_in_arrow_schema, {"get"}),
+    "many-timezones": (_many_timezones, set()),
+    "attributes-list": (lambda p: pq.write_table(pa.table({"a": [1]}).replace_schema_metadata(
+        {"PANDAS_ATTRS": "[1]"}), p), {"get"}),
     "attributes-depth": (lambda p: pq.write_table(pa.table({"a": [1]}).replace_schema_metadata(
         {"PANDAS_ATTRS": "[" * 300_000}), p), {"get"}),
     "endless-structs": (lambda p: p.write_bytes(_parquet(b"\x1c" * 100_000)), _ALL),
@@ -203,12 +255,12 @@ _HOSTILE = {
 
 # Refused after 10 s by any other use, so these are only tried with two.
 _SLOW = {"period-digits", "dtype-digits", "dtype-period", "dtype-interval",
-         "column-index-dtype"}
+         "column-index-dtype", "metadata-in-arrow-schema"}
 
 _USE = """
 import json, os, resource, shutil, sys, time
 from pathlib import Path
-from sheath import Session, SheathConfig
+from sheath import Session, SheathConfig, parquet_worker
 from sheath.handles import Handle, HandleStore
 from sheath.parquet_worker import ParquetRefusedError
 from sheath.tools.inspect import inspect_handle
@@ -234,13 +286,22 @@ else:
     else:
         store._handles["x"] = Handle(**record, bytes=1, preview="")
         if use == "get":
-            start = time.monotonic()
+            load = parquet_worker.load
+            def timed(file):
+                start = time.monotonic()
+                try:
+                    return load(file)
+                finally:
+                    took.append(time.monotonic() - start)
+            parquet_worker.load, took = timed, []
             try:
                 store.get("x")
                 refused = False
             except ParquetRefusedError as e:
                 refused = str(e)
-            assert time.monotonic() - start < 8, time.monotonic() - start
+            parquet_worker.load = load
+            assert bool(took) != bool(refused), (took, refused)   # nothing fails only here
+            assert sum(took) < 7, took                 # 5 s in the worker, and some leeway
         else:
             out = inspect_handle(session, "x", rows=100, stats=use == "stats")
             json.dumps(out)
@@ -272,7 +333,7 @@ def test_hostile_file_never_harms_the_host(tmp_path, name, use):
     pq.write_table(pa.table({"a": [1, 2]}), tmp_path / "ok")
     out = json.loads(_run(tmp_path, _USE, use))
     assert out["refused"] or use not in must_refuse, out
-    assert out["mb"] < 600, out
+    assert out["mb"] < (4600 if use == "get" and not out["refused"] else 600), out
 
 
 def test_hostile_file_from_a_script_does_not_stop_the_run(tmp_path):
@@ -303,6 +364,11 @@ def worker():
     w = ParquetWorker()
     yield w
     w.close()
+
+
+def _check(w, path):
+    with path.open("rb") as file:
+        w.check(path, file)
 
 
 @pytest.fixture
@@ -348,7 +414,7 @@ def test_deepest_allowed_nesting_fits_the_workers_small_stack(tmp_path, worker, 
     pd.DataFrame({"a": [value]}).to_parquet(path)
     assert worker.describe(path)["n_rows"] == 1
     assert worker.inspect(path, 5, True)["head"]
-    worker.check(path)
+    _check(worker, path)
 
 
 def test_short_lists_still_have_a_preview(tmp_path, worker):
@@ -377,7 +443,7 @@ def test_widest_frame_save_keeps_as_parquet_is_accepted(tmp_path, worker):
     assert parquet_fits(path) and footer > PARQUET_MAX_FOOTER_BYTES * 0.6
     assert worker.describe(path)["n_cols"] == len(names)
     assert worker.inspect(path, 100, True)["stats"]
-    worker.check(path)
+    _check(worker, path)
 
 
 def test_two_hundred_handles_take_only_seconds(tmp_path):
@@ -408,74 +474,222 @@ def test_large_frame_round_trips(tmp_path):
     assert out == "True\n"
 
 
-@pytest.mark.parametrize("frame", [
-    pd.DataFrame({f"c{i}": range(5000) for i in range(400)}),                       # wide
-    pd.DataFrame({"a": [1, None] * 5000, "b": [True, None] * 5000, "c": [b"x"] * 10_000}),
-    pd.DataFrame({"l": [[1, 2]] * 3000, "d": [{"k": [1], "m": {"n": "x"}}] * 3000}),
-    pd.DataFrame({"a.b": [1], "a": [{"b": 2}]}),                          # the same path twice
-    pd.DataFrame({"a": [1, 2]}, index=pd.MultiIndex.from_tuples([(1, "x"), (2, "y")])),
-    pd.DataFrame(index=range(3)), pd.DataFrame({"a": []}), pd.DataFrame(),
-    pd.DataFrame({"c": pd.Categorical(["x", "y"] * 50_000)}),
-], ids=["wide", "nulls", "nested", "paths", "index", "no-columns", "no-rows", "nothing",
-        "categories"])
-def test_ordinary_frames_pass_the_check(tmp_path, worker, frame):
-    frame.to_parquet(tmp_path / "p")
-    worker.check(tmp_path / "p")
+def _arrow(values, kind):
+    return pd.array(values, pd.ArrowDtype(kind))
 
 
-@pytest.mark.parametrize("column, size", [
-    (range(100_000), 800_000),
-    (pa.array([1] * 100_000, pa.int8()), 100_000),
-    (pa.array([1] * 99_999 + [None], pa.int8()), 800_000),                    # as float64
-    (pd.array([1] * 99_999 + [None], "Int8"), 200_000),                       # with a mask
-    ([True] * 100_000, 100_000),
-    ([None] * 100_000, 800_000),
-    (pd.Categorical(["x" * 1000, "y"] * 50_000), 100_000),
-])
-def test_loaded_size_is_what_pandas_needs(tmp_path, monkeypatch, column, size):
-    # Within a factor of two, for a file read in several batches.
-    if isinstance(column, pa.Array):
-        table = pa.table({"a": column})
-    else:
-        table = pa.Table.from_pandas(pd.DataFrame({"a": column}))
-    pq.write_table(table, tmp_path / "p", row_group_size=30_000)
-    monkeypatch.setattr(parquet_worker, "MAX_LOADED_BYTES", size * 2)
-    parquet_worker._check_load(tmp_path / "p")
-    monkeypatch.setattr(parquet_worker, "MAX_LOADED_BYTES", size // 2)
-    with pytest.raises(ValueError, match="more than .* MiB"):
-        parquet_worker._check_load(tmp_path / "p")
+def _geo_field():
+    # Coordinate systems are described in the type's metadata, at some length.
+    return pa.field("g", pa.binary(), metadata={
+        "ARROW:extension:name": "geoarrow.wkb",
+        "ARROW:extension:metadata": json.dumps({"crs": {"members": ["WGS 84"] * 1000}})})
 
 
-@pytest.mark.parametrize("cell", [{"k": 1}, ["some text"], [{"k": [1, 2]}], [1, 2, 3]],
-                         ids=["dict", "texts", "dicts", "numbers"])
-def test_nested_values_count_as_python_objects(tmp_path, monkeypatch, cell):
-    pd.DataFrame({"a": [cell] * 50_000}).to_parquet(tmp_path / "p")
-    parquet_worker._check_load(tmp_path / "p")
-    monkeypatch.setattr(parquet_worker, "MAX_OBJECT_BYTES", 50_000 * 100)
-    with pytest.raises(ValueError, match="Python objects"):
-        parquet_worker._check_load(tmp_path / "p")
+_ORDINARY = {
+    "wide": pd.DataFrame({f"c{i}": range(5000) for i in range(400)}),
+    "nulls": pd.DataFrame({"a": [1, None] * 5000, "b": [True, None] * 5000, "c": [b"x"] * 10_000}),
+    "paths": pd.DataFrame({"a.b": [1], "a": [{"b": 2}]}),                 # the same path twice
+    "index": pd.DataFrame({"a": [1, 2]}, index=pd.MultiIndex.from_tuples([(1, "x"), (2, "y")])),
+    "no-rows": pd.DataFrame({"a": []}),
+    "nothing": pd.DataFrame(),
+    "column-levels": pd.DataFrame([[1, 2]], columns=pd.MultiIndex.from_product([["a"], [1, 2]])),
+    "long-names": pd.DataFrame({"n" * 20_000: [1]}, index=pd.Index([5], name="i" * 20_000)),
+    "category": pd.Categorical(["x", "y"] * 50_000),
+    "interval": pd.arrays.IntervalArray.from_breaks(range(100_001)),
+    "period": pd.period_range("2026", periods=100_000, freq="s"),
+    "timezone": pd.date_range("2026", periods=100_000, freq="s", tz="America/New_York"),
+    "Int64": pd.array([1, None] * 50_000, "Int64"),
+    "Float32": pd.array([1.5, None] * 50_000, "Float32"),
+    "boolean": pd.array([True, None] * 50_000, "boolean"),
+    "string": pd.array(["some text"] * 100_000, "string"),
+    "arrow-date": _arrow([datetime.date(2026, 1, 1)] * 100_000, pa.date32()),
+    "arrow-binary": _arrow([b"abc"] * 100_000, pa.binary()),
+}
 
 
-def test_only_a_whole_read_may_take_a_minute(tmp_path, ok, worker, monkeypatch):
-    seconds = []
-    receive = parquet_worker._receive
+@pytest.mark.parametrize("name", _ORDINARY)
+def test_ordinary_frames_come_back_equal(tmp_path, name):
+    df = _ORDINARY[name]
+    store = HandleStore(tmp_path)
+    if not isinstance(df, pd.DataFrame):
+        # pandas itself changes the type of some indexes on the way.
+        h = store.put(pd.DataFrame({"n": 1}, index=pd.Index(df)), source="s")
+        pd.testing.assert_frame_equal(store.get(h.id), pd.read_parquet(tmp_path / h.path))
+        df = pd.DataFrame({"x": df, "n": 1})
+    h = store.put(df, source="s")
+    assert h.kind == "dataframe"
+    pd.testing.assert_frame_equal(store.get(h.id), df)
+    store.close()
 
-    def spy(proc, limit):
-        seconds.append(limit)
-        return receive(proc, limit)
 
-    monkeypatch.setattr(parquet_worker, "_receive", spy)
+def test_nested_values_and_attributes_come_back(tmp_path):
+    df = pd.DataFrame({"l": [[1, 2]] * 3000, "d": [{"k": [1], "m": {"n": "x"}}] * 3000})
+    df.attrs = {"from": "a test"}
+    store = HandleStore(tmp_path)
+    loaded = store.get(store.put(df, source="s").id)
+    store.close()
+    assert loaded["l"].map(list).tolist() == df["l"].tolist() and loaded.attrs == df.attrs
+    assert loaded["d"][2999]["m"] == {"n": "x"}
+
+
+def _adopted(tmp_path, table):
+    pq.write_table(table, tmp_path / "p")
+    store = HandleStore(tmp_path / "r")
+    store.adopt_file(id="x", kind="dataframe", src=tmp_path / "p", source="s")
+    return store
+
+
+def test_geo_columns_with_long_metadata_load(tmp_path):
+    store = _adopted(tmp_path, pa.table([pa.array([b"point"] * 3)], schema=pa.schema([_geo_field()])))
+    assert store.get("x")["g"].tolist() == [b"point"] * 3
+    store.close()
+
+
+def _requests(monkeypatch):
+    seen = []
+    exchange = parquet_worker._exchange
+    monkeypatch.setattr(parquet_worker, "_exchange",
+                        lambda proc, request: (seen.append(request | {"pid": proc.pid}),
+                                               exchange(proc, request))[1])
+    return seen
+
+
+def test_only_a_whole_read_may_take_more(tmp_path, ok, worker, monkeypatch):
+    seen = _requests(monkeypatch)
     worker.describe(ok)
     worker.inspect(ok, 1, True)
-    worker.check(ok)
-    assert seconds[1:] == [10, 10, 60]                               # the first is the start
+    _check(worker, ok)
+    monkeypatch.setattr(parquet_worker, "LOAD_BYTES_PER_SECOND", 1000)
+    larger = tmp_path / "larger"
+    pd.DataFrame({"a": np.random.default_rng(0).random(2500)}).to_parquet(larger)
+    _check(worker, larger)
+    monkeypatch.setattr(parquet_worker, "LOAD_BYTES_PER_SECOND", 1)
+    _check(worker, ok)
+    assert [r["memory"] >> 30 for r in seen] == [1, 1, 4, 4, 4]
+    assert [r["seconds"] for r in seen] == [10, 10, 5, 5 + larger.stat().st_size // 1000, 60]
+
+
+def test_holes_in_a_file_buy_no_time(tmp_path, ok, worker, monkeypatch):
+    data, sparse = ok.read_bytes(), tmp_path / "sparse"
+    split = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
+    with sparse.open("wb") as f:
+        f.write(data[:split])
+        f.seek(3_000_000_000)
+        f.write(data[split:])                                       # the footer
+    if sparse.stat().st_blocks * 512 > 1_000_000_000:
+        pytest.skip("this filesystem has no sparse files")
+    seen = _requests(monkeypatch)
+    _check(worker, sparse)
+    assert seen[0]["seconds"] == 5
+
+
+def test_every_whole_read_gets_a_process_of_its_own(ok, worker, monkeypatch):
+    # An earlier file can leave the answers to slow questions in the caches of pandas.
+    seen = _requests(monkeypatch)
+    worker.describe(ok)
+    _check(worker, ok)
+    _check(worker, ok)
+    worker.describe(ok)
+    assert len({r["pid"] for r in seen}) == 4
+    assert all(_gone(r["pid"], 0) for r in seen[:3])
+
+
+def test_the_check_uses_the_settings_of_the_host(tmp_path, worker, monkeypatch):
+    # Six million texts take 60 MB, or 400 MB as Python objects.
+    path = tmp_path / "p"
+    pq.write_table(pa.table({"s": pa.array(range(10**9, 10**9 + 6_000_000)).cast(pa.string())}),
+                   path, compression="none", use_dictionary=False)
+    monkeypatch.setattr(parquet_worker, "MAX_LOAD_BYTES", 500_000_000)
+    seen = _requests(monkeypatch)
+    with pd.option_context("future.infer_string", True):
+        _check(worker, path)
+    with pd.option_context("future.infer_string", False):
+        with pytest.raises(ParquetRefusedError, match="MiB of memory"):
+            _check(worker, path)
+    assert seen[0]["threads"] == [pa.cpu_count(), pa.io_thread_count()]
+
+
+def test_the_engine_is_always_pyarrow(tmp_path):
+    store = HandleStore(tmp_path)
+    h = store.put(pd.DataFrame({"a": [1]}), source="s")
+    with pd.option_context("io.parquet.engine", "fastparquet"):
+        assert len(store.get(h.id)) == 1
+    store.close()
+
+
+class _HostType(pa.ExtensionType):
+    def __init__(self):
+        super().__init__(pa.binary(), "geoarrow.wkb")
+
+    def __arrow_ext_serialize__(self):
+        return b""
+
+    @classmethod
+    def __arrow_ext_deserialize__(cls, storage, metadata):
+        if not metadata:
+            raise ValueError("no metadata")
+        return cls()
+
+
+@pytest.mark.parametrize("wrap", [
+    lambda f: (f, b"x"), lambda f: (pa.field("a", pa.struct([f])), {"g": b"x"}),
+    lambda f: (pa.field("a", pa.list_(f)), [b"x"]),
+], ids=["column", "struct", "list"])
+def test_a_type_only_the_host_has_registered_is_refused(tmp_path, wrap):
+    # Loading it would run code here that the worker did not.
+    field, value = wrap(_geo_field())
+    store = _adopted(tmp_path, pa.table([pa.array([value], field.type)], schema=pa.schema([field])))
+    pa.register_extension_type(_HostType())
+    try:
+        with pytest.raises(ParquetRefusedError, match="'geoarrow.wkb'.*registered.*run_python"):
+            store.get("x")
+    finally:
+        pa.unregister_extension_type("geoarrow.wkb")
+    assert len(store.get("x")) == 1
+    store.close()
+
+
+@pytest.mark.parametrize("change", ["edited", "replaced"])
+def test_a_file_that_changes_after_the_check_is_not_loaded(tmp_path, monkeypatch, change):
+    store = _adopted(tmp_path, pa.table({"a": np.random.default_rng(0).random(100_000)}))
+    path = tmp_path / "r" / "handles" / "x.parquet"
+    exchange = parquet_worker._exchange
+
+    def then_change(proc, request):
+        reply = exchange(proc, request)
+        before = path.stat()
+        data = bytearray(path.read_bytes())
+        data[len(data) // 2] ^= 1                        # where the digest doesn't look
+        if change == "replaced":
+            path.rename(tmp_path / "old")
+            (tmp_path / "old").unlink()
+        with path.open("r+b" if change == "edited" else "wb") as f:
+            f.write(data)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        return reply
+
+    monkeypatch.setattr(parquet_worker, "_exchange", then_change)
+    monkeypatch.setattr(parquet_worker, "load", None)
+    with pytest.raises(ParquetRefusedError, match="changed while it was being read"):
+        store.get("x")
+    store.close()
+
+
+def test_get_verifies_the_digest_again_after_the_check(tmp_path, monkeypatch):
+    store = HandleStore(tmp_path)
+    h = store.put(pd.DataFrame({"a": [1]}), source="s")
+    monkeypatch.setattr(ParquetWorker, "check",
+                        lambda self, path, file: path.write_bytes(b"other"))
+    monkeypatch.setattr(parquet_worker, "load", None)
+    with pytest.raises(HandleTamperedError):
+        store.get(h.id)
 
 
 def test_get_of_a_frame_that_is_too_large_suggests_run_python(tmp_path):
-    _expanding(tmp_path / "p", 10_000_000)
+    _expanding(tmp_path / "p", 100_000_000)
     store = HandleStore(tmp_path / "r")
     store.adopt_file(id="x", kind="dataframe", src=tmp_path / "p", source="s")
-    with pytest.raises(ParquetRefusedError, match="'x'.*Python objects.*run_python"):
+    with pytest.raises(ParquetRefusedError, match="'x'.*(MiB of memory|took more).*run_python"):
         store.get("x")
     store.close()
 
@@ -502,7 +716,7 @@ def test_reopening_has_a_time_budget(tmp_path, monkeypatch, caplog):
         again = HandleStore(tmp_path)
     assert list(again.manifest()) == ["h1", "h2", "h3", text.id]      # 12, 24, 36 s, then no more
     (record,) = caplog.records
-    assert "2 dataframe handle(s)" in record.message and "30 s" in record.message
+    assert "2 handle(s)" in record.message and "30 s" in record.message
     with pytest.raises(KeyError):
         again.get("h4")
     assert again.put("more", source="s").id == "h7"
@@ -516,7 +730,6 @@ def test_one_process_serves_many_requests(ok, worker):
     worker.describe(ok)
     pid = _pid(worker)
     worker.inspect(ok, 1, False)
-    worker.check(ok)
     assert _pid(worker) == pid
 
 
@@ -542,10 +755,10 @@ def test_a_new_process_killed_during_a_request_refuses_only_that_file(tmp_path, 
                                                                       monkeypatch):
     receive, pids = parquet_worker._receive, []
 
-    def kill_first(proc, seconds):
+    def kill_first(proc, seconds, memory):
         if pids:
             os.kill(proc.pid, signal.SIGKILL)  # the request has just been sent
-        reply = receive(proc, seconds)
+        reply = receive(proc, seconds, memory)
         pids.append(proc.pid)                  # it is ready
         return reply
 
@@ -623,7 +836,7 @@ def test_closing_a_session_stops_its_process(tmp_path):
     for close in ("aclose", "cleanup"):
         session = Session.create(SheathConfig(root_dir=tmp_path / close))
         h = session.store.put(pd.DataFrame({"a": [1]}), source="s")
-        session.store.get(h.id)
+        session.store.inspect_dataframe(h.id, 1, False)
         pid = _pid(session.store._parquet)
         done = getattr(session, close)()
         if done is not None:
@@ -757,7 +970,7 @@ def test_text_from_the_reader_is_cleaned(tmp_path, ok, worker, monkeypatch):
 
 def test_error_shows_no_path(tmp_path, worker):
     (tmp_path / "bad").write_bytes(b"x" * 100)
-    for use in (worker.describe, worker.check):
+    for use in (worker.describe, lambda path: _check(worker, path)):
         with pytest.raises(ParquetRefusedError) as e:
             use(tmp_path / "bad")
         assert str(tmp_path) not in str(e.value)
@@ -833,73 +1046,6 @@ def test_worker_describes_pandas_types_by_name(tmp_path, worker):
         "p": "period[D]", "i": "interval[int64, right]"}
 
 
-def _extension_field(size, name="someone.elses"):
-    return pa.field("e", pa.int64(), metadata={
-        "ARROW:extension:name": name,
-        "ARROW:extension:metadata": '{"freq":"D","x":"' + "x" * (size - 19) + '"}'})
-
-
-@pytest.mark.parametrize("name, wrap", [
-    ("pandas.period", lambda f: (f, 1)),                       # pandas can't read a nested one
-    *(("someone.elses", wrap) for wrap in (
-        lambda f: (f, 1), lambda f: (pa.field("a", pa.struct([f])), {"e": 1}),
-        lambda f: (pa.field("a", pa.list_(f)), [1]),
-        lambda f: (pa.field("a", pa.map_(pa.string(), pa.struct([f]))), [("k", {"e": 1})])))
-], ids=["period", "column", "struct", "list", "map"])
-def test_extension_metadata_is_limited_wherever_it_is(tmp_path, wrap, name):
-    for size, refused in ((1000, False), (1100, True)):
-        field, value = wrap(_extension_field(size, name))
-        storage = field.type
-        table = pa.table([pa.array([value], storage)], schema=pa.schema([field]))
-        pq.write_table(table, tmp_path / "p")
-        if refused:
-            with pytest.raises(ValueError, match="extension type.*1 KB"):
-                parquet_worker._check_load(tmp_path / "p")
-        else:
-            parquet_worker._check_load(tmp_path / "p")
-
-
-def test_long_strings_in_pandas_metadata_are_refused_unless_names(tmp_path):
-    long = "n" * 20_000
-    for df in (pd.DataFrame({long: [1]}), pd.DataFrame({"a": [1]}, index=pd.Index([5], name=long)),
-               pd.DataFrame({"a": [1]}, index=pd.RangeIndex(1, name=long)),
-               pd.DataFrame([[1]], columns=pd.Index(["a"], name=long))):
-        df.to_parquet(tmp_path / "p")
-        parquet_worker._check_load(tmp_path / "p")
-    for change in (_column(numpy_type=long), _column(metadata={"timezone": long}),
-                   _column(metadata={"other": [{"deep": long}]}), _column_index(long),
-                   lambda m: m.update(other=long)):
-        _pandas_metadata(tmp_path / "p", change)
-        with pytest.raises(ValueError, match="pandas metadata.*10 KB"):
-            parquet_worker._check_load(tmp_path / "p")
-
-
-def test_conversion_that_takes_long_is_refused(tmp_path, worker, monkeypatch):
-    # Whatever takes the time. Here an ordinary wide frame, with less time than there is.
-    pd.DataFrame({f"c{i}": [1] for i in range(5000)}).to_parquet(tmp_path / "wide")
-    worker.check(tmp_path / "wide")
-    worker.close()
-    _fake(tmp_path, monkeypatch, f"""
-import importlib.util
-spec = importlib.util.spec_from_file_location("reader", {parquet_worker.__file__!r})
-reader = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(reader)
-reader.MAX_CONVERT_SECONDS = 0.02
-reader._serve()
-""")
-    with pytest.raises(ParquetRefusedError, match="converting it .* takes too long"):
-        worker.check(tmp_path / "wide")
-
-
-def test_attributes_that_pandas_cannot_set_are_refused(tmp_path):
-    table = pa.table({"a": [1]})
-    pq.write_table(table.replace_schema_metadata({"PANDAS_ATTRS": '{"k": 1}'}), tmp_path / "p")
-    parquet_worker._check_load(tmp_path / "p")
-    pq.write_table(table.replace_schema_metadata({"PANDAS_ATTRS": "[1]"}), tmp_path / "p")
-    with pytest.raises(TypeError):
-        parquet_worker._check_load(tmp_path / "p")
-
-
 def test_get_raises_a_readable_error_whatever_the_host_hits(tmp_path, monkeypatch):
     store = HandleStore(tmp_path)
     h = store.put(pd.DataFrame({"a": [1]}), source="s")
@@ -913,42 +1059,6 @@ def test_get_raises_a_readable_error_whatever_the_host_hits(tmp_path, monkeypatc
     store.close()
 
 
-def _arrow(values, kind):
-    return pd.array(values, pd.ArrowDtype(kind))
-
-
-@pytest.mark.parametrize("column", [
-    pd.arrays.IntervalArray.from_breaks(range(100_001)),
-    pd.period_range("2026", periods=100_000, freq="s"),
-    pd.date_range("2026", periods=100_000, freq="s", tz="UTC"),
-    pd.array([1, None] * 50_000, "Int64"), pd.array([1.5, None] * 50_000, "Float32"),
-    pd.array([True, None] * 50_000, "boolean"), pd.array(["some text"] * 100_000, "string"),
-    _arrow([1] * 100_000, pa.date32()), _arrow([b"abc"] * 100_000, pa.binary()),
-], ids=["interval", "period", "timezone", "Int64", "Float32", "boolean", "string",
-        "arrow-date", "arrow-binary"])
-@pytest.mark.parametrize("place", ["column", "index", "odd-name"])
-def test_pandas_own_types_are_not_counted_as_python_objects(tmp_path, monkeypatch, column, place):
-    df = pd.DataFrame({"x": column, "n": 1})
-    if place == "index":
-        df = df.set_index("x")
-    elif place == "odd-name":
-        df.columns = pd.MultiIndex.from_tuples([("x", 1), ("n", 2)])
-    df.to_parquet(tmp_path / "p")
-    loaded = pd.read_parquet(tmp_path / "p")
-    monkeypatch.setattr(parquet_worker, "MAX_OBJECT_BYTES", 0)
-    # In an index, pandas makes Python objects of some. True and None exist only once, though.
-    if loaded.index.dtype == object and not isinstance(loaded.index[0], bool):
-        with pytest.raises(ValueError, match="Python objects"):
-            parquet_worker._check_load(tmp_path / "p")
-        return
-    size = loaded.memory_usage(index=True).sum()
-    monkeypatch.setattr(parquet_worker, "MAX_LOADED_BYTES", int(size * 1.7))
-    parquet_worker._check_load(tmp_path / "p")
-    monkeypatch.setattr(parquet_worker, "MAX_LOADED_BYTES", int(size * 0.5))
-    with pytest.raises(ValueError, match="of data"):
-        parquet_worker._check_load(tmp_path / "p")
-
-
 # --- nothing that save() reported is lost without a word --------------------------------------
 
 @pytest.mark.parametrize("failure", ["_TooSlow", "_Broken"])
@@ -959,20 +1069,36 @@ def test_reopening_keeps_a_handle_the_reader_failed_on(tmp_path, monkeypatch, ca
     (tmp_path / "handles" / "h3.parquet").write_bytes(b"not a table")
     exchange = parquet_worker._exchange
 
-    def fail(proc, request, seconds):
+    def fail(proc, request):
         if "h2" in request["path"]:
             raise getattr(parquet_worker, failure)("no luck")
-        return exchange(proc, request, seconds)
+        return exchange(proc, request)
 
     with monkeypatch.context() as m:
         m.setattr(parquet_worker, "_exchange", fail)
         again = HandleStore(tmp_path)
     assert list(again.manifest()) == ["h1", "h4"]
     (record,) = caplog.records
-    assert "1 dataframe handle(s)" in record.message and "no luck" in record.message
+    assert "1 handle(s)" in record.message and "no luck" in record.message
     again.put("more", source="s")
     # h2 is back, and h3, whose content was refused, is gone.
     assert sorted(HandleStore(tmp_path).manifest()) == ["h1", "h2", "h4", "h5"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read everything")
+@pytest.mark.parametrize("value", [pd.DataFrame({"a": [1]}), "text"], ids=["frame", "text"])
+def test_reopening_keeps_a_handle_that_cannot_be_opened_now(tmp_path, caplog, value):
+    store = HandleStore(tmp_path)
+    kept, other = store.put(value, source="s"), store.put({"k": 1}, source="s")
+    store.close()
+    (tmp_path / kept.path).chmod(0)
+    again = HandleStore(tmp_path)
+    assert list(again.manifest()) == [other.id]
+    assert "1 handle(s)" in caplog.text and "Permission denied" in caplog.text
+    assert again.put("more", source="s").id == "h3"
+    again.close()
+    (tmp_path / kept.path).chmod(0o644)
+    assert sorted(HandleStore(tmp_path).manifest()) == ["h1", "h2", "h3"]
 
 
 def test_starting_the_reader_is_tried_twice(tmp_path, ok, worker, monkeypatch):
@@ -1003,7 +1129,7 @@ def test_process_exits_after_a_failed_conversion_when_the_host_is_killed(tmp_pat
         from sheath.parquet_worker import ParquetWorker
         w = ParquetWorker()
         try:
-            w.check(os.path.abspath("p"))
+            w._ask({"op": "load", "path": os.path.abspath("p"), "threads": [2, 2], "options": {}})
         except ValueError:
             pass
         print(w._running[0].pid, flush=True)

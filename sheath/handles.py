@@ -488,19 +488,19 @@ class HandleStore:
 
         The single place metadata is produced: ``put``, ``adopt`` and manifest rehydration
         all route through here, so a handle's summary always describes the file, whoever
-        wrote it. The integrity digest is taken here too, alongside the describer, so it is
-        recorded at exactly the moment the metadata it protects is derived. ``written_here``
+        wrote it. The integrity digest is taken here too, just before the metadata it
+        protects is derived, so a change in between makes later reads fail. ``written_here``
         says that this process has just produced the bytes, so it can parse them itself.
         """
         describer = self._DESCRIBERS.get(kind)
         if describer is None:
             raise ValueError(f"unknown handle kind: {kind!r}")
+        digest = _digest_file(path)  # first, so that a file which can't be opened raises OSError
         if kind == "dataframe" and written_here:
             described = parquet_worker.describe(path) | {"bytes": path.stat().st_size}
         else:
             described = getattr(self, describer)(path)
-        described["digest"] = _digest_file(path)
-        return described
+        return described | {"digest": digest}
 
     def _describe_dataframe(self, path: Path) -> dict[str, Any]:
         """Describe a Parquet file without opening it here: sandboxed code may have written it,
@@ -557,7 +557,8 @@ class HandleStore:
 
         ``path`` goes through ``safe_path``, and the target must be a regular file -- a
         record pointing outside the root, at a missing file, or at a directory/FIFO/device
-        is rejected here rather than hung on or read later.
+        is rejected here rather than hung on or read later. ``OSError`` means the file could
+        not be opened, which says nothing of its content.
         """
         try:
             hid, kind, path, source = (record["id"], record["kind"], record["path"],
@@ -592,7 +593,7 @@ class HandleStore:
             else:
                 handle = Handle(id=hid, kind=kind, path=path, source=source,
                                 **self._describe(kind, resolved))
-        except (OSError, TypeError) as e:  # unreadable file, or an unusable id/kind type
+        except TypeError as e:  # an unusable id/kind type
             raise ValueError(f"invalid handle record {record!r}: {e}") from e
         self._handles[handle.id] = handle
         self._advance_counter(handle.id)
@@ -602,7 +603,10 @@ class HandleStore:
         """Register a handle whose file already exists; persists the manifest."""
         with self._lock:
             earlier = dict(self._handles)
-            handle = self._register_record(record)
+            try:
+                handle = self._register_record(record)
+            except OSError as e:
+                raise ValueError(f"invalid handle record {record!r}: {e}") from e
             self._commit(handle, previous=earlier.get(handle.id))
             return handle
 
@@ -811,7 +815,7 @@ class HandleStore:
                 problem = str(e)
                 later[hid] = record
                 reason = reason or problem
-            except ParquetReaderFailedError as e:
+            except (ParquetReaderFailedError, OSError) as e:
                 later[hid] = record
                 reason = reason or str(e)
             except Exception:  # noqa: BLE001 - a describer may raise anything on a corrupt file
@@ -822,7 +826,7 @@ class HandleStore:
             self._unread = later
             for hid in later:
                 self._advance_counter(hid)
-            _log.warning("%d dataframe handle(s) are not available in this session (%s); they "
+            _log.warning("%d handle(s) are not available in this session (%s); they "
                          "stay in the manifest", len(later), reason)
         if migrating:
             self._save_manifest()
@@ -844,16 +848,18 @@ class HandleStore:
         return path
 
     def get(self, handle_id: str) -> Any:
-        """The stored value. A dataframe is first read by a separate process, since sandboxed
+        """The stored value. A dataframe is first loaded by a separate process, since sandboxed
         code may have written the file. ``ParquetRefusedError`` (a ``ValueError``) is raised if
-        that fails, or if the frame would take more than 4 GiB (1 GiB of Python objects)."""
+        that fails, needs more than 4 GiB of memory, or takes more than a few seconds."""
         path = self.verify(handle_id)
         handle = self._handles[handle_id]
         if handle.kind == "dataframe":
             try:
-                self._parquet.check(path)
-                return parquet_worker.load(path)
-            except MemoryError:
+                with path.open("rb") as file:
+                    self._parquet.check(path, file)
+                    self.verify(handle_id)
+                    return parquet_worker.load(file)
+            except (MemoryError, HandleTamperedError):
                 raise
             except Exception as e:  # noqa: BLE001 - pandas and pyarrow raise many types
                 error = type(e) if isinstance(e, ParquetRefusedError) else ParquetRefusedError
