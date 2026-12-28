@@ -11,6 +11,9 @@ line past ``MAX_LINE_BYTES``. What had to be left out is replaced by text that s
 
 from __future__ import annotations
 
+import collections
+import collections.abc
+import enum
 import fcntl
 import itertools
 import json
@@ -22,6 +25,7 @@ import stat
 import sys
 import threading
 import time
+import types
 import weakref
 from collections.abc import Callable, Iterable, Iterator
 from contextvars import ContextVar
@@ -55,6 +59,10 @@ _KEY_END = 100                          # the same for a dict key
 _MARGIN = 16 * 1024
 SCAN_CHARS = _TEXT_END + _MARGIN
 _SCAN_BUDGET = 1_000_000                # characters redacted per field; later text is left out
+_WALK_BUDGET = 2_000_000                # about the bytes of converted objects per event
+_MIN_WALK = 1000                        # an object this small is converted even after that
+_MAX_FAILED_WALKS = 100                 # objects per event that turn out not to be convertible
+_SHORT = 200                            # characters of a text that is always written
 _MAX_DEPTH = 32
 _MAX_CELLS = 2000                       # a larger frame or array is recorded as its shape
 _MIN_ROOM = 256                         # a container stops here, leaving room for its marker
@@ -125,9 +133,17 @@ _EVENTS: dict[str, dict[str, Callable[[Any, Callable[[str], str]], Any] | None]]
 }
 
 
+_URL_TOOL = re.compile(r"(web_extract|fetch_url)\((.*)", re.DOTALL)
+_HOST = re.compile(r"(\[[0-9A-Fa-f:.]+\]|[\w.-]+)(?::[0-9]*)?")
+
+
 def _cut_urls(source: str) -> str:
     """``source`` with a URL cut to its scheme and host. Everything after the host is dropped:
-    where a URL with spaces or brackets in it ends is anyone's guess."""
+    where a URL with spaces or brackets in it ends is anyone's guess. What a URL tool was given
+    is taken for a URL whatever it looks like, and left out if no host can be made out."""
+    if call := _URL_TOOL.match(source):
+        host = _url_host(call[2].removesuffix(")").strip())
+        return f"{call[1]}({host})" if host else call[1]
     start = source.find("://")
     if start < 0 or "?" in source[:start]:
         out = source.split("?", 1)[0]
@@ -138,15 +154,39 @@ def _cut_urls(source: str) -> str:
     return out + ")" if out.count("(") > out.count(")") else out
 
 
+def _url_host(url: str) -> str:
+    """The host in ``url``, after its scheme if that is http or https; "" if that is unclear."""
+    scheme = re.match(r"[A-Za-z][A-Za-z0-9+.-]{0,30}://", url)
+    rest = url[scheme.end():] if scheme else url.removeprefix("//")
+    host = _HOST.fullmatch(re.split(r"[/?#\\\s]", rest, maxsplit=1)[0].rsplit("@", 1)[-1])
+    if host is None or not (scheme or "." in host[1] or ":" in host[1]):
+        return ""   # without a scheme, one bare word could be anything
+    return (scheme[0] if scheme and scheme[0].lower() in ("http://", "https://") else "") + host[1]
+
+
 # --- values ------------------------------------------------------------------------------------
 
 class _RedactionFailed(Exception):
     pass
 
 
+# Containers the converter copies before it looks at what they hold.
+_COPIED = (list, tuple, dict, set, frozenset, collections.deque, collections.UserList,
+           collections.UserDict, collections.ChainMap, collections.abc.MappingView,
+           types.MappingProxyType)
+
+
 class _Quiet(_Walk):
     """The converter, but for looking only: it reads no iterator, and gives raw bytes and large
-    tables as a short description."""
+    tables as a short description. It does at most about ``max_bytes`` of work."""
+
+    def check_length(self, obj: Any) -> None:
+        if isinstance(obj, _COPIED) and len(obj) > self.max_bytes:   # an item is a byte or more
+            raise TooLarge(self.max_bytes)
+
+    def scan(self, obj: Any, depth: int, active: set[int]) -> tuple[int, int]:
+        self.check_length(obj)
+        return super().scan(obj, depth, active)
 
     def iterate(self, source: Any, depth: int) -> Any:
         return f"<{_type_name(source)}, not read>"
@@ -164,27 +204,49 @@ class _Quiet(_Walk):
             tables += (pd.DataFrame, pd.Series, pd.Index, pd.api.extensions.ExtensionArray)
         if isinstance(obj, tables) and obj.size > _MAX_CELLS:
             return f"<{name}, shape {tuple(map(int, obj.shape))}>"
+        self.check_length(obj)
         return super().compound(obj, depth)
 
 
-def _plain(obj: Any, max_bytes: int) -> tuple[Any, int]:
-    """``obj`` as plain JSON data and about how large it is, or text saying why it is not here.
-    Never the message of an exception: it can quote values."""
-    walk = _Quiet(max(1, max_bytes))
-    try:
-        return walk.convert(obj, 0), walk.size
-    except TooLarge:
-        return f"<{_type_name(obj)}, too large to record>", walk.size
-    except (Exception, SystemExit):  # noqa: BLE001 - its own methods may raise anything
-        return f"<{_type_name(obj)}, not recorded>", walk.size
+class _Converter:
+    """Turns objects into plain JSON data, with one limit on the work for all of them. Each may
+    use half of what is left, so one that is too large leaves enough for those after it."""
+
+    def __init__(self, budget: int = _WALK_BUDGET) -> None:
+        self.left = budget
+        self.failed = 0
+
+    def plain(self, obj: Any) -> Any:
+        """``obj`` as plain data, or text saying why it is not here. Never the message of an
+        exception: it can quote values."""
+        if type(obj) in _PLAIN:
+            return obj
+        if issubclass(type(obj), str) and not issubclass(type(obj), enum.Enum):
+            return str.__str__(obj)
+        reason = "not recorded"
+        if self.failed < _MAX_FAILED_WALKS:
+            walk = _Quiet(max(_MIN_WALK, self.left // 2))
+            try:
+                return walk.convert(obj, 0)
+            except TooLarge:
+                walk.size = walk.max_bytes   # the work may be more than was counted
+                reason = "too large to record"
+                self.failed += 1
+            except (Exception, SystemExit):  # noqa: BLE001 - its methods may raise anything
+                self.failed += 1
+            finally:
+                self.left = max(0, self.left - walk.size)
+        return f"<{_type_name(obj)}, {reason}>"
 
 
 class _Field:
     """Makes one field's value ready for JSON: plain data, redacted, and cut to ``room`` bytes."""
 
-    def __init__(self, redact: Callable[[str], str], room: int = _FIELD_BYTES) -> None:
+    def __init__(self, redact: Callable[[str], str], room: int = _FIELD_BYTES,
+                 converter: _Converter | None = None) -> None:
         self.redact = redact
         self.room = room
+        self.plain = (converter or _Converter()).plain
         self.scan = _SCAN_BUDGET
         self.active: set[int] = set()
 
@@ -192,9 +254,7 @@ class _Field:
         return self.room < _MIN_ROOM or self.scan <= 0
 
     def value(self, obj: Any, depth: int = 0) -> Any:
-        if type(obj) not in _PLAIN:
-            obj, size = _plain(obj, self.scan)
-            self.scan -= size
+        obj = self.plain(obj)
         self.room -= 16
         if obj is None or type(obj) is bool:
             return obj
@@ -248,23 +308,23 @@ class _Field:
         return out
 
     def key(self, key: Any) -> str:
-        if type(key) is str:
-            return key
-        data, size = _plain({key: None}, self.scan)
-        self.scan -= size
+        if issubclass(type(key), str) and not issubclass(type(key), enum.Enum):
+            return str.__str__(key)
+        data = self.plain(collections.UserDict({key: None}))   # writes keys as json.dumps would
         return next(iter(data)) if type(data) is dict and data else (
             f"<{_type_name(key)}, not recorded>")
 
     def text(self, text: str, end: int = _TEXT_END) -> str:
         """``text``, redacted, then cut to its two ends if it is long."""
         out = f"<{len(text)} characters omitted>"
-        if self.scan > 0:
+        short = len(text) <= _SHORT   # such as a description from plain()
+        if self.scan > 0 or short:
             self.scan -= min(len(text), 2 * SCAN_CHARS)
             try:
                 shown = _redact_and_cut(text, end, self.redact)
             except _RedactionFailed:
                 shown = _REDACTION_FAILED
-            if len(json.dumps(shown)) <= max(self.room, len(out)):
+            if short or len(json.dumps(shown)) <= max(self.room, len(out)):
                 out = shown
         self.room -= len(json.dumps(out)) + 4
         return out
@@ -291,6 +351,7 @@ def redact_values(values: Iterable[str | None]) -> Callable[[str], str]:
     for value in filter(None, values):
         for text in (value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]):
             forms |= {text, json.dumps(text)[1:-1], text.replace('"', '""'), repr(text)[1:-1],
+                      repr('"' + text)[2:-1],   # with its ' escaped, if it has any
                       quote(text, safe="", errors="replace"), quote_plus(text, errors="replace")}
     ordered = sorted(forms, key=len, reverse=True)   # one may contain another
 
@@ -324,6 +385,7 @@ class Transcript:
         self._lock = threading.Lock()         # around the file only: never call out under it
         self._redacting = threading.local()
         self._fd: int | None = None
+        self._path = ""                       # of the open file
         self._closer: weakref.finalize | None = None
         self._patience = _LOCK_PATIENCE_S
 
@@ -365,6 +427,10 @@ class Transcript:
             described = {"id": getattr(handle, "id", None)}
         self.write("handle", agent=status.current_agent(), **described, created_by=created_by)
 
+    def labels_for(self, value: Any, store: HandleStore) -> list[str]:
+        """``labels_for`` with this transcript's redactors: what to pass as ``handles``."""
+        return [] if self._stopped else labels_for(value, store, redact=self._redact_or_say)
+
     def close(self) -> None:
         """Close the file. Later events are ignored."""
         if os.getpid() != self._pid:
@@ -380,7 +446,8 @@ class Transcript:
 
     def _line(self, event: str, agent: str | None, fields: dict[str, Any]) -> str:
         known = _EVENTS.get(event, {})
-        names = _Field(self._redact)
+        converter = _Converter()
+        names = _Field(self._redact, converter=converter)
         record = self._start()
         record["event"] = event if event in _EVENTS else names.value(event)
         record["agent"] = names.value(agent)
@@ -398,7 +465,7 @@ class Transcript:
             if written >= _MAX_FIELDS or room < _MIN_ROOM:
                 omitted += 1
                 continue
-            field = _Field(self._redact, min(room, _FIELD_BYTES))
+            field = _Field(self._redact, min(room, _FIELD_BYTES), converter)
             start = field.room
             try:
                 shown = field.value(value)
@@ -479,8 +546,8 @@ class Transcript:
                 locked = self._lock_file(fd)
                 try:
                     st = os.fstat(fd)
-                    if st.st_nlink == 0:
-                        raise OSError("the file was removed")
+                    if not self._in_place(st):
+                        raise OSError("the file was moved or removed")
                     if st.st_size and os.pread(fd, 1, st.st_size - 1) != b"\n":
                         line = b"\n" + line   # a crash or a full disk cut the last one short
                     rest = memoryview(line)
@@ -494,10 +561,19 @@ class Transcript:
                 self._close_file()
                 raise
 
+    def _in_place(self, st: os.stat_result) -> bool:
+        """Whether the open file is still the one at the transcript's path."""
+        try:
+            there = os.lstat(self._path)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        return (there.st_dev, there.st_ino) == (st.st_dev, st.st_ino)
+
     def _open(self) -> int:
         """Open the file, creating it if needed. Sandboxed code of the local tier could have put
         anything in its place: only the user's own regular file with no other name will do."""
         state = workspace.state_dir(self._root)
+        self._path = os.path.join(state, FILE_NAME)
         try:
             os.mkdir(state)
         except FileExistsError:
@@ -561,31 +637,41 @@ class Transcript:
 _QUOTED_ID = re.compile(r"""(["'`])([A-Za-z0-9][A-Za-z0-9_.-]{0,63}+)(?=\\{0,8}\1)""")
 
 
-def handle_label(handle: Handle) -> str:
-    """A handle in a few words, such as ``h3 (dataframe, 48,210 rows, from run_python)``."""
+def handle_label(handle: Handle, *, redact: Callable[[str], str] | None = None) -> str:
+    """A handle in a few words, such as ``h3 (dataframe, 48,210 rows, from run_python)``. The
+    source is shortened, so it must go through ``redact`` first: a later redactor would not
+    know what is left of a secret."""
     size = f"{handle.bytes:,} bytes" if handle.n_rows is None else f"{handle.n_rows:,} rows"
-    source = _label_source(handle.source)
+    source = _label_source(handle.source, redact)
     return f"{handle.id} ({handle.kind}, {size}{f', from {source}' if source else ''})"
 
 
-def _label_source(source: Any) -> str:
+def _label_source(source: Any, redact: Callable[[str], str] | None) -> str:
     """A short form of ``source``: with URLs cut to the host, or only the part before the first
     bracket, or nothing. Never cut at a length: part of a secret would escape redaction."""
     if not isinstance(source, str):
         return ""
+    if redact is not None:
+        try:
+            source = redact(source)
+        except (Exception, SystemExit):  # noqa: BLE001 - a host's function
+            return ""
     name, bracket, _ = source.partition("(")
-    short = _cut_urls(source) if "://" in source or "?" not in source else ""
+    is_url = "://" in source or _URL_TOOL.match(source)
+    short = _cut_urls(source) if is_url or "?" not in source else ""
     for text in (short, name if bracket and "?" not in name and "://" not in name else ""):
         if text and len(text) <= _LABEL_SOURCE_CHARS and text.isprintable():
             return text
     return ""
 
 
-def labels_for(value: Any, store: HandleStore) -> list[str]:
+def labels_for(value: Any, store: HandleStore, *,
+               redact: Callable[[str], str] | None = None) -> list[str]:
     """Labels of the handles that ``value`` mentions, in order: at most ``MAX_LABELS``.
 
     A mention is a handle's id in quotes inside a string, or as a whole string or dict key.
-    Looks at a bounded amount of ``value``, consumes no iterator and never raises."""
+    Looks at a bounded amount of ``value``, consumes no iterator and never raises. For
+    ``redact`` see ``handle_label``; ``Transcript.labels_for`` passes its own."""
     found: dict[str, str] = {}
     try:
         for text in _strings(value):
@@ -593,7 +679,7 @@ def labels_for(value: Any, store: HandleStore) -> list[str]:
                                        (m[2] for m in _QUOTED_ID.finditer(text))):
                 handle = None if hid in found else store.find(hid)
                 if handle is not None:
-                    found[hid] = handle_label(handle)
+                    found[hid] = handle_label(handle, redact=redact)
                     if len(found) == MAX_LABELS:
                         return list(found.values())
     except (Exception, SystemExit):  # noqa: BLE001 - what is recorded may do anything
@@ -604,15 +690,14 @@ def labels_for(value: Any, store: HandleStore) -> list[str]:
 def _strings(value: Any) -> Iterator[str]:
     """The strings in ``value``, dict keys included, up to the limits on a search."""
     left = _LABEL_SCAN_CHARS
+    converter = _Converter(2 * left)
     pending: list[Iterator[Any]] = [iter((value,))]
     for _ in range(_LABEL_NODES):
         while pending and (item := next(pending[-1], _DROP)) is _DROP:
             pending.pop()
         if not pending or left <= 0:
             return
-        if type(item) not in _PLAIN:
-            item, size = _plain(item, left)
-            left -= size
+        item = converter.plain(item)
         if type(item) is str:
             yield item[:left]
             left -= len(item)

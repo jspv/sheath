@@ -14,14 +14,17 @@ import time
 from dataclasses import dataclass
 from urllib.parse import quote, quote_plus
 
+import httpx
 import numpy as np
 import pandas as pd
 import pydantic
 import pytest
 
+from sheath import Session, SheathConfig
 from sheath import transcript as transcript_module
 from sheath.handles import Handle, HandleStore
 from sheath.status import bind_agent
+from sheath.tools.web import web_extract
 from sheath.transcript import CURRENT_CALL, Transcript, handle_label, labels_for, redact_values
 
 SECRET = 'pa"ss\nword-XYZZY'
@@ -211,6 +214,33 @@ def test_a_removed_file_is_noticed(tmp_path):
     assert len(warnings) == 1 and not _path(tmp_path).exists()
 
 
+def _replace_folder(root):
+    (root / ".sheath").rename(root / "moved")
+    (root / ".sheath").mkdir()
+
+
+def _replace_file(root):
+    _path(root).rename(root / "moved.jsonl")
+    _path(root).write_text("")
+
+
+@pytest.mark.parametrize("move", [
+    lambda root: _path(root).rename(root / "moved.jsonl"), _replace_file, _replace_folder,
+    lambda root: (root / ".sheath").rename(root / "moved")],
+    ids=["file", "file replaced", "folder replaced", "folder"])
+def test_a_moved_log_is_noticed(tmp_path, move):
+    log, warnings, _ = _open(tmp_path)
+    log.write("turn_start", task="x")
+    move(tmp_path)
+    log.write("turn_start", task="y")
+    log.write("turn_start", task="z")
+    assert len(warnings) == 1 and "moved" in warnings[0]
+    (kept,) = [p for p in (tmp_path / "moved.jsonl", tmp_path / "moved" / "transcript.jsonl")
+               if p.exists()]
+    assert kept.read_bytes().count(b"\n") == 1
+    assert not _path(tmp_path).exists() or _path(tmp_path).read_bytes() == b""
+
+
 def test_a_raising_or_writing_on_failure_is_harmless(tmp_path):
     calls = []
 
@@ -332,8 +362,12 @@ def test_no_value_can_break_or_forge_a_line(tmp_path):
     assert line["arguments"] == {hostile: [hostile]} and line["agent"] == hostile
 
 
-def _nested(depth):
-    value = "deep"
+class _Text(str):
+    def __str__(self):
+        return "SENSITIVE"
+
+
+def _nested(depth, value="deep"):
     for _ in range(depth):
         value = [value]
     return value
@@ -352,26 +386,51 @@ def _cycle():
     return value
 
 
-@pytest.mark.parametrize("make", [
-    lambda: {f"key {i}": i for i in range(1_000_000)},
-    lambda: list(range(1_000_000)),
-    lambda: set(range(300_000)),
-    lambda: ["\U0001f600" * 20_000] * 500,
-    lambda: {"\U0001f600" * 5000 + str(i): 1 for i in range(200)},
-    lambda: "\U0001f600" * 5_000_000,
-    lambda: [[[]] * 10] * 100_000,
-    lambda: _nested(50_000),
-    _laughs,
-    _cycle,
-    lambda: 10 ** 100_000,
-    lambda: collections.UserDict({i: "x" * 1000 for i in range(20_000)}),
-    lambda: pd.DataFrame({"a": range(1_000_000)}),
-    lambda: [pd.DataFrame({"a": ["x" * 100] * 100_000})] * 100,
-    lambda: np.zeros((1000, 1000)),
-    lambda: b"\0" * 10_000_000,
+def _is(text):
+    return lambda got, value: got == text
+
+
+def _starts(value, got, n):
+    """The first ``n`` items are there, and the last entry counts exactly what is left out."""
+    items = list(got.items()) if isinstance(got, dict) else got
+    marker = f"<{len(value) - len(items) + 1} more items omitted>"
+    last = items[-1][1] if isinstance(got, dict) else items[-1]
+    return len(items) > n and last == marker
+
+
+def _head_and_tail(got, value):
+    return got == f"{value[:5000]}\n… {len(value) - 10_000} characters omitted …\n{value[-5000:]}"
+
+
+@pytest.mark.parametrize("make, check", [
+    (lambda: {f"key {i}": i for i in range(1_000_000)}, lambda got, v: _starts(v, got, 1000)),
+    (lambda: list(range(1_000_000)), lambda got, v: _starts(v, got, 1000)),
+    (lambda: set(range(300_000)), _is("<set, too large to record>")),
+    (lambda: ["\U0001f600" * 20_000] * 500,
+     lambda got, v: (_starts(v, got, 10) and _head_and_tail(got[0], v[0])
+                     and set(got[1:-1]) == {"<20000 characters omitted>"})),
+    (lambda: {"\U0001f600" * 5000 + str(i): 1 for i in range(200)},
+     lambda got, v: _starts(v, got, 20)),
+    (lambda: "\U0001f600" * 5_000_000, _head_and_tail),
+    (lambda: [[[]] * 10] * 100_000, lambda got, v: _starts(v, got, 100)),
+    (lambda: _nested(50_000), lambda got, v: got == _nested(32, "<nested too deeply>")),
+    (_laughs, lambda got, v: got[-1].endswith("more items omitted>")),
+    (_cycle, _is({"self": "<circular reference>"})),
+    (lambda: 10 ** 100_000, _is("<integer of 332193 bits>")),
+    (lambda: collections.UserDict({i: "x" * 1000 for i in range(20_000)}),
+     _is("<UserDict, too large to record>")),
+    (lambda: pd.DataFrame({"a": range(1_000_000)}), _is("<DataFrame, shape (1000000, 1)>")),
+    (lambda: [pd.DataFrame({"a": ["x" * 100] * 100_000})] * 100,
+     _is(["<DataFrame, shape (100000, 1)>"] * 100)),
+    (lambda: np.zeros((1000, 1000)), _is("<ndarray, shape (1000, 1000)>")),
+    (lambda: b"\0" * 10_000_000, _is("<bytes, 10000000 bytes>")),
+    (lambda: _Text("ab" * 600_000), _head_and_tail),
+    (lambda: _Point(1, "x" * 1_100_000), _is("<_Point, too large to record>")),
+    (lambda: _Raises(), _is("<_Raises, not recorded>")),
 ], ids=["keys", "items", "set", "emoji", "long keys", "long text", "empties", "nested",
-        "laughs", "cycle", "integer", "odd mapping", "frame", "frames", "array", "bytes"])
-def test_lines_are_bounded(tmp_path, make):
+        "laughs", "cycle", "integer", "odd mapping", "frame", "frames", "array", "bytes",
+        "text subclass", "dataclass", "raises"])
+def test_lines_are_bounded(tmp_path, make, check):
     value = make()
     log, warnings, _ = _open(tmp_path)
     log.write("turn_start", task="open")
@@ -382,7 +441,42 @@ def test_lines_are_bounded(tmp_path, make):
     assert _path(tmp_path).stat().st_size - before < transcript_module.MAX_LINE_BYTES
     line = _lines(tmp_path)[-1]
     assert (line["id"], line["ok"], line["seconds"]) == ("call_1", True, 1.5)
-    assert line["result"] and warnings == []
+    assert check(line["result"], value) and warnings == []
+
+
+def test_an_oversized_value_does_not_cost_the_others(tmp_path):
+    big = [_Point(i, "x" * 1_100_000) for i in range(30)]
+    got = _recorded(tmp_path, {"text": _Text("t"), "big": big, "after": "small",
+                               "point": _Point(1, "small"), _Text("key"): 1, "n": [1, 2]})
+    assert got == {"text": "t", "big": ["<_Point, too large to record>"] * 30, "after": "small",
+                   "point": {"x": 1, "who": "small"}, "key": 1, "n": [1, 2]}
+
+
+def test_a_failed_values_type_name_is_redacted(tmp_path):
+    log, _, _ = _open(tmp_path)
+    log.add_redactor(redact_values([SECRET]))
+    named = type(SECRET, (collections.UserDict,), {})
+    log.write("tool_call", arguments=[named(a="x" * 1_100_000), named(a=1)])
+    assert _lines(tmp_path)[0]["arguments"] == ["<[redacted], too large to record>", {"a": 1}]
+
+
+class _Model(pydantic.BaseModel):
+    rows: list
+
+
+def test_many_oversized_values_are_not_each_walked(tmp_path):
+    rows = list(range(3_000_000))
+    odd = collections.UserList(rows)
+    model = _Model.model_construct(rows=rows)
+    for make in (lambda: odd, lambda: _Point(1, odd), lambda: set(range(200_000)),
+                 lambda: _Point(1, model), lambda: _Point(1, ["x" * 50] * 20_000)):
+        values = [make() for _ in range(300)]
+        started = time.monotonic()
+        got = _recorded(tmp_path, values)
+        assert time.monotonic() - started < 3
+        name = type(values[0]).__name__
+        assert got[0] == f"<{name}, too large to record>"
+        assert set(got) <= {got[0], f"<{name}, not recorded>"} and len(got) == 300
 
 
 def test_many_long_fields_are_bounded(tmp_path):
@@ -505,6 +599,14 @@ def test_a_known_secret_is_redacted_in_the_forms_it_takes(tmp_path):
     store.put(pd.DataFrame({"a": [SECRET]}), source="t")
     raw = _path(tmp_path).read_text()
     assert "XYZZY" not in raw and "word" not in raw and raw.count("[redacted]") == 7
+
+
+@pytest.mark.parametrize("secret", ["abc'defgh", "abc'd\"efgh", "abc'd\\e\nfgh"])
+def test_a_known_secret_is_redacted_in_any_python_quotes(secret):
+    redact = redact_values([secret])
+    for around in ("", "'", '"', "'\""):
+        shown = redact(repr(f"{around} {secret}"))
+        assert "abc" not in shown and "fgh" not in shown, shown
 
 
 @pytest.mark.parametrize("bad", [lambda t: None, lambda t: t.encode(), lambda t: 1 / 0])
@@ -658,6 +760,28 @@ def test_labels(tmp_path):
     assert handle_label(store.manifest_handles()["h1"]) == page
 
 
+def test_a_label_keeps_no_part_of_a_secret(tmp_path):
+    secrets = ["pa(ss?word1", "pw://QQ/ss", "QQQ" * 30]
+    for mode in ("full", "metadata"):
+        log, _, store = _open(tmp_path / mode, mode)
+        log.add_redactor(redact_values(secrets))
+        for n, secret in enumerate(secrets, 1):
+            store.put("x", source=f"tool {secret}")
+            assert log.labels_for(f"'h{n}'", store) == [f"h{n} (text, 1 bytes, from tool [redacted])"]
+            log.write("tool_call", handles=log.labels_for(f"'h{n}'", store))
+        raw = _path(tmp_path / mode).read_text()
+        assert "pa(" not in raw and "pw:" not in raw and "Q" not in raw
+    redact = redact_values(secrets)
+    assert labels_for("'h1'", store, redact=redact) == ["h1 (text, 1 bytes, from tool [redacted])"]
+    assert handle_label(store.find("h1"), redact=redact) == (
+        "h1 (text, 1 bytes, from tool [redacted])")
+    log.add_redactor(lambda text: 1 / 0)
+    assert log.labels_for("'h1'", store) == ["h1 (text, 1 bytes, from [redaction failed])"]
+    assert handle_label(store.find("h1"), redact=lambda text: 1 / 0) == "h1 (text, 1 bytes)"
+    off = Transcript(tmp_path, "off", on_failure=pytest.fail)
+    assert off.labels_for("'h1'", store) == []
+
+
 def test_a_label_cannot_grow_or_break(tmp_path):
     base = {"id": "h1", "kind": "text", "path": "p", "bytes": 5, "preview": ""}
     # A source is never changed or cut part-way: what is left of a secret would not be redacted.
@@ -753,8 +877,45 @@ def test_metadata_mode_has_no_content(tmp_path):
     assert lines[-1] == common | {"event": "mystery"}
 
 
+def test_a_url_without_a_scheme_is_cut_to_the_host(tmp_path):
+    session = Session.create(SheathConfig(root_dir=tmp_path / "r"))
+    session.config.search.api_key = "k"
+    log = Transcript(session.root, "metadata", on_failure=pytest.fail)
+    session.store.on_create = log.handle_created
+    reply = httpx.MockTransport(lambda request: httpx.Response(
+        200, json={"results": [{"raw_content": "text"}]}))
+    with httpx.Client(transport=reply) as client:
+        out = web_extract(session, "example.com/patients/jane-doe", client=client)
+    labels = log.labels_for(out, session.store)
+    assert labels == [handle_label(session.store.find(out["id"]))] == [
+        "h1 (text, 4 bytes, from web_extract(example.com))"]
+    log.write("tool_result", handles=labels)
+    assert _lines(session.root)[0]["source"] == "web_extract(example.com)"
+    assert "jane" not in _path(session.root).read_text()
+
+
 @pytest.mark.parametrize("source, shown", [
     ("fetch_url(https://example.com/a?b=c)", "fetch_url(https://example.com)"),
+    ("web_extract(example.com/patients/jane-doe)", "web_extract(example.com)"),
+    ("web_extract(u:pw@example.com:81/x)", "web_extract(example.com)"),
+    ("web_extract(example.com#jane)", "web_extract(example.com)"),
+    ("web_extract(//example.com/jane)", "web_extract(example.com)"),
+    ("web_extract( example.com/jane)", "web_extract(example.com)"),
+    ("web_extract(example.com/jane/https://other.org/x)", "web_extract(example.com)"),
+    ("web_extract(example.com/jane?u=https://other.org/x)", "web_extract(example.com)"),
+    ("fetch_url(http://localhost:80/jane)", "fetch_url(http://localhost)"),
+    ("fetch_url(https://[::1]/jane)", "fetch_url(https://[::1])"),
+    ("fetch_url(ftp://u:jane@example.com/jane)", "fetch_url(example.com)"),
+    ("web_extract([::1]:80/jane)", "web_extract([::1])"),
+    ("fetch_url(https://jane:p/w@example.com)", "fetch_url"),   # not a port: a cut password?
+    ("web_extract(jane-doe)", "web_extract"),
+    ("web_extract(patients/jane)", "web_extract"),
+    ("web_extract(/patients/jane.doe)", "web_extract"),
+    ("web_extract(https:/example.com/jane)", "web_extract"),
+    ("web_extract(https://exam…", "web_extract"),               # cut by the summary
+    ("web_extract()", "web_extract"),
+    ("read_document(reports/q3.pdf)", "read_document(reports/q3.pdf)"),
+    ("upload:example.com/a.csv", "upload:example.com/a.csv"),
     ("https://example.com", "https://example.com"),
     ("HTTPS://[::1]:80/x y", "HTTPS://[::1]"),
     ("ftp://a:b@c@host.org/x https://other/", "ftp://host.org"),
