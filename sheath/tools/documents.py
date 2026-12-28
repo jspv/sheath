@@ -26,6 +26,7 @@ import httpx
 
 from .. import workspace
 from ..egress import BlockedAddressError, guarded_fetch
+from ..handles import HandleTamperedError
 from ..paths import PathEscapesRootError, safe_path
 from ..sandbox import SandboxQuarantinedError
 from ..session import Session
@@ -109,11 +110,13 @@ def _snapshot(session: Session, source: str) -> Path:
     (never following a final symlink, never blocking on a FIFO), checked to be a regular
     file on the descriptor itself, and copied from that descriptor while no sandboxed code
     can run; conversion (slow) then happens on the private copy, outside the lock.
+    A handle's file altered after the handle was created raises ``ValueError``.
     """
     limit = session.config.max_input_bytes
     with session.file_io():
         target = safe_path(session.root, source)
         fd = _open_checked(target, os.O_RDONLY, source)
+        check = session.store.file_check()   # before the copy, to see changes during it
         with open(fd, "rb") as src:
             size = os.fstat(src.fileno()).st_size   # the opened file, not the name
             if size > limit:
@@ -128,6 +131,10 @@ def _snapshot(session: Session, source: str) -> Path:
                         if copied > limit:
                             raise ValueError(f"document too large (more than {limit} bytes)")
                         out.write(chunk)
+                try:   # after the copy: what was copied is what passes
+                    check.check(target.relative_to(session.root).as_posix(), src.fileno())
+                except HandleTamperedError as e:
+                    raise ValueError(str(e)) from e
             except BaseException:
                 dest.unlink(missing_ok=True)
                 raise

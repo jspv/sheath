@@ -491,3 +491,31 @@ def test_ordinary_files_are_unaffected(tmp_path):
     write_file(sess, "notes.txt", "one\n")
     write_file(sess, "notes.txt", "two\n")
     assert read_file(sess, "notes.txt") == "two\n"
+
+
+def test_edit_file_refuses_a_hard_link_to_a_tampered_handle(tmp_path):
+    # edit_file replies with the lines around the edit; handles/ itself is already refused.
+    sess, h = _tampered(tmp_path)
+    (sess.root / "outputs").mkdir(exist_ok=True)
+    os.link(sess.root / h.path, sess.root / "outputs/hard.txt")
+    with pytest.raises(ValueError, match="changed on disk") as error:
+        edit_file(sess, "outputs/hard.txt", "alpha", "beta")
+    assert "forged" not in str(error.value)
+    assert (sess.root / "outputs/hard.txt").read_text() == "alpha forged!!\n"
+
+
+def test_edit_file_refuses_the_file_a_handle_path_was_redirected_to(tmp_path):
+    sess, h = _tampered(tmp_path, tamper=False)
+    (sess.root / "forged.txt").write_text("alpha forged!!\n", encoding="utf-8")
+    (sess.root / h.path).unlink()
+    (sess.root / h.path).symlink_to(sess.root / "forged.txt")
+    with pytest.raises(ValueError, match="changed on disk"):
+        edit_file(sess, "forged.txt", "alpha", "beta")
+
+
+def test_edit_file_edits_a_link_to_an_intact_handle_without_touching_it(tmp_path):
+    sess, h = _tampered(tmp_path, tamper=False)
+    (sess.root / "outputs").mkdir(exist_ok=True)
+    os.link(sess.root / h.path, sess.root / "outputs/hard.txt")
+    assert "beta original" in edit_file(sess, "outputs/hard.txt", "alpha", "beta")
+    assert sess.store.get(h.id) == "alpha original\n"

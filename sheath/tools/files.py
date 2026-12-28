@@ -294,6 +294,11 @@ def edit_file(session: Session, path: str, old: str, new: str,
             if st.st_size > _MAX_EDIT_BYTES:
                 raise ValueError(f"{path!r} is {st.st_size} bytes; edit_file handles files up "
                                  f"to {_MAX_EDIT_BYTES} bytes -- use run_python for larger ones")
+            # The reply quotes the file, and a hard link to a handle's file is not protected.
+            try:
+                session.store.verify_file(rel, fd=fd)
+            except HandleTamperedError as e:
+                raise ValueError(str(e)) from e
             data = b""
             while chunk := os.read(fd, 1 << 20):
                 data += chunk
