@@ -65,7 +65,9 @@ transcript](README.md#session-transcript) in the README.
   separate process has read it safely, since a malformed one can crash the library that reads it.
   `HandleStore.get()` of a dataframe takes longer, since the file is loaded twice, and raises a `ValueError` for a
   file that crashes the reader, needs over 4 GiB of memory or takes too long. `inspect_handle`
-  reports such a file as an `error`.
+  reports such a file as an `error`. That process does not start, and a log warning says why, if
+  Python, sheath or pandas is installed inside `root_dir` (a project folder with its `.venv`, say),
+  where a script could change it: choose another `root_dir`.
 - **Behavior change:** `max_new_handles` counts the records a script's run tried to add, refused
   ones included, and checking them stops after about 30 seconds.
 - **Behavior change:** a `sheath.lock` written before these changes reports drift: the new

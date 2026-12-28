@@ -1204,83 +1204,141 @@ def test_process_exits_after_a_failed_conversion_when_the_host_is_killed(tmp_pat
 
 # --- starting the reader ----------------------------------------------------------------------
 
-def _started_with(monkeypatch, request):
-    """The arguments the script is given when ``request()`` starts a reader."""
-    started, popen = [], subprocess.Popen
-    monkeypatch.setattr(parquet_worker.subprocess, "Popen",
-                        lambda argv, **kwargs: started.append(argv) or popen(argv, **kwargs))
-    request()
-    (argv,) = started
-    return argv[argv.index(parquet_worker.__file__) + 1:]
+_PLANT = "with open({0!r}, 'a') as f: f.write(__name__ + ' ')\n__version__ = '99'\n"
 
 
-def test_reader_starts_where_packages_come_from_pythonpath_only(tmp_path):
+def _plant(folder, marker):
+    """What a script can do to its workspace: make it a package that leaves a mark when run."""
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "__init__.py").write_text(_PLANT.format(str(marker)))
+
+
+def _use(store, tmp_path):
+    """Make the reader import all it ever will, and check that it works."""
+    pd.DataFrame({"a": [1, 2]}).to_parquet(tmp_path / "p")
+    h = store.adopt_file(id="x", kind="dataframe", src=tmp_path / "p", source="s")
+    assert store.get(h.id)["a"].tolist() == [1, 2]
+    assert store.inspect_dataframe(h.id, 1, True)["head"] == [{"a": 1}]
+    store.close()
+
+
+# pandas looks for the first two, which need not be installed; a conversation id names the folder.
+@pytest.mark.parametrize("name", ["numexpr", "bottleneck"])
+@pytest.mark.parametrize("where", ["own workspace", "sibling", "second root"])
+def test_reader_never_runs_what_a_script_planted(tmp_path, monkeypatch, name, where):
+    ran, base, other = tmp_path / "ran", tmp_path / "base", tmp_path / "other"
+    _plant((other if where == "second root" else base) / name, ran)
+    # As `python -m app` does with the current directory.
+    monkeypatch.setattr(sys, "path", [str(base), str(other), *sys.path])
+    _use(HandleStore(base / (name if where == "own workspace" else "mine")), tmp_path)
+    assert not ran.exists()
+
+
+def test_reader_ignores_folders_the_interpreter_adds_itself(tmp_path):
+    # An app installed in editable mode has its folder in a .pth file, which -I reads too.
+    base, venv = tmp_path / "app", tmp_path / "venv"
+    _plant(base / "numexpr", tmp_path / "ran")
+    subprocess.run([os.path.realpath(sys.executable), "-m", "venv", "--without-pip", str(venv)],
+                   check=True, timeout=60)
+    (site,) = venv.glob("lib/python*/site-packages")
+    packages = [p for p in sys.path if os.path.isabs(p) and "site-packages" in p]
+    (site / "app.pth").write_text("\n".join(
+        [*packages, str(Path(parquet_worker.__file__).parents[1]), str(base)]))
+    out = subprocess.run([str(venv / "bin" / "python"), "-c", _ROUND_TRIP], timeout=60,
+                         cwd=tmp_path, env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+    assert out.stdout.splitlines() == ["[1, 2] [{'a': 1}]", "1"], out.stderr
+    # The host's own pandas finds the planted folder, as it was there first. The reader does not.
+    assert (tmp_path / "ran").read_text().split() == ["numexpr"]
+
+
+@pytest.mark.parametrize("name", ["pandas", "numexpr"])
+def test_host_loads_its_packages_before_a_script_can_plant_one(tmp_path, name):
+    out = _run(tmp_path, f"""
+        import sys
+        from pathlib import Path
+        base = Path("base").resolve()
+        base.mkdir()
+        sys.path.insert(0, str(base))
+        from sheath import Session, SheathConfig
+        session = Session.create(SheathConfig(root_dir=base / {name!r}))
+        (session.root / "__init__.py").write_text({_PLANT.format(str(tmp_path / "ran"))!r})
+        import pandas as pd
+        h = session.store.put(pd.DataFrame({{"a": [1]}}), source="s")
+        print(session.store.get(h.id).shape)
+        session.store.close()
+    """)
+    assert out == "(1, 1)\n" and not (tmp_path / "ran").exists()
+
+
+_ROUND_TRIP = textwrap.dedent("""
+    import sys, pandas as pd
+    from pathlib import Path
+    from sheath.handles import HandleStore
+    store = HandleStore(Path("w").resolve())
+    h = store.put(pd.DataFrame({"a": [1, 2]}), source="s")
+    print(store.get(h.id)["a"].tolist(), store.inspect_dataframe(h.id, 1, False)["head"])
+    pd.DataFrame({"a": [1]}).to_parquet("p")
+    print(store.adopt_file(id="q", kind="dataframe", src=Path("p"), source="s").n_rows)
+    store.close()
+""")
+
+
+@pytest.mark.parametrize("layout", ["one folder", "two folders"])
+def test_reader_starts_where_packages_come_from_pythonpath_only(tmp_path, layout):
     # A Python without packages of its own, as with a user site or a folder of vendored packages.
     packages = [p for p in sys.path if os.path.isabs(p) and "site-packages" in p]
-    out = subprocess.run([os.path.realpath(sys.executable), "-c", textwrap.dedent("""
-        import sys, pandas as pd
-        from pathlib import Path
-        from sheath.handles import HandleStore
-        store = HandleStore(Path("w").resolve())
-        h = store.put(pd.DataFrame({"a": [1, 2]}), source="s")
-        print(store.get(h.id)["a"].tolist(), store.inspect_dataframe(h.id, 1, False)["head"])
-        pd.DataFrame({"a": [1]}).to_parquet("p")
-        print(store.adopt_file(id="q", kind="dataframe", src=Path("p"), source="s").n_rows)
-        store.close()
-    """)], capture_output=True, text=True, timeout=60, cwd=tmp_path, env={
+    if layout == "two folders":
+        apart = tmp_path / "apart"
+        apart.mkdir()
+        (apart / "pandas").symlink_to(Path(pd.__file__).parent)
+        packages.insert(0, str(apart))
+    out = subprocess.run([os.path.realpath(sys.executable), "-c", _ROUND_TRIP], timeout=60,
+                         capture_output=True, text=True, cwd=tmp_path, env={
         "PATH": "/usr/bin:/bin",
         "PYTHONPATH": os.pathsep.join([str(Path(parquet_worker.__file__).parents[1]), *packages])})
     assert out.stdout.splitlines() == ["[1, 2] [{'a': 1}]", "1"], out.stderr
 
 
-def test_reader_is_not_told_of_import_paths_a_script_could_write_to(tmp_path, monkeypatch):
-    root, outside = tmp_path / "Work", tmp_path / "libs"
-    store = HandleStore(root)
-    (root / "sub").mkdir()
-    outside.mkdir()
-    (tmp_path / "into").symlink_to(root / "sub")
-    (root / "out").symlink_to(outside)          # a script could point it elsewhere later
-    (tmp_path / "alias").symlink_to(outside)
-    pd.DataFrame({"a": [1]}).to_parquet(tmp_path / "p")
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(sys, "path", [
-        "", ".", "libs", "Work", str(root), str(root / "sub"), f"{outside}/../Work/sub",
-        str(tmp_path / "into"), str(root / "out"), str(tmp_path / "work"),   # one folder on macOS
-        str(tmp_path / "missing"), str(root / "missing"), Path(outside), *sys.path,
-        str(outside), str(tmp_path / "alias")])
-    given = _started_with(monkeypatch, lambda: store._parquet.describe(tmp_path / "p"))
-    store.close()
-    assert str(outside.resolve()) in given and len(set(given)) == len(given)
-    for path in given:
-        assert os.path.isabs(path) and os.path.exists(path) and os.path.realpath(path) == path
-        assert not Path(path).is_relative_to(root.resolve())
+def test_reader_imports_the_hosts_copies_and_nothing_else(tmp_path, ok, monkeypatch):
+    # A package the host has loaded, but that reading Parquet does not need, is not passed on.
+    started, popen = [], subprocess.Popen
+    monkeypatch.setattr(parquet_worker.subprocess, "Popen",
+                        lambda argv, **kwargs: started.append(argv) or popen(argv, **kwargs))
+    w = ParquetWorker()
+    w.describe(ok)
+    w.close()
+    (argv,) = started
+    given = dict(arg.split("=", 1) for arg in argv[argv.index(parquet_worker.__file__) + 1:])
+    assert {"pandas", "pyarrow", "numpy", "dateutil", "six"} <= set(given)
+    assert set(given) <= set(parquet_worker._PACKAGES)
+    for name, file in given.items():
+        assert os.path.samefile(file, sys.modules[name].__file__)
+    assert argv[1:3] == ["-I", "-S"]
 
 
-def test_reader_cannot_import_what_a_script_wrote(tmp_path, monkeypatch):
-    store = HandleStore(tmp_path / "w")
-    ran = tmp_path / "ran"
-    # The host may import from its workspace, e.g. when that is the current directory. pandas
-    # looks for the last two, which need not be installed.
-    for name in ("pandas", "pyarrow", "bottleneck", "numexpr"):
-        (tmp_path / "w" / f"{name}.py").write_text(f"open({str(ran)!r}, 'a').write({name!r})")
-    monkeypatch.setattr(sys, "path", [str(tmp_path / "w"), *sys.path, str(tmp_path / "w")])
-    pd.DataFrame({"a": [1]}).to_parquet(tmp_path / "p")
-    h = store.adopt_file(id="x", kind="dataframe", src=tmp_path / "p", source="s")
-    assert store.get(h.id)["a"].tolist() == [1]
-    store.close()
-    assert not ran.exists()
-
-
-def test_readers_own_packages_come_before_the_hosts_paths(tmp_path, monkeypatch):
-    other = tmp_path / "other"
-    other.mkdir()
-    (other / "json.py").write_text("raise RuntimeError")
-    (other / "pandas.py").write_text("raise RuntimeError")
-    monkeypatch.setattr(sys, "path", [str(other), *sys.path])
-    store = HandleStore(tmp_path / "w")
-    pd.DataFrame({"a": [1]}).to_parquet(tmp_path / "p")
-    assert store.adopt_file(id="x", kind="dataframe", src=tmp_path / "p", source="s").n_rows == 1
-    store.close()
+@pytest.mark.parametrize("place", ["above", "same", "below", "libraries", "other case"])
+def test_reader_does_not_start_from_packages_a_script_could_change(tmp_path, monkeypatch, caplog,
+                                                                   place):
+    site = tmp_path / "Site"
+    (site / "pandas" / "sub").mkdir(parents=True)
+    (site / "pandas.libs").mkdir()
+    (site / "pandas" / "__init__.py").write_text("")
+    root = {"above": site, "same": site / "pandas", "below": site / "pandas" / "sub",
+            "libraries": site / "pandas.libs", "other case": tmp_path / "sITE"}[place]
+    if not root.exists():
+        pytest.skip("case-sensitive filesystem")
+    w = ParquetWorker(root)
+    (tmp_path / "link").symlink_to(site)
+    module = type(sys)("pandas")
+    module.__file__ = str(tmp_path / "link" / "pandas" / "__init__.py")
+    monkeypatch.setitem(sys.modules, "pandas", module)
+    monkeypatch.setattr(parquet_worker.subprocess, "Popen", None)     # it is not even tried
+    for _ in range(2):
+        with pytest.raises(ParquetWorkerUnavailableError, match="pandas") as e:
+            w.describe(tmp_path / "p")
+        assert str(tmp_path) not in str(e.value)     # the model may see it
+    (record,) = [r for r in caplog.records if r.name == "sheath.parquet_worker"]
+    assert "root_dir" in record.getMessage()
 
 
 def test_a_reader_that_cannot_start_is_logged_once(tmp_path, ok, monkeypatch, caplog):
@@ -1309,6 +1367,45 @@ def test_interrupt_while_the_reader_starts_stops_it(ok, worker, monkeypatch):
             worker.describe(ok)
     assert len(pids) == 1 and worker._running == [] and _gone(pids[0], 0)
     assert worker.describe(ok)["n_rows"] == 2
+
+
+@pytest.mark.parametrize("name, root", [
+    ("sheath", Path(parquet_worker.__file__).parents[1]), ("Python", Path(os.__file__).parent)])
+def test_reader_does_not_start_if_a_script_could_change_its_own_code(ok, name, root):
+    with pytest.raises(ParquetWorkerUnavailableError, match=f"can change the installed {name};"):
+        ParquetWorker(root).describe(ok)
+
+
+def test_close_ends_every_request_made_before_it(tmp_path, ok, monkeypatch, caplog):
+    started = tmp_path / "started"
+    _fake(tmp_path, monkeypatch, f"""
+import time
+with open({str(started)!r}, "a") as f: f.write("x")
+time.sleep(0.2)
+print('{{"ready": true}}', flush=True)
+input()
+time.sleep(60)
+""")
+    w, errors = ParquetWorker(), []
+
+    def ask():
+        try:
+            w.describe(ok)
+        except ParquetRefusedError as e:
+            errors.append(str(e))
+
+    threads = [threading.Thread(target=ask) for _ in range(4)]
+    for t in threads:
+        t.start()
+    while not started.exists():      # the first is starting its reader, the others wait
+        time.sleep(0.01)
+    start = time.monotonic()
+    w.close()
+    for t in threads:
+        t.join(20)
+    assert time.monotonic() - start < 3 and len(errors) == 4
+    assert started.read_text() == "x" and w._running == []
+    assert [r for r in caplog.records if r.name == "sheath.parquet_worker"] == []
 
 
 @pytest.mark.parametrize("stack, per_thread", [(8 << 20, 72 << 20),

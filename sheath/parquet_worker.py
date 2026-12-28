@@ -12,14 +12,18 @@ throws the frame away. The host then does the same only if that stayed within th
 The process is there to contain crashes and runaway memory. It runs as the host user, so it is
 not a sandbox for an attacker who can run code through a pyarrow bug.
 
-Nothing here may import ``sheath``: the script runs in Python's isolated mode, where only the
-standard library and installed packages can be imported. Its arguments are more folders to import
-from, after those: the host's own, for packages that come from the user site or ``PYTHONPATH``.
+Nothing here may import ``sheath``: the script can import the standard library and the packages
+in ``_PACKAGES``, and nothing else. Each of its arguments names the file from which the host itself
+loaded one of those, wherever it came from. No folder is searched: a workspace may stand in one that
+the host imports from, under a name that pandas looks for (``numexpr``), and a script could make it
+a package. ``-S`` keeps the interpreter from adding such folders itself, from ``.pth`` files.
 """
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import importlib.util
 import json
 import logging
 import os
@@ -69,6 +73,8 @@ _STACK_BYTES = 256 * 1024
 # pandas settings that decide how much memory a text column takes.
 _PANDAS_OPTIONS = ("future.infer_string", "mode.string_storage")
 _THREADS = (2, 2)  # Arrow's processor and file threads, unless the request says otherwise
+# pandas and pyarrow with all they need to read a file. Others they would use are left out.
+_PACKAGES = ("numpy", "pandas", "pyarrow", "dateutil", "six", "pytz")
 _THREAD_HEAP_BYTES = 64 * 1024 * 1024  # address space glibc reserves for a thread's allocations
 _log = logging.getLogger(__name__)
 
@@ -287,6 +293,27 @@ def _unknown_types(schema: Any) -> list[str]:
     return [name.decode("utf-8", "replace") for name in found if name]
 
 
+class _HostPackages:
+    """Finds the packages given as ``name=file``, by exactly that file, and no others."""
+
+    def __init__(self, given: list[str]) -> None:
+        self.files = dict(item.split("=", 1) for item in given)
+
+    def find_spec(self, name: str, path: Any = None, target: Any = None) -> Any:
+        file = self.files.get(name)
+        return file and importlib.util.spec_from_file_location(name, file)
+
+
+def _use_packages(given: list[str]) -> None:
+    import zoneinfo
+
+    finder = _HostPackages(given)
+    sys.meta_path.append(finder)
+    if "pandas" in finder.files:   # time zones, for a system that has none: data, not code
+        beside = os.path.dirname(os.path.dirname(finder.files["pandas"]))
+        zoneinfo.reset_tzpath([*zoneinfo.TZPATH, os.path.join(beside, "tzdata", "zoneinfo")])
+
+
 def _prepare() -> None:
     """Import all that ``load()`` uses. pandas registers types with pyarrow when it first reads a
     file, and without them this process would not run the code that the host will."""
@@ -374,6 +401,9 @@ class ParquetWorkerUnavailableError(ParquetReaderFailedError):
     """The process that reads Parquet files could not be started; says nothing of the file."""
 
 
+_CLOSED = "the store was closed meanwhile"
+
+
 class _Broken(Exception):
     """The worker did not answer; the message says why."""
 
@@ -382,23 +412,58 @@ class _TooSlow(_Broken):
     pass
 
 
-def _import_paths(workspace: Path) -> list[str]:
-    """The host's import folders that the reader may use too: the absolute ones that exist,
-    without any in ``workspace``, where a script could put a module of its own. A folder reached
-    through a link in the workspace counts as in it, and the paths returned contain no links."""
-    paths: dict[str, None] = {}
-    for entry in sys.path:
-        try:
-            if not os.path.isabs(entry):
-                continue
-            plain, real = Path(os.path.abspath(entry)), Path(entry).resolve(strict=True)
-            # Compared as files: on some filesystems a path can be spelled in several ways.
-            if not any(os.path.samefile(folder, workspace)
-                       for path in (plain, real) for folder in (path, *path.parents)):
-                paths[str(real)] = None
-        except (OSError, ValueError, TypeError, RuntimeError):  # missing, not a path, or a loop
+def load_packages() -> None:
+    """Load the packages that the reader will use into the host. To be called before a workspace is
+    made: it may stand in a folder the host imports from, and then an import, here as well, could
+    find a workspace of that name, with what a script put there, instead of the package."""
+    import dateutil.parser  # noqa: F401  (with six; pandas may wait with these until it needs them)
+    import dateutil.tz  # noqa: F401
+    import pandas  # noqa: F401
+    import pyarrow.parquet  # noqa: F401
+
+    with contextlib.suppress(ImportError):
+        import pytz  # noqa: F401  (pyarrow uses it if it is there)
+
+
+def _package_files(workspace: Path | None) -> list[str]:
+    """``name=file`` for each of ``_PACKAGES`` that the host has loaded, from the module itself.
+    Raises if a script could change one, this script or the standard library: if it is in
+    ``workspace``, or ``workspace`` is in it."""
+    out = []
+    code = [("Python", os.__file__), ("sheath", __file__)]
+    code += [(name, getattr(sys.modules.get(name), "__file__", None)) for name in _PACKAGES]
+    for name, file in code:
+        if not file:
             continue
-    return list(paths)
+        plain = Path(os.path.abspath(file))
+        real = plain.parent.resolve() / plain.name
+        if workspace is not None:
+            alone = name in _PACKAGES and plain.stem != "__init__"   # a module, such as six.py
+            homes = [p if alone else p.parent for p in (plain, real)]
+            parts = [*homes, *(home.with_name(f"{name}.libs") for home in homes)]
+            if (any(_within(home, workspace) for home in homes)
+                    or any(_within(workspace, part) for part in parts)):
+                raise ParquetWorkerUnavailableError(
+                    f"the Parquet reader could not start: scripts in the workspace can change the "
+                    f"installed {name}; set root_dir to a folder apart from it")
+        if name in _PACKAGES:
+            out.append(f"{name}={real}")
+    return out
+
+
+def _within(path: Path, folder: Path) -> bool:
+    """Whether ``path`` is ``folder`` or in it, whatever the spelling or letter case."""
+    try:
+        there = os.stat(folder)
+    except OSError:
+        return False
+    for part in (path, *path.parents):
+        try:
+            if os.path.samestat(os.stat(part), there):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _reap(running: list[subprocess.Popen], owner: int) -> None:
@@ -425,11 +490,11 @@ class ParquetWorker:
     new one, so ``close()`` may be called at any time. Every path must already have been
     checked by the host. Raises ``ParquetRefusedError`` for a file that cannot be read.
 
-    ``workspace`` is the folder that scripts write to. Without it the reader can use only the
-    packages installed for its interpreter.
+    ``workspace`` is the folder that scripts write to.
     """
 
     def __init__(self, workspace: Path | None = None) -> None:
+        load_packages()
         self._workspace = workspace
         self._warned = False
         self._lock = threading.Lock()
@@ -522,7 +587,10 @@ class ParquetWorker:
         """The answer to ``request``. ``alone`` gives it a process that serves no other."""
         request = request | {"seconds": seconds or MAX_SECONDS,
                              "memory": memory or MAX_MEMORY_BYTES}
+        closes = self._closes  # before waiting for a turn, so that close() ends all who wait
         with self._lock:
+            if closes != self._closes:
+                raise ParquetReaderFailedError(_CLOSED)
             if self._idle is not None:
                 self._idle.cancel()
                 self._idle = None
@@ -532,11 +600,10 @@ class ParquetWorker:
                 weakref.finalize(self, _reap, self._running, self._owner)
             if alone:
                 self._stop()
-            closes = self._closes
             while True:
                 reused = bool(self._running)
                 try:
-                    proc = self._process()
+                    proc = self._process(closes)
                     reply = _exchange(proc, request)
                     break
                 except (_Broken, OSError) as e:
@@ -559,31 +626,35 @@ class ParquetWorker:
             raise ParquetRefusedError(_line(reply["error"]))
         return reply
 
-    def _process(self) -> subprocess.Popen:
-        """The running process, or a new one. Call with the lock held."""
+    def _process(self, closes: int) -> subprocess.Popen:
+        """The running process, or a new one unless ``close()`` was called since ``closes`` was
+        read. Call with the lock held."""
         if self._running:
             if self._running[0].poll() is None:
                 return self._running[0]
             self._stop()
-        try:
-            return self._start()
-        except ParquetWorkerUnavailableError:
-            pass
-        try:
-            return self._start()
-        except ParquetWorkerUnavailableError as e:
-            if not self._warned:
-                self._warned = True
-                _log.warning("%s. Dataframes that scripts save are not kept, and dataframe "
-                             "handles cannot be read, until it does", e)
-            raise
+        problem = None
+        for _ in range(2):
+            try:
+                proc = self._start()
+            except ParquetWorkerUnavailableError as e:
+                problem, proc = e, None
+            if closes != self._closes:   # close() may have looked for the process too early
+                raise _Broken(_CLOSED)
+            if proc is not None:
+                return proc
+        if not self._warned:
+            self._warned = True
+            _log.warning("%s. Until that is fixed, dataframes that scripts save are not kept "
+                         "and dataframe handles cannot be read", problem)
+        raise problem
 
     def _start(self) -> subprocess.Popen:
-        paths = [] if self._workspace is None else _import_paths(self._workspace)
+        packages = _package_files(self._workspace)
         try:
             proc = subprocess.Popen(
-                [sys.executable, "-I", "-X", "utf8", "-W", "ignore",
-                 str(Path(__file__).resolve()), *paths],
+                [sys.executable, "-I", "-S", "-X", "utf8", "-W", "ignore",
+                 str(Path(__file__).resolve()), *packages],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 bufsize=0, cwd="/", start_new_session=True,
                 # Nothing of the host's environment, which may hold keys.
@@ -732,5 +803,5 @@ def _cleaned(value: Any) -> Any:
 
 
 if __name__ == "__main__":
-    sys.path += [path for path in sys.argv[1:] if path not in sys.path]
+    _use_packages(sys.argv[1:])
     _serve()

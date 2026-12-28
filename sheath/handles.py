@@ -382,6 +382,7 @@ class HandleStore:
                    "text": "_describe_textual", "binary": "_describe_binary"}
 
     def __init__(self, root: Path | str) -> None:
+        parquet_worker.load_packages()  # before there is a folder that scripts can write to
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         # Creates handles/ and .sheath/ as real directories, or refuses the root if either

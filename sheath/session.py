@@ -25,6 +25,7 @@ from . import bundles as _bundles
 from . import input_trees as _input_trees
 from .config import SheathConfig, SandboxConfig
 from .handles import Handle, HandleStore
+from .parquet_worker import load_packages
 from .paths import safe_filename, safe_path, validate_segment
 from .behaviors import (
     Behaviors,
@@ -195,6 +196,7 @@ class Session:
         The transcript never holds ``secrets``, ``config.search.api_key`` or the values of
         variables named like secrets in the environment or ``./.env``; each string in it then
         goes through ``transcript_redact``. This is best effort: see ``sheath.transcript``."""
+        load_packages()   # before there is a folder that scripts can write to
         root, pre_existing = _resolve_root(config)
         # The root has to exist before the HandleStore, which has to exist before the
         # sandbox -- so it cannot simply be created last. Instead, a root this call brought
