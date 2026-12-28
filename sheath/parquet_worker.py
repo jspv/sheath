@@ -219,8 +219,12 @@ def _footer_stats(pf: Any) -> dict[str, dict[str, Any]]:
 def load(file: Any) -> Any:
     """The whole open file as a DataFrame. The host calls this only once a worker has."""
     import pandas as pd
+    import pyarrow as pa
 
-    return pd.read_parquet(file, engine="pyarrow")
+    # Arrow must open the file itself. Its threads can let go of a Python file after the frame is
+    # returned, and if Python is shutting down by then, the process never exits (pyarrow 24 with
+    # Python 3.12). This path is the file already open, whatever its name leads to by now.
+    return pd.read_parquet(pa.OSFile(f"/dev/fd/{file.fileno()}"), engine="pyarrow")
 
 
 def _identity(file: Any) -> list[int]:
@@ -253,7 +257,6 @@ def _rehearse(path: str, threads: list[int], options: dict[str, Any]) -> dict[st
     with open(path, "rb") as file:
         identity = _identity(file)
         types = _unknown_types(pq.read_schema(file))
-        file.seek(0)
         load(file)
         if _identity(file) != identity:
             raise ValueError("it changed while it was being read")
@@ -289,7 +292,7 @@ def _prepare() -> None:
 
     sample = io.BytesIO()
     pd.DataFrame({"a": [1]}).to_parquet(sample)
-    load(sample)
+    pd.read_parquet(sample, engine="pyarrow")  # not load(), which needs a file on disk
     pyarrow.set_cpu_count(2)
     pyarrow.set_io_thread_count(2)
 

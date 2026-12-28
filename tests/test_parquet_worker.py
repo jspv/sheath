@@ -617,6 +617,63 @@ def test_the_engine_is_always_pyarrow(tmp_path):
     store.close()
 
 
+def test_arrow_opens_the_file_itself(tmp_path, ok, monkeypatch):
+    # Arrow's threads can let go of a Python file after the frame is returned. If the program was
+    # exiting by then, it never ended: about one run in four of a script like _USE, which is too
+    # random to test. So this pins the cause.
+    given = []
+    read = pd.read_parquet
+    monkeypatch.setattr(pd, "read_parquet",
+                        lambda file, **kwargs: (given.append(file), read(file, **kwargs))[1])
+    with ok.open("rb") as file:
+        assert parquet_worker.load(file)["a"].tolist() == [1, 2]
+    assert [isinstance(file, pa.NativeFile) for file in given] == [True]
+
+
+def test_load_reads_the_open_file_wherever_its_path_leads(tmp_path):
+    path = tmp_path / "p"
+    df = pd.DataFrame({"a": np.arange(200_000.0), "s": "x"})
+    df.to_parquet(path)
+    path.chmod(0o400)
+    with path.open("rb") as file:
+        file.seek(0, os.SEEK_END)
+        pd.testing.assert_frame_equal(parquet_worker.load(file), df)
+        pd.DataFrame({"other": [1]}).to_parquet(tmp_path / "new")
+        (tmp_path / "new").replace(path)                 # the open file has no name any more
+        frames = []
+        threads = [threading.Thread(target=lambda: frames.extend(
+            parquet_worker.load(file) for _ in range(5))) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+        assert len(frames) == 20 and all(frame.equals(df) for frame in frames)
+
+
+def test_load_leaves_no_descriptor_open(ok):
+    def count():
+        return len(os.listdir("/dev/fd"))
+
+    with ok.open("rb") as file:
+        parquet_worker.load(file)
+        before = count()
+        for _ in range(50):
+            parquet_worker.load(file)
+        deadline = time.monotonic() + 10          # Arrow's threads close them, a little later
+        while count() > before and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert count() <= before
+
+
+def test_get_fails_clearly_where_an_open_file_cannot_be_opened_again(tmp_path, monkeypatch):
+    store = HandleStore(tmp_path)
+    h = store.put(pd.DataFrame({"a": [1]}), source="s")
+    monkeypatch.setattr(pa, "OSFile", lambda path: open("/nonexistent" + path, "rb"))
+    with pytest.raises(ParquetRefusedError, match="'h1'.*No such file.*/dev/fd/.*run_python"):
+        store.get(h.id)
+    store.close()
+
+
 class _HostType(pa.ExtensionType):
     def __init__(self):
         super().__init__(pa.binary(), "geoarrow.wkb")

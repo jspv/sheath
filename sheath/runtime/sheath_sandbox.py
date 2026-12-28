@@ -53,7 +53,10 @@ def load(handle_id: str) -> Any:
     kind = meta["kind"]
     if kind == "dataframe":
         import pandas as pd
-        return pd.read_parquet(path)
+        import pyarrow as pa
+        # With a Python file, which pandas makes of a path, a script that ends soon after this
+        # may never exit (pyarrow 24 with Python 3.12; see load() in sheath/parquet_worker.py).
+        return pd.read_parquet(pa.OSFile(str(path)), engine="pyarrow")
     if kind == "json":
         return json.loads(path.read_text(encoding="utf-8"))
     if kind == "binary":

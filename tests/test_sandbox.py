@@ -269,6 +269,23 @@ def test_last_expression_can_load_a_handle(tmp_path):
     assert res.result == 6
 
 
+def test_load_lets_arrow_open_the_file_itself(tmp_path):
+    # With a Python file, a script that ended soon after load() sometimes never exited. See
+    # test_arrow_opens_the_file_itself in test_parquet_worker.py.
+    import pandas as pd
+
+    sb, store = _sandbox(tmp_path)
+    store.put(pd.DataFrame({"v": [1, 2]}), source="t")
+    res = sb.run_code("""
+import pandas as pd, pyarrow as pa
+given, read = [], pd.read_parquet
+pd.read_parquet = lambda file, **kwargs: (given.append(file), read(file, **kwargs))[1]
+values = load('h1')['v'].tolist()
+emit([values, [isinstance(file, pa.NativeFile) for file in given]])
+""")
+    assert res.error is None and res.result == [[1, 2], [True]]
+
+
 def test_child_record_carries_no_metadata(tmp_path):
     # Assert what the CHILD wrote, not what the parent passed on: the parent hard-codes
     # the four kwargs, so spying on adopt() proves nothing about the child.
