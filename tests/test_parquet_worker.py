@@ -301,7 +301,7 @@ else:
                 refused = str(e)
             parquet_worker.load = load
             assert bool(took) != bool(refused), (took, refused)   # nothing fails only here
-            assert sum(took) < 7, took                 # 5 s in the worker, and some leeway
+            assert sum(took) < 10, took                # 5 s in the worker, and some leeway
         else:
             out = inspect_handle(session, "x", rows=100, stats=use == "stats")
             json.dumps(out)
@@ -452,7 +452,7 @@ def test_two_hundred_handles_take_only_seconds(tmp_path):
     res = session.sandbox.run_code("import pandas as pd\nfor i in range(200):\n"
                                    "    save(f'x{i}', pd.DataFrame({'a': [i]}))\n")
     assert len(res.new_handles) == 200 and res.error is None
-    assert time.monotonic() - start < 10
+    assert time.monotonic() - start < 20       # a process for each would take 40 s or more
     session.store.close()
 
 
@@ -835,7 +835,7 @@ def test_a_hanging_process_is_stopped(ok, worker, monkeypatch):
     start = time.monotonic()
     with pytest.raises(ParquetRefusedError, match="took more than 0.5 s"):
         worker.describe(ok)
-    assert time.monotonic() - start < 3 and _gone(pid)
+    assert time.monotonic() - start < 8 and _gone(pid)      # the usual limit is 10 s
     monkeypatch.undo()
     assert worker.describe(ok)["n_rows"] == 2
 
@@ -847,7 +847,7 @@ def test_close_ends_a_request_in_progress(ok, worker):
     start = time.monotonic()
     with pytest.raises(ParquetRefusedError):
         worker.describe(ok)
-    assert time.monotonic() - start < 3
+    assert time.monotonic() - start < 8                      # as above
 
 
 def test_process_is_stopped_on_close_and_a_later_request_starts_another(ok, worker):

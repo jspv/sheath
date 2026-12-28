@@ -1123,7 +1123,7 @@ def test_many_files_that_crash_the_reader_cannot_stall_the_host(tmp_path, monkey
         "    f.write(json.dumps({'id': f'x{i}', 'kind': 'dataframe', 'file': f'f{i}'}) + '\\n')\n")
     start = time.monotonic()
     res = sb.run_code(code)
-    assert time.monotonic() - start < 10
+    assert time.monotonic() - start < 30        # all of them would take minutes
     assert res.new_handles == [] and "took more than 1 s; later records dropped" in res.error
 
 

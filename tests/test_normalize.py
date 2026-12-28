@@ -1946,14 +1946,24 @@ def test_parquet_guard_allows_ordinary_sharing():
 
 @pytest.mark.parametrize("make", [
     "v = []; v += [v, v]", "v = {}; v['a'] = v; v['b'] = v",
-    "v = [1]\nfor _ in range(60): v = [v, v]", "v = []; v += [v] * 1000",
+    "v = [1]\nfor _ in range(60): v = [v, v]", "v = []; v += [v] * 50",
 ])
-def test_parquet_guard_refuses_multiplying_values_quickly(make):
+def test_parquet_guard_refuses_multiplying_values_without_following_them(monkeypatch, make):
+    # Counts the values it opens, as the time depends on the machine. It looks for repeats once a
+    # level has _MANY items, so it may open about twice that many; without that, endlessly many.
+    assert _normalize._MANY <= 1 << 20
+    monkeypatch.setattr(_normalize, "_MANY", 1 << 12)
+    items, opened = _normalize._items, itertools.count(1)
+
+    def counted(obj):
+        assert next(opened) <= 4 << 12
+        return items(obj)
+
+    monkeypatch.setattr(_normalize, "_items", counted)
     scope: dict = {}
     exec(make, scope)
-    start = time.perf_counter()
-    assert not parquet_can_hold(_cell(scope["v"]))
-    assert time.perf_counter() - start < 1
+    fits = parquet_can_hold(_cell(scope["v"]))
+    assert not fits  # on its own, or pytest would print the whole value when this fails
 
 
 def test_parquet_guard_allows_shared_and_nested_sharing():
