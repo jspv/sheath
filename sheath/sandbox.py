@@ -8,9 +8,12 @@ See ``_OrchestratedSandbox`` for the (sequential, non-reentrant-per-root) run co
 
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
 import os
 import resource
+import secrets
 import shutil
 import sys
 import tempfile
@@ -24,11 +27,12 @@ from . import workspace
 from .config import SandboxConfig
 from .handles import HandleIdReuseError, HandleStore
 from .paths import safe_path, validate_segment
-from .procio import run_bounded
+from .procio import BoundedRun, run_bounded
 from .workspace import ControlFileError
 
 _RUNTIME_DIR = Path(__file__).resolve().parent / "runtime"
 _RUNNER = _RUNTIME_DIR / "_runner.py"
+_log = logging.getLogger(__name__)
 _SCRIPTS_DIR = ".scripts"
 _MAX_REPORTED_IDS = 5   # distinct rejected ids named in an error message
 _MAX_REPORTED_ID_LEN = 64
@@ -81,6 +85,7 @@ class ControlPlaneLimits:
     max_emit_bytes: int = 1024 * 1024
     max_control_bytes: int = 8 * 1024 * 1024
     max_new_handles: int = 256
+    max_spool_bytes: int = 100 * 1024 * 1024   # of each output stream, kept as a handle
 
 
 class SandboxExecutor(Protocol):
@@ -100,6 +105,16 @@ class _LaunchResult:
     # True when the backend could not confirm the sandbox stopped (a timed-out container it
     # failed to remove). The child may still be writing, so nothing it produced is ingested.
     orphaned: bool = False
+    # As in BoundedRun: files in ctx.spool_dir holding the streams too long to return whole.
+    stdout_spool: Path | None = None
+    stderr_spool: Path | None = None
+    spool_cut: tuple[str, ...] = ()
+    spool_failed: tuple[str, ...] = ()
+
+
+def _spooled(run: BoundedRun) -> dict[str, Any]:
+    return {"stdout_spool": run.stdout_spool, "stderr_spool": run.stderr_spool,
+            "spool_cut": run.spool_cut, "spool_failed": run.spool_failed}
 
 
 @dataclass
@@ -112,6 +127,7 @@ class _RunContext:
     run_dir: Path            # per-run exchange directory (.sheath/runs/<token>)
     config: SandboxConfig
     publish_enabled: bool = False
+    spool_dir: Path | None = None   # parent-owned, for this run's long output
 
 
 class _OrchestratedSandbox:
@@ -165,6 +181,12 @@ class _OrchestratedSandbox:
 
         workspace.verify_layout(self.root)
         run_dir = workspace.new_run_dir(self.root)
+        # Under .sheath/tmp/, which is read-only in the container. A directory per run, so that
+        # whatever happens nothing of it is left. If it can't be made, spooling fails and the
+        # run reports that.
+        spool_dir = workspace.scratch_dir(self.root) / f"output-{secrets.token_hex(8)}"
+        with contextlib.suppress(OSError):
+            spool_dir.mkdir(mode=0o700)
         try:
             registry = {hid: {"kind": h.kind, "path": h.path}
                         for hid, h in self.store.manifest_handles().items()}
@@ -173,7 +195,7 @@ class _OrchestratedSandbox:
             ctx = _RunContext(
                 script_rel=str(script.relative_to(self.root)), argv=argv, root=self.root,
                 run_dir=run_dir, config=self.config,
-                publish_enabled=self.publisher is not None,
+                publish_enabled=self.publisher is not None, spool_dir=spool_dir,
             )
             launched = self._launch(ctx)
 
@@ -190,6 +212,9 @@ class _OrchestratedSandbox:
             workspace.verify_layout(self.root)
 
             result, emit_error = self._read_emit(run_dir, launched.exit_code)
+            new_handles, ingest_error = self._ingest_new_handles(run_dir)
+            # After the script's own handles: it may have picked the id that comes next.
+            new_handles += self._save_output(launched)
 
             # Ergonomic fallback: if the script neither emitted nor ended in an expression but
             # printed something, surface that so a model that just print()s an answer still gets one.
@@ -197,7 +222,6 @@ class _OrchestratedSandbox:
                     and launched.stdout.strip()):
                 result = launched.stdout.strip()
 
-            new_handles, ingest_error = self._ingest_new_handles(run_dir)
             published, publish_error = self._process_publications(run_dir, launched.exit_code)
             code = launched.exit_code
             base_error = (launched.stderr.strip() or None) if code != 0 else None
@@ -212,6 +236,36 @@ class _OrchestratedSandbox:
                               published=published)
         finally:
             shutil.rmtree(run_dir, ignore_errors=True)   # rmtree never follows a link
+            shutil.rmtree(spool_dir, ignore_errors=True)
+
+    def _save_output(self, launched: _LaunchResult) -> list[str]:
+        """Turn each stream too long to return whole into a handle, and end its text with a line
+        that says so. Returns the new ids. Never raises: the text stands without the handle.
+
+        The line is not counted in ``max_output_bytes``, like the omitted-bytes marker: that
+        limit is on what the script printed, and both are short. A script can print such a line
+        itself. That gains it nothing: the real one always comes last, ``new_handles`` lists
+        only real ids, and a false id at most names a handle the model can open anyway.
+        """
+        ids: list[str] = []
+        for name in ("stdout", "stderr"):
+            spool: Path | None = getattr(launched, f"{name}_spool")
+            if spool is None and name not in launched.spool_failed:
+                continue
+            line = f"[sheath: the full {name} could not be saved]"
+            if spool is not None:
+                cut = name in launched.spool_cut
+                try:
+                    handle = self.store.adopt_output(spool, f"run_python:{name}", cut=cut)
+                except Exception as e:  # noqa: BLE001 - e.g. a full disk; the run still counts
+                    _log.warning("the full %s of a script could not be saved: %s", name, e)
+                else:
+                    ids.append(handle.id)
+                    what = f"first {handle.bytes} bytes of {name}" if cut else f"full {name}"
+                    line = f"[sheath: {what} saved as {handle.id}]"
+            text = getattr(launched, name)
+            setattr(launched, name, text + ("" if text.endswith("\n") else "\n") + line)
+        return ids
 
     def _read_emit(self, run_dir: Path, exit_code: int) -> tuple[Any | None, str | None]:
         """Parse the child's emit payload; return (result, error). Everything about the file
@@ -388,11 +442,12 @@ class LocalSubprocessSandbox(_OrchestratedSandbox):
             env["SHEATH_PUBLISH_ENABLED"] = "1"
         run = run_bounded([sys.executable, str(_RUNNER), str(script_abs), *ctx.argv],
                           cwd=ctx.root, env=env, timeout=ctx.config.timeout_s,
-                          cap=ctx.config.max_output_bytes, preexec_fn=self._limits())
+                          cap=ctx.config.max_output_bytes, preexec_fn=self._limits(),
+                          spool_dir=ctx.spool_dir, spool_cap=self.limits.max_spool_bytes)
         if run.timed_out:
             return _LaunchResult(run.stdout, run.stderr + "\nsheath: killed (timeout)",
-                                 -1, killed_by="timeout")
-        return _LaunchResult(run.stdout, run.stderr, run.returncode)
+                                 -1, killed_by="timeout", **_spooled(run))
+        return _LaunchResult(run.stdout, run.stderr, run.returncode, **_spooled(run))
 
     def _limits(self):
         cfg = self.config

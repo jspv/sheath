@@ -682,6 +682,36 @@ class HandleStore:
             self._commit(handle, previous=None, created=True)
             return handle
 
+    def adopt_output(self, src: Path, source: str, *, cut: bool = False) -> Handle:
+        """Move a text file this process wrote (a script's full output) into ``handles/`` and
+        register it under the next automatic id. ``cut`` says it holds only the start of the
+        output. If this raises, the file may be gone, but no handle or id was used."""
+        with self._lock:
+            if not stat.S_ISREG(os.lstat(src).st_mode):
+                raise ValueError("the output is not a regular file")
+            counter = self._counter
+            try:
+                hid = self._new_id()
+                while os.path.lexists(self.dir / f"{hid}.txt"):   # a file without a record
+                    hid = self._new_id()
+                rel = f"handles/{hid}.txt"
+                dst = self.root / rel
+                os.rename(src, dst)
+                try:
+                    os.chmod(dst, 0o644)
+                    handle = Handle(id=hid, kind="text", path=rel, source=source,
+                                    **self._describe("text", dst))
+                    if cut:
+                        handle.note = f"only the first {handle.bytes} bytes of the output"
+                    self._commit(handle, previous=None)
+                except BaseException:
+                    dst.unlink(missing_ok=True)
+                    raise
+            except BaseException:
+                self._counter = counter
+                raise
+            return handle
+
     def put_input(self, *, path: str, source: str, input_id: str,
                   size: int | None = None, preview: str | None = None,
                   content_type: str | None = None, description: str | None = None,

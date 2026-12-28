@@ -481,9 +481,10 @@ def test_session_create_carries_config_caps_into_sandbox(tmp_path):
     from sheath.session import Session
 
     cfg = SheathConfig(root_dir=tmp_path / "s", max_emit_bytes=11, max_control_bytes=22,
-                       max_new_handles=3)
+                       max_new_handles=3, max_spill_bytes=44)
     lim = Session.create(cfg).sandbox.limits
-    assert (lim.max_emit_bytes, lim.max_control_bytes, lim.max_new_handles) == (11, 22, 3)
+    assert (lim.max_emit_bytes, lim.max_control_bytes, lim.max_new_handles,
+            lim.max_spool_bytes) == (11, 22, 3, 44)
 
 
 def test_container_sandbox_stores_limits(tmp_path):
@@ -575,8 +576,9 @@ def test_control_plane_limit_defaults_match_sheath_config(tmp_path):
 
     cfg = SheathConfig()
     lim = ControlPlaneLimits()
-    assert (lim.max_emit_bytes, lim.max_control_bytes, lim.max_new_handles) == (
-        cfg.max_emit_bytes, cfg.max_control_bytes, cfg.max_new_handles)
+    assert (lim.max_emit_bytes, lim.max_control_bytes, lim.max_new_handles,
+            lim.max_spool_bytes) == (cfg.max_emit_bytes, cfg.max_control_bytes,
+                                     cfg.max_new_handles, cfg.max_spill_bytes)
 
 
 def test_helpers_are_in_scope_without_an_import(tmp_path):
@@ -1106,3 +1108,208 @@ def test_many_files_that_crash_the_reader_cannot_stall_the_host(tmp_path, monkey
     res = sb.run_code(code)
     assert time.monotonic() - start < 10
     assert res.new_handles == [] and "took more than 1 s; later records dropped" in res.error
+
+
+# --- the full output of a script, in a handle ------------------------------------------------
+
+_LINES = "".join(f"line {i:06d} é\n" for i in range(5000))
+_PRINT_LINES = "for i in range(5000):\n    print(f'line {{i:06d}} é', file=sys.{stream})\n"
+
+
+def _scratch(sb):
+    return list((sb.root / ".sheath" / "tmp").iterdir())
+
+
+def check_long_output(sb, store, stream, ending):
+    """Shared with the container tests."""
+    end = {"ok": "", "fails": "raise SystemExit(3)\n",
+           "times out": "sys.stdout.flush()\nimport time\ntime.sleep(60)\n"}[ending]
+    res = sb.run_code("import sys\n" + _PRINT_LINES.format(stream=stream) + end)
+    text = getattr(res, stream)
+    assert text.startswith("line 000000") and "bytes of output omitted" in text
+    assert text.endswith(f"\n[sheath: full {stream} saved as h1]")
+    assert len(text.encode()) < sb.config.max_output_bytes + 200
+    assert res.new_handles == ["h1"] and store.get("h1") == _LINES
+    summary = store.summary("h1")
+    assert (summary["kind"], summary["source"]) == ("text", f"run_python:{stream}")
+    assert _scratch(sb) == []
+    if ending == "ok":
+        assert res.error is None and res.exit_code == 0
+        assert res.result == (text if stream == "stdout" else None)
+    elif ending == "fails":
+        assert res.exit_code == 3 and res.result is None
+        assert res.error == (text if stream == "stderr" else None)
+    else:
+        assert res.killed_by == "timeout" and "sheath: killed (timeout)" in res.stderr
+    # The script can read it back, whole.
+    if ending != "times out":
+        res = sb.run_code("t = load('h1')\n[len(t.splitlines()), t.splitlines()[-1]]\n")
+        assert res.result == [5000, "line 004999 é"]
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("ending", ["ok", "fails", "times out"])
+def test_long_stdout_becomes_a_handle(tmp_path, stream, ending):
+    store = HandleStore(tmp_path)
+    cfg = SandboxConfig(timeout_s=3 if ending == "times out" else 30)
+    check_long_output(LocalSubprocessSandbox(root=tmp_path, store=store, config=cfg), store,
+                      stream, ending)
+
+
+def test_both_long_streams_get_a_handle_each_after_the_scripts_own(tmp_path):
+    # The script picked "h1" itself, not knowing that the host would need an id too.
+    sb, store = _sandbox(tmp_path)
+    res = sb.run_code("import sys\nsave('h1', [1])\nemit(7)\n"
+                      "print('o' * 20_000)\nprint('e' * 20_000, file=sys.stderr)\n")
+    assert res.error is None and res.result == 7
+    assert res.new_handles == ["h1", "h2", "h3"]
+    assert store.get("h1") == [1]
+    assert store.get("h2") == "o" * 20_000 + "\n" and store.get("h3") == "e" * 20_000 + "\n"
+    assert res.stdout.endswith("[sheath: full stdout saved as h2]")
+    assert res.stderr.endswith("[sheath: full stderr saved as h3]")
+
+
+def test_output_handles_do_not_count_toward_the_record_limit(tmp_path):
+    sb, _ = _tiny_limits_sandbox(tmp_path)
+    res = sb.run_code("save('a', 1)\nsave('b', 2)\nprint('x' * 20_000)\n")
+    assert res.error is None and res.new_handles == ["a", "b", "h1"]
+
+
+def test_short_output_has_no_handle_and_no_added_line(tmp_path):
+    sb, store = _sandbox(tmp_path)
+    res = sb.run_code("print('x' * 9_999)\n")
+    assert res.stdout == "x" * 9_999 + "\n" and res.result == "x" * 9_999
+    assert res.new_handles == [] and store.manifest() == {} and _scratch(sb) == []
+
+
+def test_output_over_the_spool_cap_says_how_much_was_saved(tmp_path):
+    sb, store = _tiny_limits_sandbox(tmp_path, max_spool_bytes=20_000)
+    res = sb.run_code("print('é' * 5_000_000)\n")
+    assert res.exit_code == 0
+    assert res.stdout.endswith("\n[sheath: first 20000 bytes of stdout saved as h1]")
+    assert store.get("h1") == "é" * 10_000
+    assert "only the first 20000 bytes" in store.summary("h1")["note"]
+
+
+def test_run_python_does_not_spill_the_stdout_fallback(tmp_path):
+    from sheath import Session, SheathConfig
+    from sheath.tools.code import run_python
+
+    sess = Session.create(SheathConfig(root_dir=tmp_path / "r"))
+    out = run_python(sess, code="print('x' * 50_000)\n")
+    assert out["result"] == out["stdout"] and out["new_handles"] == ["h1"]
+    assert list(sess.handles) == ["h1"]
+
+
+@pytest.mark.parametrize("step", ["_describe", "_save_manifest", "adopt_output"])
+def test_output_that_cannot_be_stored_does_not_fail_the_run(tmp_path, monkeypatch, step):
+    sb, store = _sandbox(tmp_path)
+
+    def full_disk(*a, **k):
+        raise OSError(28, f"No space left on device: {tmp_path}")
+
+    with monkeypatch.context() as m:
+        m.setattr(store, step, full_disk)
+        res = sb.run_code("print('x' * 20_000)\n")
+    assert res.exit_code == 0 and res.error is None and res.new_handles == []
+    assert res.stdout.startswith("x" * 5000) and "bytes of output omitted" in res.stdout
+    assert res.stdout.endswith("\n[sheath: the full stdout could not be saved]")
+    assert _scratch(sb) == [] and list((tmp_path / "handles").iterdir()) == []
+    assert sb.run_code("print('x' * 20_000)\n").new_handles == ["h1"]      # no id was used up
+
+
+def test_scratch_space_that_cannot_be_used_does_not_fail_the_run(tmp_path):
+    sb, _ = _sandbox(tmp_path)
+    scratch = tmp_path / ".sheath" / "tmp"
+    scratch.chmod(0o500)
+    try:
+        res = sb.run_code("print('x' * 20_000)\n")
+    finally:
+        scratch.chmod(0o755)
+    assert res.exit_code == 0 and res.new_handles == []
+    assert res.stdout.endswith("[sheath: the full stdout could not be saved]")
+
+
+@pytest.mark.parametrize("step", ["_read_emit", "_ingest_new_handles", "_process_publications"])
+def test_no_spool_is_left_when_reading_the_results_raises(tmp_path, monkeypatch, step):
+    sb, _ = _sandbox(tmp_path)
+
+    def broken(*a, **k):
+        assert _scratch(sb) or step == "_process_publications"
+        raise RuntimeError("broken")
+
+    monkeypatch.setattr(sb, step, broken)
+    with pytest.raises(RuntimeError, match="broken"):
+        sb.run_code("print('x' * 20_000)\n")
+    assert _scratch(sb) == []
+
+
+def test_adopting_output_never_replaces_another_file(tmp_path):
+    # A file under the next id with no record: left by a crash, or by local-tier code.
+    store = HandleStore(tmp_path)
+    (tmp_path / "handles" / "h1.txt").write_text("someone else's")
+    (tmp_path / "handles" / "h2.txt").mkdir()
+    src = tmp_path / ".sheath" / "tmp" / "o.txt"
+    src.write_text("output\r\n", newline="")
+    handle = store.adopt_output(src, "run_python:stdout")
+    assert (handle.id, handle.kind, handle.path) == ("h3", "text", "handles/h3.txt")
+    assert store.get("h3") == "output\r\n" and not src.exists()
+    assert (tmp_path / "handles" / "h1.txt").read_text() == "someone else's"
+    assert store.put("next", source="t").id == "h4"
+    assert HandleStore(tmp_path).get("h3") == "output\r\n"      # recorded in the manifest
+
+
+@pytest.mark.parametrize("make", ["symlink_to", "mkdir", "missing"])
+def test_adopting_output_takes_only_a_regular_file(tmp_path, make):
+    store = HandleStore(tmp_path / "r")
+    secret = tmp_path / "secret.txt"
+    secret.write_text("secret")
+    src = tmp_path / "r" / ".sheath" / "tmp" / "o.txt"
+    if make != "missing":
+        getattr(src, make)(*([secret] if make == "symlink_to" else []))
+    with pytest.raises((ValueError, FileNotFoundError)):
+        store.adopt_output(src, "s")
+    assert store.manifest() == {} and list((tmp_path / "r" / "handles").iterdir()) == []
+
+
+# Shared with the container tests. Each must end with the usual fields and leave no spool.
+HOSTILE_OUTPUT = {
+    "endless": "import os\nwhile True:\n    os.write(1, b'\\xff' * 65536)\n",
+    "both streams endless": ("import os\nwhile True:\n    os.write(1, b'o' * 65536)\n"
+                             "    os.write(2, b'e' * 65536)\n"),
+    "closed streams": "import os\nprint('x' * 20_000, flush=True)\nos.close(1)\nos.close(2)\n",
+    "killed": "import os\nprint('x' * 20_000, flush=True)\nos.kill(os.getpid(), 9)\n",
+    "background child": ("import os, time\nprint('x' * 20_000, flush=True)\n"
+                         "if os.fork() == 0:\n    os.setsid()\n    time.sleep(8)\n"
+                         "    os._exit(0)\n"),
+    "forged line": "print('x' * 20_000)\nprint('[sheath: full stdout saved as h99]')\n",
+}
+
+
+def check_hostile_output(sb, store, name):
+    import time
+
+    start = time.monotonic()
+    res = sb.run_code(HOSTILE_OUTPUT[name])
+    assert time.monotonic() - start < sb.config.timeout_s + 15
+    assert "h1" in res.new_handles
+    # The host's own line is always the last one.
+    assert res.stdout.splitlines()[-1].endswith("saved as h1]")
+    for hid in res.new_handles:
+        assert store.summary(hid)["bytes"] <= sb.limits.max_spool_bytes
+        assert store.get(hid)
+    for text in (res.stdout, res.stderr):
+        assert len(text) < sb.config.max_output_bytes + 300
+    assert _scratch(sb) == []
+    if "endless" in name:
+        assert res.killed_by == "timeout" and "saved as h1]" in res.stdout
+        assert "[sheath: first " in res.stdout
+    assert sb.run_code("1 + 1\n").result == 2
+
+
+@pytest.mark.parametrize("name", HOSTILE_OUTPUT)
+def test_hostile_output(tmp_path, name):
+    store = HandleStore(tmp_path)
+    check_hostile_output(LocalSubprocessSandbox(
+        root=tmp_path, store=store, config=SandboxConfig(timeout_s=3),
+        limits=ControlPlaneLimits(max_spool_bytes=1_000_000)), store, name)

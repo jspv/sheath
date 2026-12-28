@@ -195,7 +195,8 @@ class Session:
             store = HandleStore(root)
             limits = ControlPlaneLimits(max_emit_bytes=config.max_emit_bytes,
                                         max_control_bytes=config.max_control_bytes,
-                                        max_new_handles=config.max_new_handles)
+                                        max_new_handles=config.max_new_handles,
+                                        max_spool_bytes=config.max_spill_bytes)
             sandbox = _build_sandbox(root, store, config.sandbox, limits)
         except BaseException:
             if not pre_existing:
