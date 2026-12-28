@@ -583,3 +583,109 @@ def test_search_checks_each_file_once_and_leaves_intact_files_alone(tmp_path, ba
     assert [e["line"] for e in out] == [1, 2, 3]
     assert out[1]["before"] == ["needle one"] and out[1]["file"] == h.path
     assert len(calls) == 1
+
+
+# -- a hit whose file cannot be checked is withheld ------------------------------------
+
+_UNCHECKED = "could not be checked"
+_RAW_NAME = os.fsdecode(b"a\xff.txt")    # not valid UTF-8
+_SHOWN_NAME = "a\ufffd.txt"
+
+
+def _report_undecodable(monkeypatch, backend, real_name=None):
+    """Have the backend report ``aX.txt`` under a name that is not UTF-8, as it would on a
+    filesystem that allows one (this one may not). With ``real_name``, opening that name
+    opens ``aX.txt``; without it the name cannot be opened."""
+    if backend == "rg":
+        raw = search_module._rg_bytes
+        monkeypatch.setattr(search_module, "_rg_bytes",
+                            lambda obj: raw(obj).replace(b"aX.txt", b"a\xff.txt"))
+    else:
+        scan = search_module._search_python
+
+        def renamed(*args, **kwargs):
+            out = scan(*args, **kwargs)
+            for entry in out:
+                if entry["file"] == "aX.txt":
+                    entry["file"] = _RAW_NAME
+            return out
+
+        monkeypatch.setattr(search_module, "_search_python", renamed)
+    if real_name:
+        from sheath import handles
+
+        for module in (handles, search_module):
+            resolve = module.safe_path
+            monkeypatch.setattr(module, "safe_path", lambda root, path, resolve=resolve:
+                                resolve(root, str(path).replace(_RAW_NAME, real_name)))
+
+
+@pytest.mark.parametrize("output", ["hits", "files", "count"])
+def test_search_withholds_an_altered_handle_behind_a_blank_name(tmp_path, backend, output):
+    sess, h = _handle_session(tmp_path)
+    _tamper(sess, h)
+    os.link(sess.root / h.path, sess.root / " ")
+    out = search(sess, "needle", output=output)
+    assert {"file": " ", "error": _CHANGED} in out
+    assert "forged" not in str(out)
+    assert {e["file"] for e in out if "error" not in e} == {"notes.txt"}
+
+
+def test_search_withholds_an_altered_handle_behind_an_undecodable_name(tmp_path, backend,
+                                                                       monkeypatch):
+    sess, h = _handle_session(tmp_path)
+    _tamper(sess, h)
+    os.link(sess.root / h.path, sess.root / "aX.txt")
+    _report_undecodable(monkeypatch, backend, real_name="aX.txt")
+    out = search(sess, "needle")
+    assert {"file": _SHOWN_NAME, "error": _CHANGED} in out
+    assert "forged" not in str(out)
+
+
+@pytest.mark.parametrize("output", ["hits", "files", "count"])
+def test_search_withholds_a_file_it_cannot_open(tmp_path, backend, monkeypatch, output):
+    sess, h = _handle_session(tmp_path)
+    _tamper(sess, h)
+    os.link(sess.root / h.path, sess.root / "aX.txt")
+    _report_undecodable(monkeypatch, backend)
+    out = search(sess, "needle", output=output)
+    assert {"file": _SHOWN_NAME, "error": _UNCHECKED} in out
+    assert "forged" not in str(out)
+
+
+@pytest.mark.parametrize("instead", ["nothing", "directory"])
+def test_search_withholds_a_file_gone_before_its_check(tmp_path, backend, monkeypatch, instead):
+    sess, h = _handle_session(tmp_path)
+    _tamper(sess, h)
+    os.link(sess.root / h.path, sess.root / "alias.txt")
+    real = search_module._withhold_altered
+
+    def remove_first(*args):
+        (sess.root / "alias.txt").unlink()
+        if instead == "directory":
+            (sess.root / "alias.txt").mkdir()
+        return real(*args)
+
+    monkeypatch.setattr(search_module, "_withhold_altered", remove_first)
+    out = search(sess, "needle", context=1)
+    assert {"file": "alias.txt", "error": _UNCHECKED} in out
+    assert "forged" not in str(out)
+
+
+def test_search_keeps_the_hits_of_an_ordinary_file_with_a_blank_name(tmp_path, backend):
+    sess = _session(tmp_path)
+    (sess.root / " ").write_text("before\nneedle\n", encoding="utf-8")
+    assert search(sess, "needle", context=1) == [
+        {"file": " ", "line": 2, "col": 0, "text": "needle", "before": ["before"], "after": []}]
+    assert search(sess, "needle", output="count") == [{"file": " ", "count": 1}]
+
+
+def test_search_keeps_the_hits_of_an_ordinary_file_with_an_undecodable_name(tmp_path, backend,
+                                                                            monkeypatch):
+    sess = _session(tmp_path)
+    (sess.root / "aX.txt").write_text("before\nneedle\n", encoding="utf-8")
+    _report_undecodable(monkeypatch, backend, real_name="aX.txt")
+    assert search(sess, "needle", context=1) == [
+        {"file": _SHOWN_NAME, "line": 2, "col": 0, "text": "needle", "before": ["before"],
+         "after": []}]
+    assert search(sess, "needle", output="files") == [{"file": _SHOWN_NAME}]

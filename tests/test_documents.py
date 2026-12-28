@@ -450,10 +450,10 @@ def test_read_document_converts_an_intact_handle(tmp_path):
     assert seen
 
 
-def test_read_document_refuses_a_handle_altered_while_it_is_copied(tmp_path, monkeypatch):
+def test_read_document_refuses_a_handle_altered_after_it_is_opened(tmp_path, monkeypatch):
     sess = _session(tmp_path)
     h = _stored(sess, tamper=False)
-    real = docmod._scratch_file   # called between the check and the copy
+    real = docmod._scratch_file   # runs before the copy; the check comes after the copy
 
     def tamper_then_make(*args):
         (sess.root / h.path).write_text("alpha forged!!\n", encoding="utf-8")

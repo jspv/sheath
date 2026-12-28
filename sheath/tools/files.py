@@ -12,6 +12,8 @@ import os
 import re
 import secrets
 import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from .. import status, workspace
@@ -46,6 +48,15 @@ def _open_checked(target, flags: int, shown: str) -> int:
         os.close(fd)
         raise ValueError(f"not a regular file: {shown!r}")
     return fd
+
+
+@contextmanager
+def _refusing_altered() -> Iterator[None]:
+    """Turn the refusal of an altered handle file into the ``ValueError`` a tool reports."""
+    try:
+        yield
+    except HandleTamperedError as e:
+        raise ValueError(str(e)) from e
 
 
 def _sha(data: bytes) -> bytes:
@@ -118,10 +129,8 @@ def read_file(session: Session, path: str, start_line: int = 1, limit: int = _DE
         fd = _open_checked(target, os.O_RDONLY, path)
         try:
             rel = target.relative_to(session.root).as_posix()
-            try:   # a script may have altered a stored result; checked on the fd read below
-                session.store.verify_file(rel, fd=fd)
-            except HandleTamperedError as e:
-                raise ValueError(str(e)) from e
+            with _refusing_altered():   # a script may have altered a stored result
+                session.store.verify_file(rel, fd=fd)   # the descriptor read below
             if b"\0" in os.read(fd, _BINARY_PROBE_BYTES):
                 raise ValueError(f"{path!r} is a binary file; open it inside run_python "
                                  "instead of reading it as text")
@@ -295,10 +304,8 @@ def edit_file(session: Session, path: str, old: str, new: str,
                 raise ValueError(f"{path!r} is {st.st_size} bytes; edit_file handles files up "
                                  f"to {_MAX_EDIT_BYTES} bytes -- use run_python for larger ones")
             # The reply quotes the file, and a hard link to a handle's file is not protected.
-            try:
+            with _refusing_altered():
                 session.store.verify_file(rel, fd=fd)
-            except HandleTamperedError as e:
-                raise ValueError(str(e)) from e
             data = b""
             while chunk := os.read(fd, 1 << 20):
                 data += chunk

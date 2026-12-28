@@ -82,7 +82,8 @@ def build_tools(session: Session) -> list:
         file/line/col/text hits (`line` is 1-based); with `context` > 0 (max 10) each hit also
         carries `before` and `after` neighbouring lines. output="files" returns just the
         matching files and output="count" each file's matching-line count; `max_matches`
-        then caps the number of files."""
+        then caps the number of files. A file that was altered or could not be checked is
+        listed with an "error" instead of its matches."""
         return _search(session, pattern, path, glob, ignore_case, max_matches, context,
                        output)
 

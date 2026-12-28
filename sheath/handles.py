@@ -150,6 +150,10 @@ class HandleTamperedError(RuntimeError):
         self.handle_id = handle_id
 
 
+class HandleUncheckedError(RuntimeError):
+    """Raised when a file named by path cannot be opened to see whether it is a handle's."""
+
+
 class HandleIdReuseError(ValueError):
     """Raised when adopting an id that already exists. Handles are immutable.
 
@@ -327,22 +331,26 @@ class HandleFileCheck:
         from as ``fd``, so that the file checked is the file read.
 
         Returns the signature of a handle file that passed, to compare if it is opened
-        again, and ``None`` for any other file, including one that cannot be opened.
+        again, and ``None`` for any other file. Without ``fd``, raises
+        ``HandleUncheckedError`` if there is no regular file at ``rel`` that can be read: a
+        caller that has already read it must not use what it read.
         """
         if fd is None:
-            try:
-                own = os.open(safe_path(self._root, rel), os.O_RDONLY | os.O_NONBLOCK)
-            except FileNotFoundError:
-                for handle in self._by_path.get(rel, ()):
-                    if handle.id in self._before:   # it was there when this was made
-                        raise HandleTamperedError(handle.id, handle.path) from None
-                return None
-            except (OSError, ValueError):
-                return None   # whoever reads it next reports why
-            try:
-                return self.check(rel, own)
-            finally:
-                os.close(own)
+            try:   # joined first: safe_path takes a blank name on its own for no name
+                own = os.open(safe_path(self._root, self._root / rel),
+                              os.O_RDONLY | os.O_NONBLOCK)
+                try:
+                    if not stat.S_ISREG(os.fstat(own).st_mode):
+                        raise HandleUncheckedError(f"{rel!r} is not a regular file")
+                    return self.check(rel, own)
+                finally:
+                    os.close(own)
+            except (OSError, ValueError) as e:
+                if isinstance(e, FileNotFoundError):
+                    for handle in self._by_path.get(rel, ()):
+                        if handle.id in self._before:   # it was there when this was made
+                            raise HandleTamperedError(handle.id, handle.path) from None
+                raise HandleUncheckedError(f"{rel!r} could not be opened: {e}") from e
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return None
@@ -976,8 +984,12 @@ class HandleStore:
     def verify_file(self, rel: str, *, fd: int | None = None) -> None:
         """Digest-check the file at ``rel``, a path relative to the root, if it belongs to a
         handle; do nothing for any other file. Raises ``HandleTamperedError``. With ``fd``,
-        the open file is checked, so the caller reads what was checked."""
-        self.file_check().check(rel, fd)
+        the open file is checked, so the caller reads what was checked. A file that is missing
+        or cannot be read passes: whoever reads it next reports why."""
+        try:
+            self.file_check().check(rel, fd)
+        except HandleUncheckedError:
+            pass
 
     def get(self, handle_id: str) -> Any:
         """The stored value. A dataframe is first loaded by a separate process, since sandboxed

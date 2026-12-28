@@ -16,7 +16,8 @@ import threading
 from pathlib import Path
 
 from .. import workspace
-from ..handles import HandleFileCheck, HandleTamperedError, file_signature
+from ..handles import (HandleFileCheck, HandleTamperedError, HandleUncheckedError,
+                       file_signature)
 from ..paths import safe_path
 from ..procio import run_bounded
 from ..session import Session
@@ -34,6 +35,7 @@ _SNIPPET_WIDTH = 240  # cap each hit's text so a single huge line can't flood co
 _MAX_CONTEXT = 10     # neighbouring lines per side a hit may carry
 _OUTPUTS = ("hits", "files", "count")
 _CHANGED = "changed on disk after it was created"
+_UNCHECKED = "could not be checked"
 _STATE_DIR = ".sheath"  # the root's harness state: never searched, as list_files never lists it
 
 
@@ -94,7 +96,8 @@ def search(session: Session, pattern: str, path: str = ".", glob: str | None = N
     files over 50 MiB are skipped.
 
     A handle's file altered after the handle was created yields only ``{"file", "error"}``,
-    listed first.
+    as does a file with matches that could not then be checked; these are listed first. A
+    name that is not valid UTF-8 is shown with replacement characters.
     """
     if output not in _OUTPUTS:
         raise ValueError(f"output must be one of {', '.join(map(repr, _OUTPUTS))}")
@@ -122,12 +125,15 @@ def search(session: Session, pattern: str, path: str = ".", glob: str | None = N
         hits, checked = _withhold_altered(hits, check)
         if context:
             _add_context(session.root, hits, context, checked)
+        for hit in hits:   # until here "file" is the name as the filesystem has it
+            hit["file"] = os.fsencode(hit["file"]).decode("utf-8", errors="replace")
         return _fit(hits)
 
 
 def _withhold_altered(hits: list[dict], check: HandleFileCheck) -> tuple[list[dict], dict]:
-    """Replace everything found in an altered handle file with one error entry, ahead of the
-    other results. Also returns the signatures of the handle files that passed."""
+    """Replace everything found in an altered handle file, or in a file that cannot be
+    checked, with one error entry, ahead of the other results. Also returns the signatures of
+    the handle files that passed."""
     seen: dict = {}   # file -> what the check returned, or False if refused
     errors: list[dict] = []
     kept: list[dict] = []
@@ -136,9 +142,10 @@ def _withhold_altered(hits: list[dict], check: HandleFileCheck) -> tuple[list[di
         if rel not in seen:
             try:
                 seen[rel] = check.check(rel)
-            except HandleTamperedError:
+            except (HandleTamperedError, HandleUncheckedError) as e:
                 seen[rel] = False
-                errors.append({"file": rel, "error": _CHANGED})
+                changed = isinstance(e, HandleTamperedError)
+                errors.append({"file": rel, "error": _CHANGED if changed else _UNCHECKED})
         if seen[rel] is not False:
             kept.append(hit)
     return errors + kept, {rel: signature for rel, signature in seen.items() if signature}
@@ -162,7 +169,7 @@ def _add_context(root: Path, hits: list[dict], context: int, checked: dict) -> N
         need = {n for h in file_hits for n in range(h["line"] - context, h["line"] + context + 1)}
         last = max(need)
         try:
-            fd = os.open(safe_path(root, rel), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = os.open(safe_path(root, root / rel), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except (OSError, ValueError):
             continue
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -220,7 +227,7 @@ def _search_rg(rg: str, root: Path, base: Path, pattern: str, glob: str | None,
                 if evt.get("type") != "match":
                     continue
                 data = evt["data"]
-                abs_path = Path(_rg_bytes(data["path"]).decode("utf-8", errors="replace"))
+                abs_path = Path(os.fsdecode(_rg_bytes(data["path"])))   # the real name
                 rel = (abs_path.relative_to(root).as_posix() if abs_path.is_absolute()
                        else abs_path.as_posix())
                 if output != "hits":

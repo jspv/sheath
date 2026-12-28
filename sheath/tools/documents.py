@@ -26,12 +26,11 @@ import httpx
 
 from .. import workspace
 from ..egress import BlockedAddressError, guarded_fetch
-from ..handles import HandleTamperedError
 from ..paths import PathEscapesRootError, safe_path
 from ..sandbox import SandboxQuarantinedError
 from ..session import Session
 from ..status import report_progress
-from .files import _open_checked
+from .files import _open_checked, _refusing_altered
 
 _USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -131,10 +130,8 @@ def _snapshot(session: Session, source: str) -> Path:
                         if copied > limit:
                             raise ValueError(f"document too large (more than {limit} bytes)")
                         out.write(chunk)
-                try:   # after the copy: what was copied is what passes
+                with _refusing_altered():   # after the copy: what was copied is what passes
                     check.check(target.relative_to(session.root).as_posix(), src.fileno())
-                except HandleTamperedError as e:
-                    raise ValueError(str(e)) from e
             except BaseException:
                 dest.unlink(missing_ok=True)
                 raise
