@@ -352,3 +352,16 @@ def test_script_cannot_change_the_copy_of_its_output(croot):
     assert res.error is None, res.error
     assert res.result == ["denied"] * 4
     assert store.get("h1") == "x" * 20_000 + "\n"
+
+
+def test_sandboxes_can_start_at_the_same_time(croot):
+    from concurrent.futures import ThreadPoolExecutor
+
+    boxes = [_container(croot / str(i))[0] for i in range(4)]
+
+    def run(sb):
+        return [sb.run_code("from sheath_sandbox import emit\nemit(1)\n") for _ in range(5)]
+
+    with ThreadPoolExecutor(len(boxes)) as pool:
+        results = [r for rs in pool.map(run, boxes) for r in rs]
+    assert [r.error for r in results] == [None] * 20

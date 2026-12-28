@@ -7,6 +7,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import random
+import re
 import secrets
 import shlex
 import shutil
@@ -15,7 +17,7 @@ import sys
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable
+from typing import Callable, TypeVar
 
 from .config import SandboxConfig, SheathConfig
 
@@ -23,6 +25,32 @@ _RUNTIME_DIR = Path(__file__).resolve().parent / "runtime"
 _CONTAINERFILE = _RUNTIME_DIR / "Containerfile"
 _RM_TIMEOUT_S = 30.0
 _INSPECT_TIMEOUT_S = 10.0   # `image inspect` must never hang a check, even on a wedged daemon
+
+
+_T = TypeVar("_T")
+_START_RETRIES = 3
+# All of what podman prints when it could not make or start the container.
+_NOT_STARTED = re.compile(r'Error: (?:preparing container [0-9a-f]{64} for attach'
+                          r'|Post "[^"\n]*/containers/create"): [^\n]*\n?')
+
+
+def start_container(runtime: str, attempt: Callable[[str], _T],
+                    outcome: Callable[[_T], tuple[int, str, str]], *, prefix: str) -> _T:
+    """``attempt(name)``, again under a new name if podman could not start the container.
+
+    Rootless podman with ``--userns=keep-id`` often fails when two containers start at once (on
+    macOS, in most tries), before anything runs in either. ``outcome`` gives an attempt's exit
+    code, stdout and stderr. Unless they are podman's own words for that and nothing else, the
+    command may have run, and is not run again."""
+    for tries in range(_START_RETRIES + 1):
+        result = attempt(f"{prefix}{secrets.token_hex(8)}")
+        code, out, err = outcome(result)
+        if not (runtime == "podman" and code in (125, 126) and not out
+                and _NOT_STARTED.fullmatch(err)):
+            break
+        if tries < _START_RETRIES:
+            time.sleep(random.uniform(0, 0.25 * 2 ** tries))   # so that they do not meet again
+    return result
 
 
 class SandboxImageError(RuntimeError):
@@ -185,8 +213,7 @@ def ensure_layer(runtime: str, config: SandboxConfig, base: Path | None = None,
     tag = image_tag(config.preinstalled)
     ensure_image(runtime, tag, config, run,
                  timeout_s=_remaining(deadline, f"building sandbox image {tag}"))
-    name = f"sheath-layer-{secrets.token_hex(8)}"
-    cmd = [runtime, "run", "--rm", "--name", name]
+    cmd = []
     # See ContainerSandbox._build_run_argv: rootless podman maps the host user to container-root,
     # so the host-owned /layer bind mount is unwritable to the hardening --user. keep-id maps the
     # host uid through so --user owns the mount. (podman-only; docker rootless rejects it.)
@@ -195,17 +222,23 @@ def ensure_layer(runtime: str, config: SandboxConfig, base: Path | None = None,
     cmd += ["--user", f"{os.getuid()}:{os.getgid()}",
             "-v", f"{target}:/layer:rw", tag,
             "pip", "install", "--no-cache-dir", "--target", "/layer", *config.pip_packages]
-    try:
-        proc = run(cmd, capture_output=True, text=True,
-                   timeout=_remaining(deadline, f"provisioning pip_packages into {target}"))
-    except subprocess.TimeoutExpired as e:
-        try:   # killing the CLI does not stop the container; remove it by name
-            run([runtime, "rm", "-f", name], capture_output=True, timeout=_RM_TIMEOUT_S)
-        except (subprocess.TimeoutExpired, OSError):
-            pass
-        raise SandboxImageError(
-            f"provisioning pip_packages into {target} timed out after "
-            f"{config.build_timeout_s:.0f}s") from e
+
+    def install(name: str) -> subprocess.CompletedProcess:
+        try:
+            return run([runtime, "run", "--rm", "--name", name, *cmd], capture_output=True,
+                       text=True,
+                       timeout=_remaining(deadline, f"provisioning pip_packages into {target}"))
+        except subprocess.TimeoutExpired as e:
+            try:   # killing the CLI does not stop the container; remove it by name
+                run([runtime, "rm", "-f", name], capture_output=True, timeout=_RM_TIMEOUT_S)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+            raise SandboxImageError(
+                f"provisioning pip_packages into {target} timed out after "
+                f"{config.build_timeout_s:.0f}s") from e
+
+    proc = start_container(runtime, install, lambda p: (p.returncode, p.stdout, p.stderr),
+                           prefix="sheath-layer-")
     if proc.returncode != 0:
         raise SandboxImageError(f"failed to provision pip_packages into {target}:\n{proc.stderr}")
     sentinel.write_text("ok", encoding="utf-8")   # only after a successful install

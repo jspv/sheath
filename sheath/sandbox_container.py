@@ -17,13 +17,12 @@ read-only root filesystem, dropped capabilities, and memory/cpu/pid limits.
 from __future__ import annotations
 
 import os
-import secrets
 import subprocess
 from pathlib import Path
 
 from . import workspace
 from .config import SandboxConfig
-from .procio import run_bounded
+from .procio import BoundedRun, run_bounded
 from .sandbox import (
     _RUNTIME_DIR,
     ControlPlaneLimits,
@@ -116,16 +115,21 @@ class ContainerSandbox(_OrchestratedSandbox):
         return argv
 
     def _launch(self, ctx: _RunContext) -> _LaunchResult:
-        from .container_runtime import ensure_image, ensure_layer, image_tag
+        from .container_runtime import ensure_image, ensure_layer, image_tag, start_container
 
         tag = image_tag(self.config.preinstalled)
         ensure_image(self._runtime, tag, self.config)
         layer = ensure_layer(self._runtime, self.config) if self.config.pip_packages else None
-        name = f"sheath-{secrets.token_hex(8)}"
-        argv = self._build_run_argv(ctx, tag, layer, name=name)
-        run = run_bounded(argv, timeout=ctx.config.timeout_s,
-                          cap=ctx.config.max_output_bytes, spool_dir=ctx.spool_dir,
-                          spool_cap=self.limits.max_spool_bytes)
+
+        def attempt(name: str) -> tuple[str, BoundedRun]:
+            argv = self._build_run_argv(ctx, tag, layer, name=name)
+            return name, run_bounded(argv, timeout=ctx.config.timeout_s,
+                                     cap=ctx.config.max_output_bytes, spool_dir=ctx.spool_dir,
+                                     spool_cap=self.limits.max_spool_bytes)
+
+        name, run = start_container(
+            self._runtime, attempt, lambda r: (r[1].returncode, r[1].stdout, r[1].stderr),
+            prefix="sheath-")
         if run.timed_out:
             # Killing the runtime CLI does not stop the container: remove it by name. If that
             # fails the container may still be running in the bind-mounted root, so the run
