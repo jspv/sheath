@@ -66,8 +66,8 @@ transcript](README.md#session-transcript) in the README.
   `HandleStore.get()` of a dataframe takes longer, since the file is loaded twice, and raises a `ValueError` for a
   file that crashes the reader, needs over 4 GiB of memory or takes too long. `inspect_handle`
   reports such a file as an `error`. That process does not start, and a log warning says why, if
-  Python, sheath or pandas is installed inside `root_dir` (a project folder with its `.venv`, say),
-  where a script could change it: choose another `root_dir`.
+  Python, sheath or pandas is installed inside the workspace, where a script could change it
+  (possible only with `allow_importable_root`).
 - **Behavior change:** `max_new_handles` counts the records a script's run tried to add, refused
   ones included, and checking them stops after about 30 seconds.
 - **Behavior change:** a `sheath.lock` written before these changes reports drift: the new
@@ -85,6 +85,20 @@ transcript](README.md#session-transcript) in the README.
   the reasons.
 - **Fix:** a script that ended just after `load()` of a dataframe could hang until its time limit,
   through a pyarrow bug. A direct `pd.read_parquet(path)` still can; see the README.
+
+### Where workspaces are
+- **Breaking (security):** with `root_dir` set, a conversation's workspace is
+  `<root_dir>/.sheath/sessions/<id>` (was `<root_dir>/<id>`). A client that chose the id could
+  name a folder of yours in `root_dir`, which the model could then change and which was deleted
+  when the conversation closed, or a package that the host would import from there, outside the
+  sandbox. Opening an id whose kept workspace is at the old path raises a `ValueError` that says
+  where to move it.
+- **Breaking (security):** a one-shot run or `Session` whose `root_dir` holds code that the Python
+  program loads (a folder it imports from, its environment, its own package) raises
+  `sheath.workspace.UnsafeRootError`; the CLI exits 2. Use a folder of its own, or accept the risk
+  with `SheathConfig(allow_importable_root=True)`.
+- **Fix (security):** conversation ids that differ only in letter case shared one workspace on
+  filesystems that ignore case, such as the macOS default. The second is now refused.
 
 ### Planning, todos, verification and instruction overrides
 - **New:** `Behaviors(plan, todos, verify)`, all off by default, on `Session.create_agent`,

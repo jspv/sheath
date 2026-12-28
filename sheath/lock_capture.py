@@ -85,8 +85,8 @@ PROBE_MAX_TOKENS = 16
 
 # SheathConfig fields that are not limits: per-run or not locked, a table of their own, or
 # recorded as agent.*.
-_NOT_LIMITS = ("model", "root_dir", "cleanup", "sandbox", "fetch", "search", "documents",
-               "transcript")
+_NOT_LIMITS = ("model", "root_dir", "allow_importable_root", "cleanup", "sandbox", "fetch",
+               "search", "documents", "transcript")
 _MODEL_KEYS = ("provider", "base_url", "azure_endpoint", "api_version", "client_factory",
                "store")
 _URL_KEYS = ("base_url", "azure_endpoint")

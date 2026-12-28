@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 from contextlib import nullcontext
+import os
 import time
 import uuid
 from pathlib import Path
@@ -44,16 +45,36 @@ class InMemoryConversationStore:
 
 
 def _conv_root(config: Any, conv_id: str) -> Path:
-    """Isolated per-conversation root. Uses config.root_dir as a base, else ./.sheath/sessions.
+    """Isolated per-conversation root: ``.sheath/sessions/<id>`` in config.root_dir, else in the
+    current directory. Not ``<root_dir>/<id>``: an id could then name a folder of the host's, or
+    a package if the host imports from ``root_dir``. Nothing can be imported through ``.sheath``.
 
     ``conv_id`` may be untrusted (e.g. an AG-UI ``threadId``). It must name a *single* child of the
     base — a separator or ``..`` would let it nest under another conversation or escape the base
     entirely, and on close it would be ``rmtree``'d (see ``Conversation.aclose``). We reject
     separators up front and run the result through ``safe_path`` as a containment backstop.
     """
-    base = Path(config.root_dir) if config.root_dir else (Path.cwd() / ".sheath" / "sessions")
+    base = (Path(config.root_dir) if config.root_dir else Path.cwd()) / ".sheath" / "sessions"
     validate_segment(conv_id, what="conversation id")
     return safe_path(base, conv_id)
+
+
+def _new_conv_root(config: Any, conv_id: str) -> Path:
+    """``_conv_root`` for a conversation about to be created. Refuses an id whose files are where
+    older versions kept them, and one that another id already uses in different letter case."""
+    root = _conv_root(config, conv_id)
+    if root.exists():
+        # On a filesystem that ignores letter case, "ABC" would open the workspace of "abc".
+        if conv_id not in os.listdir(root.parent):
+            raise ValueError(f"conversation id {conv_id!r} differs only in letter case or accent "
+                             f"encoding from one that has a workspace")
+    elif config.root_dir:
+        old = Path(config.root_dir).resolve() / conv_id
+        if (old / "handles").is_dir() and (old / ".sheath").is_dir():
+            raise ValueError(
+                f"conversation {conv_id!r} has a workspace from an older version of sheath at "
+                f"{old}. Move it to {root} to go on with it, or delete it to start afresh")
+    return root
 
 
 class SessionManager:
@@ -132,7 +153,7 @@ class SessionManager:
                       keep: bool | None = None) -> Conversation:
         conv_id = session_id if session_id is not None else uuid.uuid4().hex
         config = dataclasses.replace(
-            self._sheath.config, root_dir=str(_conv_root(self._sheath.config, conv_id)))
+            self._sheath.config, root_dir=str(_new_conv_root(self._sheath.config, conv_id)))
         from .api import expand_tools
 
         check = self._sheath._lock_check

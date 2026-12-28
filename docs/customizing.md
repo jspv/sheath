@@ -111,7 +111,7 @@ prints the answer. `-v` prints live tool status to stderr. A run needs:
 It exits 0 on success. It exits 1 when the profile has errors, when building the agent fails
 (for example an MCP server's `{ env }` variable is unset; these print as `error:` lines, like
 `validate`'s), or when the run failed or [did not finish](../README.md#incomplete-runs-and-warnings). It exits 2 when no usable container runtime is
-found.
+found, or `--root` is a folder that sheath refuses (below).
 
 **The workspace is kept.** `sheath run`, like the bare `sheath "<task>"`, keeps the run's
 workspace and prints its path last, as `[session: ...]`. It holds every script, handle and file
@@ -124,7 +124,8 @@ directory you run from.
 **Giving the agent files.** `--root R` makes `R` the workspace, so files already in `R` are
 visible to the agent's file tools and to `run_python`. The workspace is writable by the agent,
 and sheath adds `handles/`, `.scripts/` and `.sheath/` to it, so point `--root` at a copy of your
-data, never at the original:
+data, never at the original. A folder that holds code sheath's Python loads (a project folder with
+its `.venv`, or a profile with its own `tools/`) is refused:
 
 ```bash
 mkdir work && cp q3-sales.csv work/
@@ -453,7 +454,7 @@ ocr = false
 ```
 
 `[limits]` takes every `SheathConfig` field except `model` (set in `[model]`), `root_dir` (set
-with `--root` or `root_dir=`), `cleanup`, `transcript` (set in `[agent]`) and the nested configs,
+with `--root` or `root_dir=`), `allow_importable_root`, `cleanup`, `transcript` (set in `[agent]`) and the nested configs,
 which have their own tables.
 `[search] api_key` is refused: set `TAVILY_API_KEY`. The sandbox defaults to the isolated
 container tier; `SHEATH_SANDBOX_BACKEND=local` in the environment still selects the local tier
@@ -1052,7 +1053,7 @@ FAIL top-region (23.2s)
 **The workspace is kept**, with every script, handle and file of the run, so you can see why a
 check failed. Without `--root`, each case's workspace is a fresh
 `./.sheath/sessions/test-<case>-XXXXXXXX` under the current directory; delete old ones with
-`rm -rf .sheath/sessions`.
+`rm -rf .sheath/sessions`. With `--root R` they are in `R/.sheath/sessions/`.
 
 **`--json`** is for a coding agent or CI. stdout holds exactly one JSON document, whatever
 happens; notices and error lines go to stderr. A run gives the report: `profile`,

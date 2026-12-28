@@ -115,8 +115,8 @@ def test_static_config_defaults_included(tmp_path):
     config = lock.config
     assert config["sandbox.network"] is False
     assert config["limits.max_output_tokens"] == 4096
-    nested = ("model", "root_dir", "cleanup", "sandbox", "fetch", "search", "documents",
-              "transcript")
+    nested = ("model", "root_dir", "allow_importable_root", "cleanup", "sandbox",
+              "fetch", "search", "documents", "transcript")
     expected = [f"limits.{n}" for n in _fields(SheathConfig) if n not in nested]
     expected += [f"sandbox.{n}" for n in _fields(SandboxConfig)]
     expected += [f"fetch.{n}" for n in _fields(FetchConfig)]

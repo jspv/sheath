@@ -536,7 +536,7 @@ def test_concurrent_conversations_do_not_mix(tmp_path):
 
     asyncio.run(run())
     for i in range(4):
-        lines = _lines(tmp_path / f"c{i}")
+        lines = _lines(tmp_path / ".sheath" / "sessions" / f"c{i}")
         assert [x["task"] for x in _only(lines, "turn_start")] == [f"question {i}"]
         assert len(_only(lines, "result")) == 1
 

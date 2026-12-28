@@ -317,7 +317,7 @@ def _agui_input(messages, **extra):
 def _transcript(root):
     import json
 
-    path = root / "t1" / ".sheath" / "transcript.jsonl"
+    path = root / ".sheath" / "sessions" / "t1" / ".sheath" / "transcript.jsonl"
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 

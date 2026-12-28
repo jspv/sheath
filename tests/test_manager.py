@@ -307,5 +307,5 @@ def test_a_conversation_gets_the_hosts_transcript_redactor(tmp_path):
         return answer
 
     assert asyncio.run(run()) == "Jane Doe"
-    raw = (tmp_path / "t1" / ".sheath" / "transcript.jsonl").read_text()
+    raw = (tmp_path / ".sheath" / "sessions" / "t1" / ".sheath" / "transcript.jsonl").read_text()
     assert "[name] Doe" in raw and "Jane" not in raw

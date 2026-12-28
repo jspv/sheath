@@ -1,7 +1,7 @@
 """A conversation's workspace can outlive the conversation (issue #7).
 
 For agents whose workspace is the audit trail, closing, ``aclose_sessions`` and idle expiry
-must release the session but leave ``<root>/<id>`` for a reaper or the host.
+must release the session but leave ``<root>/.sheath/sessions/<id>`` for a reaper or the host.
 """
 import asyncio
 
@@ -32,7 +32,7 @@ def _converse(h, conv_id="t", **aopen_kwargs):
 
 def test_with_the_option_set_closing_keeps_the_workspace(tmp_path):
     root = _converse(_sheath(tmp_path, keep_conversation_workspaces=True))
-    assert root == tmp_path / "base" / "t"
+    assert root == tmp_path / "base" / ".sheath" / "sessions" / "t"
     assert (root / "notes.txt").read_text() == "audit"
 
 
@@ -86,4 +86,4 @@ def test_agui_stream_follows_the_config(tmp_path):
         await h.aclose_sessions()
 
     asyncio.run(run())
-    assert (tmp_path / "base" / "t1" / "notes.txt").read_text() == "audit"
+    assert (tmp_path / "base" / ".sheath" / "sessions" / "t1" / "notes.txt").read_text() == "audit"

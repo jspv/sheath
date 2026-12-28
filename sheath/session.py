@@ -43,6 +43,7 @@ from .sandbox import (
 from .status import StatusBus, StatusEvent, bind_bus
 from .transcript import (Transcript, environment_secrets, record_agent, redact_values,
                          transcript_middleware)
+from .workspace import refuse_host_code
 
 if TYPE_CHECKING:
     from .delegation import Delegation
@@ -1040,7 +1041,8 @@ def _rewire_after_reloads(tool: Any, wire: Callable[[], None]) -> None:
 def _resolve_root(config: SheathConfig) -> tuple[Path, bool]:
     """Return ``(root, pre_existing)``, creating the root.
 
-    A pinned ``root_dir`` is used verbatim. Otherwise a fresh directory is created under
+    A pinned ``root_dir`` is used verbatim, unless it holds code the host loads
+    (``workspace.refuse_host_code``). Otherwise a fresh directory is created under
     ``./.sheath/runs/`` with ``mkdtemp``, which is atomic: two threads or processes can
     never be handed the same root. That base is deliberately not ``./.sheath/sessions/``,
     where conversation roots are named by a caller-supplied id.
@@ -1049,6 +1051,13 @@ def _resolve_root(config: SheathConfig) -> tuple[Path, bool]:
         root = Path(config.root_dir).resolve()
         pre_existing = root.exists()
         root.mkdir(parents=True, exist_ok=True)
+        if not config.allow_importable_root:
+            try:
+                refuse_host_code(root)
+            except BaseException:
+                if not pre_existing:
+                    root.rmdir()
+                raise
         return root, pre_existing
     base = Path.cwd() / ".sheath" / "runs"
     base.mkdir(parents=True, exist_ok=True)

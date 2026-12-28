@@ -1424,7 +1424,7 @@ def test_tool_result_pyarrow_cannot_follow_does_not_crash(tmp_path):
     _run_apart(tmp_path, """
 from sheath import Session, SheathConfig
 from sheath.spill import make_spill_parser
-session = Session.create(SheathConfig(root_dir=os.getcwd()))
+session = Session.create(SheathConfig(root_dir=os.getcwd(), allow_importable_root=True))
 (content,) = make_spill_parser(session, "tool")(pd.DataFrame({'a': one(cyclic())}))
 summary = json.loads(content.text)
 assert summary["kind"] == "json" and "circular" in summary["note"], summary

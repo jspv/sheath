@@ -190,7 +190,8 @@ ocr = true
 
 @pytest.mark.parametrize(("table", "cls", "excluded"), [
     ("limits", SheathConfig,
-     {"model", "root_dir", "cleanup", "sandbox", "fetch", "search", "documents", "transcript"}),
+     {"model", "root_dir", "allow_importable_root", "cleanup", "sandbox", "fetch", "search",
+      "documents", "transcript"}),
     ("sandbox", SandboxConfig, set()),
     ("fetch", FetchConfig, set()),
     ("search", SearchConfig, {"api_key"}),
@@ -202,7 +203,8 @@ def test_config_tables_follow_the_dataclasses(table, cls, excluded):
     assert set(PROFILE_TABLES[table].keys) == {f.name for f in fields(cls)} - excluded
 
 
-@pytest.mark.parametrize("key", ["model", "root_dir", "cleanup", "sandbox"])
+@pytest.mark.parametrize("key", ["model", "root_dir", "allow_importable_root", "cleanup",
+                                 "sandbox"])
 def test_excluded_limits_are_unknown(tmp_path, key):
     assert _on(_errors(tmp_path, _toml(extra=f"[limits]\n{key} = 1")), f"limits.{key}")
 
