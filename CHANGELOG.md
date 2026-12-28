@@ -123,6 +123,8 @@ transcript](README.md#session-transcript) in the README.
   starts, and that step is tried up to 3 more times. The script itself is started once.
 - **Fix:** `Sheath(...)` and profiles no longer wait for ever when `./.env` is a named pipe.
   Anything but a regular file is skipped, with a warning to use environment variables.
+- **Fix:** with pyarrow 27, storing a DataFrame with 50 or more lists inside each other failed. It
+  is stored as JSON.
 - **Fix:** `httpx` is capped below 1.0, which sheath cannot be imported with. Installing with
   pre-releases allowed picked it.
 

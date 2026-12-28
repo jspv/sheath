@@ -1105,25 +1105,26 @@ def test_wide_frame_is_saved_as_json_not_lost(tmp_path, last):
     assert store.get(hid)["data"][2][-1] == 119_999.0
 
 
-def test_many_files_that_crash_the_reader_cannot_stall_the_host(tmp_path, monkeypatch):
+def test_many_files_that_are_slow_to_check_cannot_stall_the_host(tmp_path, monkeypatch):
     import time
 
     from sheath import sandbox
 
     monkeypatch.setattr(sandbox, "_MAX_INGEST_S", 1.0)
-    sb, _ = _sandbox(tmp_path)
-    code = _forge(
-        "import pyarrow as pa, pyarrow.parquet as pq\n"
-        "t = pa.list_(pa.int32(), 2)\n"
-        "field = pa.field('a', t, metadata={'ARROW:extension:name': 'arrow.fixed_shape_tensor',\n"
-        "                                   'ARROW:extension:metadata': '[' * 200_000})\n"
-        "pq.write_table(pa.table([pa.array([[1, 2]], t)], schema=pa.schema([field])), run + '/a')\n"
-        "for i in range(2000):\n"
-        "    os.link(run + '/a', run + f'/f{i}')\n"
-        "    f.write(json.dumps({'id': f'x{i}', 'kind': 'dataframe', 'file': f'f{i}'}) + '\\n')\n")
+    sb, store = _sandbox(tmp_path)
+
+    def slow(*args, **kwargs):              # as for a file that crashes the reader process
+        time.sleep(0.2)
+        raise ValueError("crashed")
+
+    monkeypatch.setattr(store, "_describe", slow)
+    code = _forge("for i in range(2000):\n"
+                  "    open(run + f'/f{i}', 'w').close()\n"
+                  "    f.write(json.dumps({'id': f'x{i}', 'kind': 'dataframe', 'file': f'f{i}'})"
+                  " + '\\n')\n")
     start = time.monotonic()
     res = sb.run_code(code)
-    assert time.monotonic() - start < 30        # all of them would take minutes
+    assert time.monotonic() - start < 20        # all 256 of them would take 50 s
     assert res.new_handles == [] and "took more than 1 s; later records dropped" in res.error
 
 

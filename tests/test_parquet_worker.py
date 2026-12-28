@@ -225,7 +225,7 @@ _HOSTILE = {
     "period-depth": (lambda p: _pandas_type(p, "pandas.period", "[" * 300_000), {"get"}),
     "interval-subtype": (lambda p: _pandas_type(
         p, "pandas.interval", '{"subtype":"' + "1" * 20_000 + '","closed":"left"}', _INTERVAL,
-        {"left": 1, "right": 2}), {"get"}),
+        {"left": 1, "right": 2}), set()),             # pandas 3.1 reads it, quickly
     "interval-depth": (lambda p: _pandas_type(p, "pandas.interval", "[" * 300_000, _INTERVAL,
                                               {"left": 1, "right": 2}), {"get"}),
     "timezone": (lambda p: _pandas_metadata(p, _column(metadata={"timezone": "x" * 10**6})),
@@ -409,11 +409,17 @@ def test_worker_describes_as_the_host_does(tmp_path, worker):
 
 @pytest.mark.parametrize("wrap", [lambda v: [v], lambda v: {"k": v}])
 def test_deepest_allowed_nesting_fits_the_workers_small_stack(tmp_path, worker, wrap):
-    value = 1
-    for _ in range(95):
-        value = wrap(value)
     path = tmp_path / "p"
-    pd.DataFrame({"a": [value]}).to_parquet(path)
+    for depth in (95, 49):
+        value = 1
+        for _ in range(depth):
+            value = wrap(value)
+        pd.DataFrame({"a": [value]}).to_parquet(path)
+        try:
+            pq.read_schema(path)
+            break
+        except OSError:                     # pyarrow 27 opens no list this deep
+            assert depth == 95
     assert worker.describe(path)["n_rows"] == 1
     assert worker.inspect(path, 5, True)["head"]
     _check(worker, path)
@@ -1309,7 +1315,8 @@ def test_reader_imports_the_hosts_copies_and_nothing_else(tmp_path, ok, monkeypa
     w.close()
     (argv,) = started
     given = dict(arg.split("=", 1) for arg in argv[argv.index(parquet_worker.__file__) + 1:])
-    assert {"pandas", "pyarrow", "numpy", "dateutil", "six"} <= set(given)
+    assert {"pandas", "pyarrow", "numpy", "dateutil"} <= set(given)
+    assert ("six" in given) == ("six" in sys.modules)      # dateutil 4 does without it
     assert set(given) <= set(parquet_worker._PACKAGES)
     for name, file in given.items():
         assert os.path.samefile(file, sys.modules[name].__file__)

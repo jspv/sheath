@@ -26,6 +26,8 @@ from pathlib import Path, PurePath
 from typing import Any
 
 MAX_DEPTH = 100
+# pyarrow 27 opens no file whose schema is over 100 levels deep, and a list takes two.
+_PARQUET_DEPTH = 49
 ITER_MAX_BYTES = 100 * 1024 * 1024  # generator cap when the caller sets no max_bytes
 # Shared data is converted once, but serializing writes it out every time. This is how much
 # those repeats may add when max_bytes doesn't stop them first; distinct data is not limited.
@@ -212,7 +214,7 @@ def parquet_can_hold(df: Any) -> bool:
         return list(itertools.compress(items(), map(kinds.__getitem__, map(type, items()))))
 
     weights = None  # how often each item list in level occurs; None: once
-    for _ in range(MAX_DEPTH + 1):
+    for _ in range(_PARQUET_DEPTH + 1):
         if weights is None:
             found = nested(lambda: itertools.chain.from_iterable(level))
             counts = None

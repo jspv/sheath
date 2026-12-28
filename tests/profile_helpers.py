@@ -44,23 +44,29 @@ def recording_client_factory(model: str):
 
 
 def stub_http(monkeypatch) -> list:
-    """Replace httpx's network transports for the rest of the test: every async request is
+    """Replace the network transports of httpx, and of httpx2, which newer OpenAI clients use
+    if it is there, for the rest of the test: every async request is
     recorded and answered with a 400 (so the OpenAI client neither retries nor reaches the
     network), and any sync request fails the test. Returns the list of recorded requests."""
-    import httpx
+    import importlib.util
 
     seen: list = []
-
-    async def handle_async(self, request):
-        seen.append(request)
-        return httpx.Response(400, request=request, json={
-            "error": {"message": "stubbed", "type": "invalid_request_error"}})
 
     def handle_sync(self, request):
         raise AssertionError(f"unexpected sync HTTP request to {request.url}")
 
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle_async)
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle_sync)
+    def stub(library):
+        async def handle_async(self, request):
+            seen.append(request)
+            return library.Response(400, request=request, json={
+                "error": {"message": "stubbed", "type": "invalid_request_error"}})
+
+        monkeypatch.setattr(library.AsyncHTTPTransport, "handle_async_request", handle_async)
+        monkeypatch.setattr(library.HTTPTransport, "handle_request", handle_sync)
+
+    for name in ("httpx", "httpx2"):
+        if importlib.util.find_spec(name) is not None:
+            stub(importlib.import_module(name))
     return seen
 
 

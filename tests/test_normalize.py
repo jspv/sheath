@@ -1918,7 +1918,7 @@ def test_what_parquet_can_hold_reads_back(tmp_path):
     # Deeper than this, pyarrow writes a file it can't open again (or crashes).
     for wrap in (lambda v: [v], lambda v: {"a": v}, lambda v: [{"a": v}]):
         limit = max(n for n in range(1, MAX_DEPTH + 5) if parquet_can_hold(_cell(_nested(n, wrap))))
-        assert limit >= MAX_DEPTH // 2
+        assert limit == (24 if wrap(1) == [{"a": 1}] else 49)    # that one adds two at a time
         _cell(_nested(limit, wrap)).to_parquet(tmp_path / "x")
         assert len(pd.read_parquet(tmp_path / "x")) == 1
         assert not parquet_can_hold(_cell(_nested(limit + 1, wrap)))
