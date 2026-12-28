@@ -103,6 +103,19 @@ transcript](README.md#session-transcript) in the README.
 - **Fix (security):** conversation ids that differ only in letter case shared one workspace on
   filesystems that ignore case, such as the macOS default. The second is now refused.
 
+### Handles, containers and `.env`
+- **Fix:** where the filesystem ignores letter case, such as the macOS default, a handle that a
+  script saved as `H1` was overwritten by the next automatic `h1`. Automatic ids now step over it,
+  and `HandleStore.put(id=...)` raises `HandleIdReuseError` for an id that differs only in letter
+  case from another handle's.
+- **Fix:** when replacing a handle with `put(id=...)` failed, for example on a full disk, its old
+  data was lost. It is now put back.
+- **Fix:** with podman, `run_python` often failed when two containers started at once ("container
+  uses ID mappings ... doesn't map GID"). A container that podman could not start is now tried up to
+  3 more times. A script that may have run is never run again.
+- **Fix:** `Sheath(...)` and profiles no longer wait for ever when `./.env` is a named pipe.
+  Anything but a regular file is skipped, with a warning to use environment variables.
+
 ### Planning, todos, verification and instruction overrides
 - **New:** `Behaviors(plan, todos, verify)`, all off by default, on `Session.create_agent`,
   `Sheath(...)`, `aopen`, `asolve`, `solve` and `SubagentSpec`. `todos` gives the agent the
