@@ -394,8 +394,17 @@ class HandleStore:
         self._parquet = ParquetWorker()  # opens every Parquet file this process did not write
         self._unread: dict[str, Any] = {}  # manifest records that could not be looked at yet
         # Tool calls in one turn run on worker threads in parallel; every mutation of the
-        # id counter, the handle map and the manifest happens under this lock.
+        # id counter, the handle map and the manifest happens under this lock. Large results are
+        # stored under it on the host's event loop, so it is never held while the reader process
+        # works: that can take seconds. (Restoring the manifest is no exception: nobody else has
+        # the store yet.)
         self._lock = threading.RLock()
+        # Ids whose file is being described without the lock, by casefold(), as two ids that
+        # differ only in case can name one file. An id is free, then here, then either in
+        # ``_handles`` or free again; each step is one hold of the lock, and it is never in both.
+        # While it is here no other creation can use it, and nobody is shown the handle. The
+        # value is the claim of the call that put it here, which alone may take it out.
+        self._checking: dict[str, object] = {}
         # Called with every handle created, new or replacing an id, but not with the ones
         # restored from the manifest. It runs once the creation is saved and the lock released,
         # in the thread that made the handle, and an exception it raises is only logged.
@@ -431,6 +440,8 @@ class HandleStore:
 
     def _new_id(self) -> str:
         self._counter += 1
+        while f"h{self._counter}" in self._checking:
+            self._counter += 1
         return f"h{self._counter}"
 
     def _atomic(self, dst: Path, write: Callable[[Path], None]) -> None:
@@ -467,7 +478,8 @@ class HandleStore:
             kind: str | None = None, ext: str | None = None,
             note: str | None = None) -> Handle:
         """Store ``obj``. A frame that cannot be kept as Parquet is stored as JSON instead, with
-        a note saying how to rebuild it."""
+        a note saying how to rebuild it. Raises ``HandleIdReuseError`` if ``id`` belongs to a
+        file that another thread is adopting."""
         import pandas as pd
 
         if isinstance(obj, pd.DataFrame) and kind in (None, "dataframe"):
@@ -481,7 +493,7 @@ class HandleStore:
             try:
                 return self._put(df, source, id=id, kind="dataframe", note=note,
                                  max_bytes=max_bytes)
-            except (TooLarge, OSError, MemoryError):
+            except (TooLarge, OSError, MemoryError, HandleIdReuseError):
                 raise
             except Exception:  # noqa: BLE001 - pandas and pyarrow raise many types
                 self._counter = counter  # nothing was stored under that id
@@ -494,6 +506,8 @@ class HandleStore:
              max_bytes: int | None = None) -> Handle:
         kind = kind or self._detect_kind(obj)
         with self._creating():
+            if id and id.casefold() in self._checking:
+                raise HandleIdReuseError(id)
             hid = id or self._new_id()
             if id is not None:
                 self._advance_counter(hid)  # keep auto-ids from colliding with an explicit id
@@ -669,8 +683,8 @@ class HandleStore:
         if hid.startswith("h") and hid[1:].isdigit():
             self._counter = max(self._counter, int(hid[1:]))
 
-    def _register_record(self, record: dict[str, Any]) -> Handle:
-        """Register a handle whose file already exists (manifest rehydration, or ``register``).
+    def _from_record(self, record: dict[str, Any]) -> Handle:
+        """The handle for a file that already exists (manifest rehydration, or ``register``).
 
         **The record is untrusted.** The manifest lives at ``<root>/.sheath/manifest.json``,
         which the container tier mounts read-only, but the local tier gives sandboxed code
@@ -722,20 +736,38 @@ class HandleStore:
                                 **self._describe(kind, resolved))
         except TypeError as e:  # an unusable id/kind type
             raise ValueError(f"invalid handle record {record!r}: {e}") from e
-        self._handles[handle.id] = handle
-        self._advance_counter(handle.id)
         return handle
 
     def register(self, record: dict[str, Any]) -> Handle:
         """Register a handle whose file already exists; persists the manifest."""
+        try:
+            handle = self._from_record(record)
+        except OSError as e:
+            raise ValueError(f"invalid handle record {record!r}: {e}") from e
         with self._lock:
-            earlier = dict(self._handles)
-            try:
-                handle = self._register_record(record)
-            except OSError as e:
-                raise ValueError(f"invalid handle record {record!r}: {e}") from e
-            self._commit(handle, previous=earlier.get(handle.id))
-            return handle
+            if handle.id.casefold() in self._checking:
+                raise HandleIdReuseError(handle.id)
+            self._advance_counter(handle.id)
+            self._commit(handle, previous=self._handles.get(handle.id))
+        return handle
+
+    def _commit_checked(self, handle: Handle, *, created: bool) -> Handle:
+        """Turn the claim on ``handle.id`` into the handle, in one step."""
+        with self._creating():
+            self._advance_counter(handle.id)
+            self._commit(handle, previous=None, created=created)
+            del self._checking[handle.id.casefold()]
+        return handle
+
+    def _drop_claim(self, hid: str, claim: object, created: Path | None = None) -> None:
+        """After a failure: free ``hid`` and remove the file ``created`` for it, in one step. Does
+        nothing if the call that made ``claim`` never got the id."""
+        with self._lock:
+            if self._checking.get(hid.casefold()) is not claim:
+                return
+            del self._checking[hid.casefold()]
+            if created is not None and hid not in self._handles:
+                created.unlink(missing_ok=True)
 
     def adopt(self, *, id: str, kind: str, path: str, source: str) -> Handle:
         """Register a file written by sandboxed code, deriving its metadata here.
@@ -746,22 +778,26 @@ class HandleStore:
         falsely. Handles are immutable: adopting an id that already exists is refused, so
         the record for a handle the child did not create cannot be repointed.
         """
-        with self._creating():
-            if id in self._handles:
-                raise HandleIdReuseError(id)
-            describer = self._DESCRIBERS.get(kind)
-            if describer is None:
-                raise ValueError(f"unknown handle kind: {kind!r}")
-            resolved = safe_path(self.root, path)  # raises PathEscapesRootError -> ValueError subclass
-            # A directory, symlink, FIFO or device would hang or mislead the describer. safe_path
-            # already resolved symlinks, so compare against the unresolved path to catch them.
-            if not resolved.is_file() or (self.root / path).is_symlink():
-                raise ValueError(f"handle record path is not a regular file: {path!r}")
+        claim = object()
+        try:
+            with self._lock:
+                if id in self._handles or id.casefold() in self._checking:
+                    raise HandleIdReuseError(id)
+                if kind not in self._DESCRIBERS:
+                    raise ValueError(f"unknown handle kind: {kind!r}")
+                resolved = safe_path(self.root, path)  # PathEscapesRootError is a ValueError
+                # A directory, symlink, FIFO or device would hang or mislead the describer.
+                # safe_path already resolved symlinks, so compare against the unresolved path to
+                # catch them.
+                if not resolved.is_file() or (self.root / path).is_symlink():
+                    raise ValueError(f"handle record path is not a regular file: {path!r}")
+                self._checking[id.casefold()] = claim
             described = self._describe(kind, resolved)
-            handle = Handle(id=id, kind=kind, path=path, source=source, **described)
-            self._advance_counter(id)
-            self._commit(handle, previous=None)
-            return handle
+            return self._commit_checked(
+                Handle(id=id, kind=kind, path=path, source=source, **described), created=False)
+        except BaseException:
+            self._drop_claim(id, claim)
+            raise
 
     def adopt_file(self, *, id: str, kind: str, src: Path, source: str,
                    note: str | None = None) -> Handle:
@@ -774,40 +810,43 @@ class HandleStore:
         copied, so a multi-gigabyte save costs nothing. Call only when no sandboxed code is
         running. A payload that cannot be described is deleted and the call raises.
         """
-        with self._creating():
-            if not isinstance(id, str) or not HANDLE_ID_RE.fullmatch(id):
-                raise ValueError(f"invalid handle id {id!r}: use letters, digits, '_', '-', "
-                                 f"'.', starting with a letter or digit, at most 64 chars")
-            ext = _KIND_EXT.get(kind) if isinstance(kind, str) else None
-            if ext is None:
-                raise ValueError(f"unknown handle kind: {kind!r}")
-            rel = f"handles/{id}{ext}"
-            dst = self.root / rel
-            if id in self._handles or os.path.lexists(dst):
-                raise HandleIdReuseError(id)
-            try:
-                st = os.lstat(src)
-            except OSError as e:
-                raise ValueError("handle payload is missing") from e
-            if not stat.S_ISREG(st.st_mode):
-                raise ValueError("handle payload is not a regular file")
-            os.rename(src, dst)
+        if not isinstance(id, str) or not HANDLE_ID_RE.fullmatch(id):
+            raise ValueError(f"invalid handle id {id!r}: use letters, digits, '_', '-', "
+                             f"'.', starting with a letter or digit, at most 64 chars")
+        ext = _KIND_EXT.get(kind) if isinstance(kind, str) else None
+        if ext is None:
+            raise ValueError(f"unknown handle kind: {kind!r}")
+        rel = f"handles/{id}{ext}"
+        dst = self.root / rel
+        claim = object()
+        try:
+            with self._lock:
+                if (id in self._handles or id.casefold() in self._checking
+                        or os.path.lexists(dst)):
+                    raise HandleIdReuseError(id)
+                try:
+                    st = os.lstat(src)
+                except OSError as e:
+                    raise ValueError("handle payload is missing") from e
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError("handle payload is not a regular file")
+                self._checking[id.casefold()] = claim  # from here on, what is at dst is ours
+                os.rename(src, dst)
             try:
                 os.chmod(dst, 0o644)
                 described = self._describe(kind, dst)
             except ParquetWorkerUnavailableError as e:
-                dst.unlink(missing_ok=True)
                 raise ValueError(f"the file could not be checked and was not kept: {e}") from e
             except Exception as e:  # noqa: BLE001 - a describer may raise anything on hostile bytes
-                dst.unlink(missing_ok=True)
                 raise ValueError(f"unreadable {kind} handle payload: {e}") from e
             handle = Handle(id=id, kind=kind, path=rel,
                             source=str(source)[:_MAX_SOURCE_CHARS], **described)
             if isinstance(note, str) and note:  # sandbox-authored: a capped string or nothing
                 handle.note = note[:_MAX_NOTE_CHARS]
-            self._advance_counter(id)
-            self._commit(handle, previous=None, created=True)
-            return handle
+            return self._commit_checked(handle, created=True)
+        except BaseException:
+            self._drop_claim(id, claim, created=dst)
+            raise
 
     def adopt_output(self, src: Path, source: str, *, cut: bool = False) -> Handle:
         """Move a text file this process wrote (a script's full output) into ``handles/`` and
@@ -851,7 +890,7 @@ class HandleStore:
 
         ``size`` and ``preview`` are accepted for call compatibility but **ignored**: like
         every other handle, an input's described fields are derived here from the bytes on
-        disk, by the one describer that ``_register_record`` also uses on rehydration. That
+        disk, by the one describer that ``_from_record`` also uses on rehydration. That
         parity is what lets a reopened store reproduce the record exactly instead of
         believing the (child-writable) manifest.
         """
@@ -967,7 +1006,9 @@ class HandleStore:
                 continue
             started = time.monotonic()
             try:
-                self._register_record(record)
+                handle = self._from_record(record)
+                self._handles[handle.id] = handle
+                self._advance_counter(handle.id)
             except ParquetWorkerUnavailableError as e:
                 problem = str(e)
                 later[hid] = record
@@ -1064,8 +1105,8 @@ class HandleStore:
             raise HandleTamperedError(handle.id, handle.path)
 
     def find(self, handle_id: str) -> Handle | None:
-        """The handle with this id, or ``None``. Unlike ``manifest_handles``, it never waits: an
-        adoption in another thread can hold the lock for many seconds."""
+        """The handle with this id, or ``None``. Unlike ``manifest_handles``, it never waits for
+        another thread that is storing something."""
         return self._handles.get(handle_id)
 
     def summary(self, handle_id: str) -> dict[str, Any]:

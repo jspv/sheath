@@ -168,10 +168,11 @@ class _Spiller:
         Ours is returned, never ``obj``: a lookalike must not carry anything into context."""
         if type(obj) is not dict or not isinstance(obj.get("id"), str):
             return None
+        handle = self.session.store.find(obj["id"])
         try:
-            summary = self.session.store.summary(obj["id"])
+            summary = handle.summary() if handle is not None else None
             return summary if obj == summary else None
-        except Exception:  # noqa: BLE001 - no such handle, or values that cannot be compared
+        except Exception:  # noqa: BLE001 - values that cannot be compared
             return None
 
     def shown(self, obj: Any, n: Normalized) -> tuple[str | None, Normalized]:
