@@ -174,7 +174,8 @@ async def agui_event_stream(agent: Any, bus: StatusBus, input_data: dict[str, An
     and multi-turn all work. Resuming a tool approval does not: the pending approval is kept on
     the ``AgentFrameworkAgent``, and each request gets a new one (docs/ROADMAP.md). The replayed
     messages are first run through ``repair_tool_message_order`` so a client that emits tool
-    results before their tool-call message does not 400 the provider. Raises a clear error if the agui extra is missing.
+    results before their tool-call message does not 400 the provider. Raises a clear error if the
+    agui extra is missing.
     """
     try:
         from agent_framework_ag_ui import AgentFrameworkAgent

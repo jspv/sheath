@@ -42,15 +42,15 @@ transcript](README.md#session-transcript) in the README.
 - **Behavior change:** a tool result of any Python type becomes a handle when it is over
   `spill_threshold_bytes`. Before, only DataFrames, text, bytes, dicts and lists did, and the
   rest went into the conversation whole or cut short. Small results that were plain JSON, text or
-  bytes look the same as before; the other types now reach the model as JSON, with a note, not as
-  their `str()`. Large MCP data that is not an image, and content items made by a tool's own
-  result parser, are stored too.
+  bytes look the same as before; the other types now reach the model as JSON, or as text for an
+  object that has no other form, with a note. Large MCP data that is not an image, and content
+  items made by a tool's own result parser, are stored too.
 - **Behavior change:** `save(id, obj)` in `run_python` keeps the structure of more types, so
   `load(id)` gives back a list for a tuple or set, a number for a number, and `None` for `None`
   (before, their `str()`). Bytes are saved as base64 text (before, as text like `b'...'`). Text
   keeps its line endings.
-- **Behavior change:** `emit()`, or a last expression, with a DataFrame gives row records, or a
-  handle when it is large (before, the text pandas prints, which leaves rows out).
+- **Behavior change:** `emit()` and a last expression convert the same types (before, `str()` for
+  anything JSON has no type for); a DataFrame gives row records, or a handle when it is large.
 - **Behavior change:** `sandbox.max_output_bytes` defaults to 10,000 (was 8,192). Output longer
   than that is also saved whole as a text handle, up to `max_spill_bytes`, so a script that prints
   a lot now adds to `new_handles` and `Result.handles`.
@@ -68,6 +68,10 @@ transcript](README.md#session-transcript) in the README.
   reports such a file as an `error`.
 - **Behavior change:** `max_new_handles` counts the records a script's run tried to add, refused
   ones included, and checking them stops after about 30 seconds.
+- **Behavior change:** a `sheath.lock` written before these changes reports drift: the new
+  `agent.transcript`, `sandbox.max_output_bytes`, and the description of `search`. Run
+  `sheath lock <dir>` again. A host that turns `SheathDriftWarning` into an error cannot run the
+  profile until then.
 - **New:** `Result.warnings`, a list of problems the run survived. The CLI prints them to stderr.
 - **New:** `SheathConfig.transcript`, `[agent] transcript` in a profile, and `transcript_redact=`
   on `Sheath(...)` and `Session.create`, a function applied to every recorded string.
