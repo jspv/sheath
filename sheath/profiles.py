@@ -11,6 +11,7 @@ accepted without editing this module.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import tomllib
@@ -101,6 +102,11 @@ class Profile:
     notices: tuple[Problem, ...]
 
 
+# SheathConfig fields that [limits] does not set: they are not the profile's to set, or have a
+# table of their own, or belong to [agent].
+_NOT_LIMITS = ("model", "root_dir", "cleanup", "sandbox", "fetch", "search", "documents",
+               "transcript")
+
 PROFILE_DOCUMENT = Table(doc="A sheath profile (sheath.toml).", keys={
     "format": Key(Literal[SUPPORTED_FORMAT], required=True,
                   doc=f"The profile format; this version of sheath reads {SUPPORTED_FORMAT}.",
@@ -113,6 +119,9 @@ PROFILE_DOCUMENT = Table(doc="A sheath profile (sheath.toml).", keys={
                             doc="The domain prompt: a Markdown file, relative to the folder."),
         "bundles": Key(tuple[Literal[tuple(BUNDLE_TOOL_NAMES)], ...], default=DEFAULT_BUNDLES,
                        nonempty=True, doc="The tool bundles the agent gets."),
+        "transcript": dataclasses.replace(
+            _dataclass_keys(SheathConfig, exclude=_NOT_LIMITS[:-1])["transcript"],
+            doc="What the session transcript records: full, metadata (no content), or off."),
     })),
     "model": Key(required=True, type=Table(
         target=ModelSpec, doc="The model, and how its chat client is built.",
@@ -123,9 +132,7 @@ PROFILE_DOCUMENT = Table(doc="A sheath profile (sheath.toml).", keys={
                                  '{ env = "NAME" }; required with base_url or azure_openai.')})),
     "behaviors": BEHAVIORS_KEY,
     "limits": Key(Table(target=SheathConfig, doc="SheathConfig fields.",
-                        keys=_dataclass_keys(SheathConfig, exclude=(
-                            "model", "root_dir", "cleanup", "sandbox", "fetch", "search",
-                            "documents")))),
+                        keys=_dataclass_keys(SheathConfig, exclude=_NOT_LIMITS))),
     "sandbox": Key(Table(target=SandboxConfig, doc="SandboxConfig fields: how run_python runs.",
                          # Python's SandboxConfig takes any executable; a profile may name
                          # only the two runtimes sheath hardens, since whatever it names runs
@@ -414,8 +421,10 @@ class _Loader(_RoleLoader):
                  for t in _CONFIG_PARTS}
         if model_name is None or any(v is None for v in parts.values()):
             return None
+        agent = self.values.get("agent", {})
         return self.construct("limits", SheathConfig,
                               {**self.values.get("limits", {}), **parts,
+                               **{k: agent[k] for k in ("transcript",) if k in agent},
                                "model": model_name, "root_dir": None})
 
     def build_spawn(self) -> SpawnPolicy | None:

@@ -20,12 +20,13 @@ from .config import SheathConfig
 from .lock import SheathDriftWarning
 from .publish import OnPublish
 from .session import Session, _remove_root_locked
+from .transcript import _error_text
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from .api import Result
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from .handles import Handle
     from .input_trees import InputTree
@@ -169,6 +170,8 @@ class Conversation:
                       prompt_overrides: Any | None = None,
                       client_factory: Any | None = None,
                       subagent_middleware: Any | None = None,
+                      secrets: Iterable[str] = (),
+                      transcript_redact: Callable[[str], str] | None = None,
                       _session: Session | None = None) -> "Conversation":
         """Open the workspace, build the agent once, start a MAF conversation thread.
 
@@ -176,7 +179,8 @@ class Conversation:
         operating manual by MAF: ``<core + bundle instructions>\\n\\n<agent_instructions>``.
         ``agent_kwargs`` are forwarded to ``Session.create_agent``; ``subagents``, ``spawn``,
         ``behaviors``, ``prompt_overrides``, ``client_factory`` and ``subagent_middleware`` likewise, and win over the same keys in
-        ``agent_kwargs`` when given.
+        ``agent_kwargs`` when given. ``secrets`` and ``transcript_redact`` keep text out of the
+        transcript (``Session.create``).
 
         ``_session`` is a workspace ``Session`` to use instead of opening one from ``config``;
         the conversation owns it from then on. The lock capture passes one with no sandbox.
@@ -195,7 +199,8 @@ class Conversation:
         if subagent_middleware is not None:
             extra["subagent_middleware"] = subagent_middleware
         session = (_session if _session is not None
-                   else Session.create(config, on_publish=on_publish, bundles=bundles))
+                   else Session.create(config, on_publish=on_publish, bundles=bundles,
+                                       secrets=secrets, transcript_redact=transcript_redact))
         await session.__aenter__()
         try:
             agent = await session.create_agent(client, agent_instructions=agent_instructions,
@@ -219,27 +224,32 @@ class Conversation:
             # Raised from the turn that deferred it, or never: a turn cut short (cancelled,
             # or raised by the top agent's drift) leaves nothing for the next one.
             self._deferred_errors.clear()
-            self.session.result_warnings.clear()
+            self.session.start_turn()
             self._tool_choices.start_turn()
             answer, error = "", None
             try:
-                response = await self.agent.run(question, session=self.agent_session)
-                answer = final_text(response)
-                error = self._incomplete(response)
-            except SheathDriftWarning:
-                raise   # a host escalated lock drift to an error: it aborts the run
-            except Exception as e:  # noqa: BLE001 - surface, don't crash the conversation
-                error = f"{type(e).__name__}: {e}"
-                if self.redact is not None:   # a profile's declared secrets (an HTTP
-                    error = self.redact(error)  # error quotes the URL it requested)
-            finally:
-                # Tasks belong to the turn: none keeps running once it ends.
-                await self.session.cancel_subagents()
-            self.last_activity = time.monotonic()
-            self._raise_deferred()
+                try:
+                    response = await self.agent.run(question, session=self.agent_session)
+                    answer = final_text(response)
+                    error = self._incomplete(response)
+                except SheathDriftWarning:
+                    raise   # a host escalated lock drift to an error: it aborts the run
+                except Exception as e:  # noqa: BLE001 - surface, don't crash the conversation
+                    error = f"{type(e).__name__}: {e}"
+                    if self.redact is not None:   # a profile's declared secrets (an HTTP
+                        error = self.redact(error)  # error quotes the URL it requested)
+                finally:
+                    # Tasks belong to the turn: none keeps running once it ends.
+                    await self.session.cancel_subagents()
+                self.last_activity = time.monotonic()
+                self._raise_deferred()
+            except BaseException as e:   # that drift, or a cancelled turn: there is no Result
+                self.session.finish_turn(_error_text(e))
+                raise
+            warnings = self.session.finish_turn(error)
             return Result(final_text=answer, handles=dict(self.session.handles),
                           files=self.session.artifacts, session_dir=self.session.root, error=error,
-                          warnings=list(self.session.result_warnings))
+                          warnings=warnings)
 
     def _incomplete(self, response: Any) -> str | None:
         """Why a run that raised nothing did not finish, or None. A check that fails says None."""
@@ -275,21 +285,22 @@ class Conversation:
             if self._closed:
                 raise RuntimeError(_CLOSED)
             self._deferred_errors.clear()   # as in aask: only this turn's are raised
-            self.session.result_warnings.clear()
+            self.session.start_turn()
             self._tool_choices.start_turn()   # only so that the records do not pile up
             self.last_activity = time.monotonic()
-            try:
-                async with aclosing(agui.agui_event_stream(
-                        self.agent, self.session.status_bus, input_data,
-                        **agui_kwargs)) as events:
-                    async for event in events:
-                        yield event
-            finally:
+            with self.session.streams_end_here():
                 try:
-                    # Tasks belong to the turn, also when the client disconnects mid-stream.
-                    await self.session.cancel_subagents()
+                    async with aclosing(agui.agui_event_stream(
+                            self.agent, self.session.status_bus, input_data,
+                            **agui_kwargs)) as events:
+                        async for event in events:
+                            yield event
                 finally:
-                    self.last_activity = time.monotonic()
+                    try:
+                        # Tasks belong to the turn, also when the client disconnects mid-stream.
+                        await self.session.cancel_subagents()
+                    finally:
+                        self.last_activity = time.monotonic()
             self._raise_deferred()   # the stream ran to its end
 
     @property

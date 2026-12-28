@@ -15,6 +15,7 @@ import collections
 import collections.abc
 import enum
 import fcntl
+import hashlib
 import itertools
 import json
 import logging
@@ -27,18 +28,22 @@ import threading
 import time
 import types
 import weakref
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, quote_plus
 
 from . import status, workspace
 from .config import check_transcript_mode
 from .handles import Handle, HandleStore
 from .runtime._normalize import TooLarge, _type_name, _Walk
+
+if TYPE_CHECKING:
+    from .session import Session
 
 FILE_NAME = "transcript.jsonl"
 VERSION = 1
@@ -120,7 +125,7 @@ _EVENTS: dict[str, dict[str, Callable[[Any, Callable[[str], str]], Any] | None]]
     "session": {"sheath": _name, "model": _name, "instructions_sha256": _name,
                 "tools_sha256": _name},
     "turn_start": {"task": None},
-    "model": {"text": None, "usage": _token_counts, "seconds": _number},
+    "model": {"text": None, "usage": _token_counts, "error": None, "seconds": _number},
     "tool_call": {"id": _name, "name": _name, "arguments": None, "handles": _labels},
     "tool_result": {"id": _name, "name": _name, "result": None, "error": None,
                     "seconds": _number, "ok": _flag, "handles": _labels},
@@ -129,7 +134,7 @@ _EVENTS: dict[str, dict[str, Callable[[Any, Callable[[str], str]], Any] | None]]
                "input_id": _name, "content_type": None, "description": None, "note": None,
                "schema_omitted": _number, "created_by": _name},
     "turn_end": {"answer": None, "error": None, "seconds": _number, "ok": _flag},
-    "result": {"error": None, "warnings": None},
+    "result": {"error": None, "warnings": None, "ok": _flag},
 }
 
 
@@ -388,6 +393,7 @@ class Transcript:
         self._path = ""                       # of the open file
         self._closer: weakref.finalize | None = None
         self._patience = _LOCK_PATIENCE_S
+        self._streams: dict[_Ending, None] = {}   # not read to their end yet, oldest first
 
     def add_redactor(self, fn: Callable[[str], str]) -> None:
         """Pass every string that is written through ``fn``, after the redactors added before."""
@@ -435,9 +441,26 @@ class Transcript:
         """Close the file. Later events are ignored."""
         if os.getpid() != self._pid:
             return
+        self._abandon_streams()
         with self._lock:
             self._stopped = True
             self._close_file()
+
+    @contextmanager
+    def streams_end_here(self) -> Iterator[None]:
+        """A stream begun in this block that nobody has read to its end when the block ends was
+        abandoned, and is recorded so. Nothing else tells: a stream that is just dropped runs
+        no hook."""
+        before = set(self._streams)
+        try:
+            yield
+        finally:
+            self._abandon_streams(before)
+
+    def _abandon_streams(self, but: Iterable[_Ending] = ()) -> None:
+        for ending in reversed(list(self._streams)):   # a model request before its run
+            if ending not in but:
+                ending.failed("the stream was not read to its end")
 
     # -- building a line
 
@@ -705,3 +728,322 @@ def _strings(value: Any) -> Iterator[str]:
             pending.append(iter(item))
         elif type(item) is dict:
             pending.append(itertools.chain.from_iterable(item.items()))
+
+
+# --- recording runs ------------------------------------------------------------------------------
+
+_SECRET_NAMES = ("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
+_MAX_ASKED = 1000   # tool calls remembered while nothing has run them
+
+
+def environment_secrets() -> list[str]:
+    """The values of environment variables whose names say they are secret."""
+    return [value for name, value in os.environ.items()
+            if len(value) >= 8 and name.upper().endswith(_SECRET_NAMES)]
+
+
+def record_agent(session: Session, agent: Any) -> None:
+    """Record what ``agent`` is: its model, and digests of its instructions and tools."""
+    if session.transcript is not None:
+        from . import __version__
+
+        session.transcript.write("session", agent=status.current_agent(), sheath=__version__,
+                                 **(_quietly(_describe_agent, agent, session.root) or {}))
+
+
+def transcript_middleware(session: Session) -> list:
+    """What records one agent's runs in ``session.transcript``: agent, chat and function
+    middleware, in this order; nothing without a transcript. It only watches: it changes no
+    request, result, exception or stream, and a failure to record is not seen by the run."""
+    if session.transcript is None:
+        return []
+    from agent_framework import agent_middleware, chat_middleware, function_middleware
+
+    recorder = _Recorder(session, session.transcript)
+
+    # Functions, not the methods: the framework marks what it is given.
+    @agent_middleware
+    async def record_turn(context: Any, call_next: Callable[[], Awaitable[None]]) -> None:
+        await recorder.turn(context, call_next)
+
+    @chat_middleware
+    async def record_request(context: Any, call_next: Callable[[], Awaitable[None]]) -> None:
+        await recorder.request(context, call_next)
+
+    @function_middleware
+    async def record_call(context: Any, call_next: Callable[[], Awaitable[None]]) -> None:
+        await recorder.call(context, call_next)
+
+    return [record_turn, record_request, record_call]
+
+
+def _quietly(fn: Callable[..., Any], *args: Any) -> Any:
+    """``fn(*args)``, or ``None`` if that fails: recording must not fail the run."""
+    try:
+        return fn(*args)
+    except Exception:  # noqa: BLE001
+        _log.debug("could not record", exc_info=True)
+        return None
+
+
+class _Recorder:
+    """Records the runs of one agent. Several may be under way at once."""
+
+    def __init__(self, session: Session, transcript: Transcript) -> None:
+        self.session = session
+        self.transcript = transcript
+        self.agent = status.current_agent()   # a recorder serves one agent; bound as it runs
+        self.described = False
+        # The model's tool calls that no tool has run yet: call id -> (name, arguments, whether
+        # recorded). Most run at once. One of an unknown tool, with invalid arguments the
+        # framework refuses, or left to the host never gets to ``call``.
+        self.asked: dict[str, tuple[str, Any, bool]] = {}
+
+    def write(self, event: str, **fields: Any) -> None:
+        self.transcript.write(event, agent=self.agent, **fields)
+
+    # -- the middleware
+
+    async def turn(self, context: Any, call_next: Callable[[], Awaitable[None]]) -> None:
+        self.agent = status.current_agent()
+        if not self.described and self.agent is not None:
+            record_agent(self.session, context.agent)   # the top agent's is written at the start
+        self.described = True
+        self.write("turn_start", task=_quietly(_task, context.messages))
+        await self._watch(context, call_next, "turn_end", self._turn_done, self._leftover_calls)
+
+    async def request(self, context: Any, call_next: Callable[[], Awaitable[None]]) -> None:
+        _quietly(self._results_from_elsewhere, context.messages)
+        await self._watch(context, call_next, "model", self._request_done)
+
+    async def _watch(self, context: Any, call_next: Callable[[], Awaitable[None]], event: str,
+                     describe: Callable[[Any], dict[str, Any]],
+                     before: Callable[[], None] = lambda: None) -> None:
+        from agent_framework import MiddlewareTermination, ResponseStream
+
+        ending = _Ending(self.transcript, event, describe, before)
+
+        def reached(result: Any) -> None:
+            if isinstance(result, ResponseStream):
+                _quietly(ending.follow, result)
+            else:
+                ending.done(result)
+
+        try:
+            await call_next()
+        except MiddlewareTermination as e:   # a normal end; the framework picks the result so
+            reached(context.result if context.result is not None else e.result)
+            raise
+        except BaseException as e:
+            ending.failed(e)
+            raise
+        reached(context.result)
+
+    async def call(self, context: Any, call_next: Callable[[], Awaitable[None]]) -> None:
+        from agent_framework import MiddlewareTermination
+
+        name = str(context.function.name)
+        call_id = str(context.metadata.get("call_id", "?"))
+        if not self.asked.pop(call_id, ("", None, False))[2]:
+            self._write_call(call_id, name, context.arguments)
+        started = time.monotonic()
+
+        def done(result: Any) -> None:
+            self._write_result(call_id, name, _quietly(_shown, result), started=started)
+
+        outer = CURRENT_CALL.get()
+        CURRENT_CALL.set((call_id, name))
+        try:
+            await call_next()
+        except MiddlewareTermination as e:
+            done(context.result if context.result is not None else e.result)
+            raise
+        except BaseException as e:
+            self._write_result(call_id, name, error=_error_text(e), started=started)
+            raise
+        finally:
+            CURRENT_CALL.set(outer)
+        done(context.result)
+
+    # -- what they write
+
+    def _write_call(self, call_id: str, name: str, arguments: Any) -> None:
+        self.write("tool_call", id=call_id, name=name, arguments=arguments,
+                   handles=self._labels(arguments))
+
+    def _write_result(self, call_id: str, name: str, result: Any = None, *,
+                      error: str | None = None, started: float | None = None) -> None:
+        fields: dict[str, Any] = {"id": call_id, "name": name, "ok": error is None}
+        if error is not None:
+            fields["error"] = error
+        if error is None or result is not None:
+            fields["result"] = result
+        if started is not None:
+            fields["seconds"] = _since(started)
+        self.write("tool_result", **fields, handles=self._labels(result))
+
+    def _labels(self, value: Any) -> list[str]:
+        return _quietly(self.transcript.labels_for, value, self.session.store) or []
+
+    def _request_done(self, response: Any) -> dict[str, Any]:
+        for message in getattr(response, "messages", None) or ():
+            for content in message.contents:
+                if content.type == "function_call" and content.call_id:
+                    while len(self.asked) >= _MAX_ASKED:
+                        self.asked.pop(next(iter(self.asked)), None)
+                    self.asked[content.call_id] = (
+                        str(content.name), _quietly(content.parse_arguments), False)
+        return {"text": _text(response), "usage": getattr(response, "usage_details", None)}
+
+    def _turn_done(self, response: Any) -> dict[str, Any]:
+        from .conversation import final_text
+
+        return {"answer": final_text(response)}
+
+    def _leftover_calls(self) -> None:
+        """At the end of a turn, record the calls that nothing ran: those left to the host,
+        whose answer comes with a later turn, if at all, and those a failure cut off."""
+        for call_id, (name, arguments, written) in list(self.asked.items()):
+            if not written:
+                self.asked[call_id] = (name, arguments, True)
+                self._write_call(call_id, name, arguments)
+
+    def _results_from_elsewhere(self, messages: Any) -> None:
+        """Record the results, in a request's messages, of calls that never got to ``call``."""
+        if not self.asked:
+            return
+        for message in messages:
+            for content in message.contents:
+                if content.type != "function_result" or content.call_id not in self.asked:
+                    continue
+                name, arguments, written = self.asked.pop(content.call_id)
+                if not written:
+                    self._write_call(content.call_id, name, arguments)
+                self._write_result(content.call_id, name, _shown(content),
+                                   error=content.exception)
+
+
+class _Ending:
+    """How one agent run or model request ends. Recorded once, by whatever comes first."""
+
+    def __init__(self, transcript: Transcript, event: str,
+                 describe: Callable[[Any], dict[str, Any]], before: Callable[[], None]) -> None:
+        self.transcript = transcript
+        self.event = event
+        self.describe = describe
+        self.before = before   # writes what belongs ahead of this event
+        self.agent = status.current_agent()   # a stream may be read somewhere else
+        self.started = time.monotonic()
+        self.stream: Callable[[], Any] = lambda: None
+        self.written = False
+
+    def follow(self, stream: Any) -> None:
+        """Record the end of ``stream`` when its reader gets there. Uses its hooks alone."""
+        self.stream = weakref.ref(stream)
+        self.transcript._streams[self] = None
+        stream.with_cleanup_hook(self._read)
+
+    def _read(self) -> None:
+        """The cleanup hook: the stream ended, failed or was closed. Only after an end does its
+        final response follow. The hook for that is added here to be the last one, so that it
+        gets what the reader gets, after any change a host's own hooks make."""
+        stream = self.stream()
+        error = getattr(stream, "_stream_error", None)   # as the framework's telemetry reads it
+        if error is not None:
+            self.failed(error)
+            return
+        try:
+            stream.with_result_hook(self.done)
+        except RuntimeError:   # sealed against changes, which this hook does not make
+            _quietly(lambda: stream._result_hooks.append(self.done))
+
+    def done(self, response: Any) -> None:   # returns None: as a hook, that changes nothing
+        self._write(ok=True, **(_quietly(self.describe, response) or {}))
+
+    def failed(self, error: BaseException | str) -> None:
+        fields = {"error": error if isinstance(error, str) else _error_text(error)}
+        if self.event == "model" and (part := _quietly(self._part)):
+            fields["text"] = part
+        self._write(ok=False, **fields)
+
+    def _part(self) -> str:
+        """The text that came before a stream failed; its reader may have seen it."""
+        stream = self.stream()
+        return "" if stream is None else "".join(u.text for u in stream.updates)
+
+    def _write(self, *, ok: bool, **fields: Any) -> None:
+        self.transcript._streams.pop(self, None)
+        if self.written:
+            return
+        self.written = True
+        _quietly(self.before)
+        if self.event == "turn_end":
+            fields["ok"] = ok
+        self.transcript.write(self.event, agent=self.agent, **fields,
+                              seconds=_since(self.started))
+
+
+def _since(started: float) -> float:
+    return round(time.monotonic() - started, 3)
+
+
+def _error_text(error: BaseException) -> str:
+    try:
+        text = str(error)
+    except Exception:  # noqa: BLE001 - a tool's own exception class
+        text = "<no message>"
+    if not text and type(error).__name__ == "CancelledError":
+        text = "stopped before it finished"
+    return f"{type(error).__name__}: {text}" if text else type(error).__name__
+
+
+def _text(response: Any) -> str:
+    return str(getattr(response, "text", None) or "")
+
+
+def _task(messages: Any) -> str:
+    """What a run was asked. A host may send the whole conversation again with each question, so
+    only the last message counts; if that isn't the user's, no question was asked."""
+    last = messages[-1] if messages else None
+    if last is None:
+        return ""
+    if str(last.role) == "user":
+        return "\n".join(map(_content_text, last.contents))
+    return f"<no new question: the last message is from {last.role}>"
+
+
+def _shown(result: Any) -> Any:
+    """A tool's result as the model receives it. The framework joins the texts in the same way;
+    what is not text is only named. Values it has yet to turn into text are left as they are."""
+    if getattr(result, "type", None) == "function_result":
+        result = result.items or result.result
+    items = result if isinstance(result, list) else [result]
+    if not items or not all(hasattr(item, "type") and hasattr(item, "media_type")
+                            for item in items):
+        return result
+    return "\n".join(filter(None, map(_content_text, items)))
+
+
+def _content_text(content: Any) -> str:
+    if content.type == "text":
+        return content.text or ""
+    uri = content.uri if isinstance(content.uri, str) else ""
+    kind = content.media_type or content.type
+    return f"<{kind}, {len(uri):,} characters as a data URI>" if uri.startswith("data:") else (
+        f"<{kind}>")
+
+
+def _describe_agent(agent: Any, root: Path) -> dict[str, Any]:
+    from agent_framework import normalize_tools
+
+    def digest(text: str) -> str:   # the same for any workspace
+        return hashlib.sha256(text.replace(str(root), "<workspace>").encode(
+            "utf-8", "surrogatepass")).hexdigest()
+
+    options = agent.default_options
+    model = getattr(agent.client, "model", None)
+    tools = sorted((tool.name, tool.description or "", tool.parameters())
+                   for tool in normalize_tools(options.get("tools")))
+    return {"model": model if isinstance(model, str) else type(agent.client).__name__,
+            "instructions_sha256": digest(options.get("instructions") or ""),
+            "tools_sha256": digest(json.dumps(tools, sort_keys=True))}

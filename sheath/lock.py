@@ -561,6 +561,7 @@ def _running_defaults() -> dict[str, Any]:
     cfg = SheathConfig()
     out: dict[str, Any] = {}
     out.update(_flat("limits", cfg, exclude=_NOT_LIMITS))
+    out["agent.transcript"] = cfg.transcript
     for name in ("sandbox", "fetch", "search", "documents"):
         out.update(_flat(name, getattr(cfg, name)))
     for f in dataclasses.fields(SpawnPolicy):

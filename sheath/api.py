@@ -9,7 +9,7 @@ import os
 from contextlib import aclosing, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable
 
 from .config import SheathConfig
@@ -111,8 +111,13 @@ class Sheath:
                  behaviors: Behaviors | None = None,
                  prompt_overrides: PromptOverrides | None = None,
                  client_factory: Callable[[str], Any] | None = None,
-                 subagent_middleware: Callable[[str], Any] | None = None) -> None:
+                 subagent_middleware: Callable[[str], Any] | None = None,
+                 transcript_redact: Callable[[str], str] | None = None) -> None:
+        """``transcript_redact`` is applied to every string the session transcript records,
+        after sheath's own redaction (``SheathConfig.transcript``)."""
         check_behavior_types(behaviors, prompt_overrides)
+        if transcript_redact is not None and not callable(transcript_redact):
+            raise TypeError("transcript_redact must be a function that takes and returns a string")
         cfg = config or SheathConfig()
         if cfg.search.api_key is None:
             key = os.environ.get("TAVILY_API_KEY") or _dotenv_value("TAVILY_API_KEY")
@@ -140,6 +145,9 @@ class Sheath:
         # A profile-built Sheath's redaction of the secrets its MCP servers declare, applied
         # to a run's error text (Result.error).
         self._redact: Callable[[str], str] | None = None
+        self._transcript_redact = transcript_redact
+        # The secrets a profile declares, read anew for each conversation: kept out of transcripts.
+        self._secrets: Callable[[], Iterable[str]] = tuple
 
     def _make_client(self):
         if self._client is not None:
@@ -207,6 +215,7 @@ class Sheath:
                             f"{', '.join(unknown)}")
         kwargs = {k: v for k, v in kwargs.items()
                   if not (v is None and k in _NONE_DEFAULT_KEYWORDS)}
+        from .lock_capture import profile_secrets
         from .profile_build import _build
         from .profiles import Profile, load_profile
 
@@ -234,6 +243,7 @@ class Sheath:
         sheath = cls(**merged)
         sheath._lock_check = check
         sheath._redact = _declared_redactor(profile)
+        sheath._secrets = lambda: profile_secrets(profile)
         return sheath
 
     def _sessions(self):
@@ -345,7 +355,8 @@ class Sheath:
             prompt_overrides=(prompt_overrides if prompt_overrides is not None
                               else self._prompt_overrides),
             client_factory=self._subagent_client_factory(),
-            subagent_middleware=self._subagent_middleware)
+            subagent_middleware=self._subagent_middleware,
+            secrets=self._secrets(), transcript_redact=self._transcript_redact)
 
     async def agui_stream(self, input_data: dict, *, tools: list | None = None,
                           **agui_kwargs: Any) -> AsyncIterator[Any]:

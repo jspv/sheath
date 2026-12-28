@@ -67,8 +67,6 @@ _FIELD_DOCS: Mapping[str, str] = {
                                "for never.",
     "SheathConfig.keep_conversation_workspaces": "Keep a conversation's workspace on disk "
                                                  "after it closes or expires.",
-    "SheathConfig.transcript": "What the session transcript records: full, metadata (no "
-                               "content), or off.",
     "SandboxConfig.timeout_s": "Seconds one run_python call may take.",
     "SandboxConfig.max_memory_mb": "Memory limit for run_python, in MB.",
     "SandboxConfig.max_file_size_mb": "Largest file the code may write, in MB (local backend "

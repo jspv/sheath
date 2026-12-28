@@ -15,8 +15,8 @@ import stat
 import tempfile
 import threading
 import warnings
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Callable
@@ -40,6 +40,8 @@ from .sandbox import (
     SandboxExecutor, SandboxQuarantinedError, SandboxRuntimeUnavailable,
 )
 from .status import StatusBus, StatusEvent, bind_bus
+from .transcript import (Transcript, environment_secrets, record_agent, redact_values,
+                         transcript_middleware)
 
 if TYPE_CHECKING:
     from .delegation import Delegation
@@ -174,6 +176,10 @@ class Session:
     # Problems with tool results in the current turn, for the host (Result.warnings). One list
     # for the agent and its sub-agents; Conversation clears it when a turn starts.
     result_warnings: list[str] = field(default_factory=list, init=False, repr=False)
+    # The log of this session's runs; None when config.transcript is "off".
+    transcript: Transcript | None = field(default=None, init=False, repr=False)
+    # Why the transcript stopped, until a turn's Result.warnings has said so.
+    _transcript_failure: str | None = field(default=None, init=False, repr=False)
     # The agent tree and its tasks (sheath.delegation), created on first use.
     _delegation: Any = field(default=None, init=False, repr=False)
     # The subagent_max_concurrent semaphore, created lazily inside the running loop.
@@ -181,9 +187,14 @@ class Session:
 
     @classmethod
     def create(cls, config: SheathConfig, *, on_publish: OnPublish | None = None,
-               bundles: tuple[str, ...] | None = None) -> "Session":
+               bundles: tuple[str, ...] | None = None, secrets: Iterable[str] = (),
+               transcript_redact: Callable[[str], str] | None = None) -> "Session":
         """Open the workspace. Sandbox ``publish()`` is enabled only when ``on_publish`` is set
-        and the ``deliver`` bundle is selected (``bundles=None`` means all bundles)."""
+        and the ``deliver`` bundle is selected (``bundles=None`` means all bundles).
+
+        The transcript never holds ``secrets``, ``config.search.api_key`` or the values of
+        environment variables named like secrets; each string in it then goes through
+        ``transcript_redact``. This is best effort: see ``sheath.transcript``."""
         root, pre_existing = _resolve_root(config)
         # The root has to exist before the HandleStore, which has to exist before the
         # sandbox -- so it cannot simply be created last. Instead, a root this call brought
@@ -209,7 +220,23 @@ class Session:
         deliver = bundles is None or _DELIVER in _bundles.selected_bundles(bundles)
         if on_publish is not None and deliver and hasattr(sandbox, "publisher"):
             sandbox.publisher = session.publish   # enables publish() inside run_python
+        if config.transcript != "off":
+            session._open_transcript([*secrets, config.search.api_key, *environment_secrets()],
+                                     transcript_redact)
         return session
+
+    def _open_transcript(self, secrets: Iterable[str | None],
+                         redact: Callable[[str], str] | None) -> None:
+        self.transcript = Transcript(self.root, self.config.transcript,
+                                     on_failure=self._transcript_failed)
+        self.transcript.add_redactor(redact_values(secrets))
+        if redact is not None:
+            self.transcript.add_redactor(redact)
+        self.store.on_create = self.transcript.handle_created
+
+    def _transcript_failed(self, message: str) -> None:
+        self._transcript_failure = message
+        self.warn_result("transcript", message)
 
     @property
     def handles(self) -> dict[str, Any]:
@@ -259,6 +286,24 @@ class Session:
         _log.warning("%s: %s", tool, message)
         self.status_bus.emit(StatusEvent(tool=tool, message=f"warning: {message}"))
 
+    def start_turn(self) -> None:
+        """Forget the last turn's warnings, but not that the transcript stopped after it."""
+        self.result_warnings.clear()
+        if self._transcript_failure is not None:
+            self.result_warnings.append(f"transcript: {self._transcript_failure}")
+
+    def finish_turn(self, error: str | None) -> list[str]:
+        """Record the turn's outcome for the host, and return its warnings."""
+        if self.transcript is not None:
+            self.transcript.write("result", ok=error is None, error=error,
+                                  warnings=list(self.result_warnings))
+        self._transcript_failure = None
+        return list(self.result_warnings)
+
+    def streams_end_here(self) -> AbstractContextManager[None]:
+        """See ``Transcript.streams_end_here``."""
+        return nullcontext() if self.transcript is None else self.transcript.streams_end_here()
+
     @property
     def delegation(self) -> "Delegation":
         """This session's agent tree and tasks (``sheath.delegation.Delegation``)."""
@@ -285,7 +330,9 @@ class Session:
 
     async def aclose(self) -> None:
         """Cancel sub-agent tasks, close every connected MCP server, stop the store's reader
-        process, then honor the cleanup policy. In that order: no sub-agent outlives its MCP servers or its root.
+        process, close the transcript, then honor the cleanup policy. In that order: no sub-agent
+        outlives its MCP servers or its root, and the transcript has what ran until then. A task
+        that cannot be stopped is no longer recorded.
 
         Removing the root is best effort, as for ``Conversation.aclose``: an entry that cannot
         be removed is skipped, and a root left behind is logged as a warning, not raised."""
@@ -300,9 +347,14 @@ class Session:
                     pass
             self._mcp_connected.clear()
             await asyncio.to_thread(self.store.close)
+            self._close_transcript()
             if self.config.cleanup:
                 await asyncio.to_thread(_remove_root_locked, self.root, self.io_lock,
                                         getattr(self.sandbox, "check_quarantine", None))
+
+    def _close_transcript(self) -> None:
+        if self.transcript is not None:
+            self.transcript.close()
 
     def _unavailable_bundles(self) -> tuple[str, ...]:
         """Bundles that are selected-but-inert: ``deliver`` needs a host publish callback."""
@@ -736,7 +788,14 @@ class Session:
             todo_kwargs = {"disable_todo": False, "todo_provider": todo_provider(
                 render("behavior.todos", prompt_overrides),
                 WorkspaceTodoStore(self.todo_lists, _agent_path))}
-        return create_harness_agent(
+        # The recorder is outside the caller's middleware, so it sees what the agent gets from
+        # them. Its turn middleware goes outside the framework's too: one run is one turn,
+        # however often a loop repeats it. A model request the framework repeats is several.
+        turn, watchers = None, transcript_middleware(self)
+        if watchers:
+            turn, *watchers = watchers
+            maf_kwargs["middleware"] = [*watchers, *(maf_kwargs.get("middleware") or [])]
+        agent = create_harness_agent(
             client,
             name=name,
             harness_instructions=harness_instructions,
@@ -748,6 +807,11 @@ class Session:
             disable_web_search=True,
             **maf_kwargs,
         )
+        if turn is not None:
+            agent.middleware = [turn, *(agent.middleware or [])]
+            if not _agent_path:   # a sub-agent is described when it first runs
+                record_agent(self, agent)
+        return agent
 
     def _set_spawn_policy(self, spawn: "SpawnPolicy",
                           client_factory: Callable[[str], Any] | None, *,
@@ -886,6 +950,7 @@ class Session:
 
     def cleanup(self) -> None:
         self.store.close()
+        self._close_transcript()
         if self.root.exists():
             shutil.rmtree(self.root)
 

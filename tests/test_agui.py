@@ -307,3 +307,117 @@ def test_a_rejected_tool_result_is_reported_during_an_agui_turn(tmp_path):
     (reported,) = [v for v in statuses if v["tool"] == "greedy"]
     assert "max_spill_bytes" in reported["message"]
     assert len(warnings) == 1 and "greedy" in warnings[0]
+
+
+def _agui_input(messages, **extra):
+    return {"threadId": "t1", "runId": "r1", "state": {}, "tools": [], "context": [],
+            "forwardedProps": {}, "messages": messages, **extra}
+
+
+def _transcript(root):
+    import json
+
+    path = root / "t1" / ".sheath" / "transcript.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def _agui_sheath(tmp_path, client, **kw):
+    from sheath import Sheath, SheathConfig
+
+    return Sheath(SheathConfig(root_dir=tmp_path, keep_conversation_workspaces=True),
+                  client=client, bundles=("files",), **kw)
+
+
+@pytest.mark.skipif(not _HAS_AGUI, reason="needs the agui extra (ag-ui-protocol)")
+def test_agui_turn_is_recorded(tmp_path):
+    from sheath.testing import StubChatClient, text, tool_call
+
+    def ping() -> str:
+        """Ping."""
+        return "pong"
+
+    h = _agui_sheath(tmp_path, StubChatClient([
+        text("first answer"), [text("looking"), tool_call("ping", call_id="p1")],
+        text("second answer")]), tools=[ping])
+
+    async def run():
+        history = [{"id": "m1", "role": "user", "content": "first question"}]
+        async for _ in h.agui_stream(_agui_input(history)):
+            pass
+        history += [{"id": "m2", "role": "assistant", "content": "first answer"},
+                    {"id": "m3", "role": "user", "content": "second question"}]
+        async for _ in h.agui_stream(_agui_input(history)):
+            pass
+        await h.aclose_sessions()
+
+    asyncio.run(run())
+    lines = _transcript(tmp_path)
+    assert [x["event"] for x in lines] == [
+        "session", "turn_start", "model", "turn_end",
+        "turn_start", "model", "tool_call", "tool_result", "model", "turn_end"]
+    assert [x["task"] for x in lines if x["event"] == "turn_start"] == [
+        "first question", "second question"]
+    assert [x["text"] for x in lines if x["event"] == "model"] == [
+        "first answer", "looking", "second answer"]
+    assert [x["answer"] for x in lines if x["event"] == "turn_end"] == [
+        "first answer", "second answer"]
+
+
+@pytest.mark.skipif(not _HAS_AGUI, reason="needs the agui extra (ag-ui-protocol)")
+def test_agui_frontend_tool_result_is_recorded_with_the_next_turn(tmp_path):
+    from sheath.testing import StubChatClient, text, tool_call
+
+    h = _agui_sheath(tmp_path, StubChatClient([tool_call("pick", {"of": "x"}, "f1"),
+                                               text("blue it is")]))
+    tools = [{"name": "pick", "description": "Asks the user.",
+              "parameters": {"type": "object", "properties": {"of": {"type": "string"}}}}]
+
+    async def run():
+        history = [{"id": "m1", "role": "user", "content": "choose"}]
+        async for _ in h.agui_stream(_agui_input(history, tools=tools)):
+            pass
+        history += [{"id": "m2", "role": "assistant", "content": "", "toolCalls": [
+                        {"id": "f1", "type": "function",
+                         "function": {"name": "pick", "arguments": '{"of": "x"}'}}]},
+                    {"id": "m3", "role": "tool", "toolCallId": "f1", "content": "blue"}]
+        async for _ in h.agui_stream(_agui_input(history, tools=tools)):
+            pass
+        await h.aclose_sessions()
+
+    asyncio.run(run())
+    lines = _transcript(tmp_path)
+    assert [x["event"] for x in lines] == [
+        "session", "turn_start", "model", "tool_call", "turn_end",
+        "turn_start", "tool_result", "model", "turn_end"]
+    assert (lines[6]["id"], lines[6]["name"], lines[6]["result"]) == ("f1", "pick", "blue")
+    assert "choose" not in lines[5]["task"]          # not asked again
+
+
+@pytest.mark.skipif(not _HAS_AGUI, reason="needs the agui extra (ag-ui-protocol)")
+def test_agui_client_that_disconnects_is_recorded(tmp_path):
+    from agent_framework import ChatResponseUpdate
+
+    from sheath.testing import StubChatClient, text
+
+    class Slow(StubChatClient):
+        def _inner_get_response(self, *, messages, stream, options, **kwargs):
+            async def updates():
+                yield ChatResponseUpdate(role="assistant", contents=[text("part one")])
+                await asyncio.Event().wait()
+            return self._build_response_stream(updates())
+
+    h = _agui_sheath(tmp_path, Slow([text("x")]))
+
+    async def run():
+        events = h.agui_stream(_agui_input([{"id": "m1", "role": "user", "content": "go"}]))
+        async for event in events:
+            if "part one" in str(getattr(event, "delta", "")):
+                break
+        await asyncio.wait_for(events.aclose(), 10)
+        ended = [x["event"] for x in _transcript(tmp_path)].count("turn_end")
+        await h.aclose_sessions()
+        return ended
+
+    assert asyncio.run(run()) == 1          # as the turn ends, not when the conversation does
+    [end] = [x for x in _transcript(tmp_path) if x["event"] == "turn_end"]
+    assert end["ok"] is False and end["error"]

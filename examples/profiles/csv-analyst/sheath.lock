@@ -10,6 +10,7 @@ sheath = "0.5.1"
 
 [config]
 "agent.bundles" = ["code", "files"]
+"agent.transcript" = "full"
 "behaviors.plan" = true
 "behaviors.todos" = true
 "behaviors.verify" = true
@@ -39,7 +40,6 @@ sheath = "0.5.1"
 "limits.subagent_task_timeout_s" = 600.0
 "limits.tool_loop_max_consecutive_errors" = "none"
 "limits.tool_loop_max_iterations" = "none"
-"limits.transcript" = "full"
 "model.api_key" = "none"
 "model.api_version" = "none"
 "model.azure_endpoint" = "none"
