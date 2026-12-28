@@ -249,10 +249,12 @@ def test_a_failed_check_of_a_file_already_there_keeps_it(tmp_path, outcome):
 
 def test_closing_the_store_ends_a_check(tmp_path, monkeypatch):
     asked = tmp_path / "asked"
-    (tmp_path / "fake.py").write_text(      # gets ready, then never answers
+    fake = tmp_path / "reader" / "fake.py"      # not beside the workspace, where it is refused
+    fake.parent.mkdir()
+    fake.write_text(                            # gets ready, then never answers
         "import time\nprint('{\"ready\": true}', flush=True)\ninput()\n"
         f"open({str(asked)!r}, 'w').close()\ntime.sleep(60)\n")
-    monkeypatch.setattr("sheath.parquet_worker.__file__", str(tmp_path / "fake.py"))
+    monkeypatch.setattr("sheath.parquet_worker.__file__", str(fake))
     store = HandleStore(tmp_path / "root")
     pd.DataFrame({"a": [1]}).to_parquet(tmp_path / "payload")
     errors = []
