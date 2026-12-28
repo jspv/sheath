@@ -16,6 +16,7 @@ from pathlib import Path
 
 from .. import status, workspace
 from ..delegation import check_write
+from ..handles import HandleTamperedError
 from ..paths import safe_path
 from ..session import Session
 
@@ -105,7 +106,8 @@ def read_file(session: Session, path: str, start_line: int = 1, limit: int = _DE
     The result is capped at ``max_chars`` characters, and the file is streamed line by line
     with a per-line bound, so neither a huge file nor one enormous line is ever held whole.
     Only regular files are read (a FIFO or device would block or never end); a binary file
-    is refused with a pointer to ``run_python``.
+    is refused with a pointer to ``run_python``. So is a handle's file that was altered after
+    the handle was created.
     """
     if start_line < 1:
         raise ValueError("start_line is 1-based and must be at least 1")
@@ -115,10 +117,14 @@ def read_file(session: Session, path: str, start_line: int = 1, limit: int = _DE
         target = safe_path(session.root, path)
         fd = _open_checked(target, os.O_RDONLY, path)
         try:
+            rel = target.relative_to(session.root).as_posix()
+            try:   # a script may have altered a stored result; checked on the fd read below
+                session.store.verify_file(rel, fd=fd)
+            except HandleTamperedError as e:
+                raise ValueError(str(e)) from e
             if b"\0" in os.read(fd, _BINARY_PROBE_BYTES):
                 raise ValueError(f"{path!r} is a binary file; open it inside run_python "
                                  "instead of reading it as text")
-            rel = target.relative_to(session.root).as_posix()
             agent = status.current_agent()
             # The whole file, whatever range is returned; only when the guard needs it.
             digest = _hash_fd(fd) if _written_by_other(session, rel, agent) else None

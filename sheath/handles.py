@@ -93,17 +93,38 @@ def _digest_file(path: Path) -> str:
     (a false pass). Handle digests are re-derived on rehydrate, so this only affects a
     digest held across a code upgrade within one process.
     """
-    h = hashlib.sha256()
     with path.open("rb") as f:
-        size = os.fstat(f.fileno()).st_size
-        h.update(f"{size}:".encode())
-        if size <= 2 * _DIGEST_BYTES:
-            h.update(f.read())
-        else:
-            h.update(f.read(_DIGEST_BYTES))
-            f.seek(size - _DIGEST_BYTES)
-            h.update(f.read(_DIGEST_BYTES))
+        return _digest_fd(f.fileno())
+
+
+def _digest_fd(fd: int) -> str:
+    """``_digest_file`` of an already open file. Its read position is not moved."""
+    h = hashlib.sha256()
+    size = os.fstat(fd).st_size
+    h.update(f"{size}:".encode())
+    if size <= 2 * _DIGEST_BYTES:
+        h.update(_pread(fd, 2 * _DIGEST_BYTES + 1, 0))   # + 1: a file that grew differs
+    else:
+        h.update(_pread(fd, _DIGEST_BYTES, 0))
+        h.update(_pread(fd, _DIGEST_BYTES, size - _DIGEST_BYTES))
     return _DIGEST_TAG + h.hexdigest()
+
+
+def _pread(fd: int, length: int, offset: int) -> bytes:
+    """Up to ``length`` bytes at ``offset``, fewer only at the end of the file."""
+    data = bytearray()
+    while len(data) < length:
+        chunk = os.pread(fd, length - len(data), offset + len(data))
+        if not chunk:
+            break
+        data += chunk
+    return bytes(data)
+
+
+def file_signature(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    """Which file this is and when it last changed. Unlike the modification time, the change
+    time cannot be set back by the process that changed the file."""
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
 def _joined(*notes: str | None) -> str | None:
@@ -273,6 +294,75 @@ class Handle:
         _fit(out, longest, max_chars, build)
         if len(json.dumps(out)) > max_chars:  # no room even for the marker
             out["preview"] = ""
+
+
+class HandleFileCheck:
+    """Refuses altered handle files to tools that read files by path rather than by id.
+
+    A file is a handle's if it has the handle's path, or is the same file on disk as what is
+    at that path now: another spelling, letter case, symlinked directory or hard link. Every
+    handle is looked at once, when this is made, so checking many files stays cheap. Make it
+    before a scan: a handle file that changed since is refused even if its bytes are back.
+    """
+
+    def __init__(self, root: Path, handles: list[Handle]) -> None:
+        self._root = root
+        self._by_path: dict[str, list[Handle]] = {}
+        self._by_file: dict[tuple[int, int], list[Handle]] = {}
+        self._before: dict[str, tuple[int, int, int, int, int]] = {}
+        for handle in handles:
+            if handle.digest is None:   # nothing to compare against, as in get()
+                continue
+            self._by_path.setdefault(handle.path, []).append(handle)
+            try:
+                st = os.stat(root / handle.path)
+            except OSError:
+                continue
+            self._before[handle.id] = file_signature(st)
+            self._by_file.setdefault((st.st_dev, st.st_ino), []).append(handle)
+
+    def check(self, rel: str, fd: int | None = None) -> tuple[int, int, int, int, int] | None:
+        """Raise ``HandleTamperedError`` if the file at ``rel`` (relative to the root) is a
+        handle's and no longer holds its bytes. Pass the descriptor the file will be read
+        from as ``fd``, so that the file checked is the file read.
+
+        Returns the signature of a handle file that passed, to compare if it is opened
+        again, and ``None`` for any other file, including one that cannot be opened.
+        """
+        if fd is None:
+            try:
+                own = os.open(safe_path(self._root, rel), os.O_RDONLY | os.O_NONBLOCK)
+            except FileNotFoundError:
+                for handle in self._by_path.get(rel, ()):
+                    if handle.id in self._before:   # it was there when this was made
+                        raise HandleTamperedError(handle.id, handle.path) from None
+                return None
+            except (OSError, ValueError):
+                return None   # whoever reads it next reports why
+            try:
+                return self.check(rel, own)
+            finally:
+                os.close(own)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        matches = self._by_path.get(rel, []) + self._by_file.get((st.st_dev, st.st_ino), [])
+        if not matches:
+            return None
+        digest = _digest_fd(fd)
+        for handle in matches:
+            if digest != handle.digest or self._changed(handle):
+                raise HandleTamperedError(handle.id, handle.path)
+        return file_signature(st)
+
+    def _changed(self, handle: Handle) -> bool:
+        before = self._before.get(handle.id)
+        if before is None:
+            return False
+        try:
+            return file_signature(os.stat(self._root / handle.path)) != before
+        except OSError:
+            return True
 
 
 class HandleStore:
@@ -876,6 +966,18 @@ class HandleStore:
         path = safe_path(self.root, handle.path)  # defense-in-depth before any read
         self._verify_digest(handle, path)
         return path
+
+    def file_check(self) -> HandleFileCheck:
+        """A check of the files of the handles held now; see ``HandleFileCheck``."""
+        with self._lock:
+            handles = list(self._handles.values())
+        return HandleFileCheck(self.root, handles)
+
+    def verify_file(self, rel: str, *, fd: int | None = None) -> None:
+        """Digest-check the file at ``rel``, a path relative to the root, if it belongs to a
+        handle; do nothing for any other file. Raises ``HandleTamperedError``. With ``fd``,
+        the open file is checked, so the caller reads what was checked."""
+        self.file_check().check(rel, fd)
 
     def get(self, handle_id: str) -> Any:
         """The stored value. A dataframe is first loaded by a separate process, since sandboxed

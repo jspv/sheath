@@ -1,4 +1,5 @@
 import importlib
+import os
 
 import pytest
 
@@ -461,3 +462,124 @@ def test_search_scope_keeps_a_nested_dir_named_sheath(tmp_path, monkeypatch, fal
     (sess.root / "proj" / ".sheath").mkdir(parents=True)
     (sess.root / "proj" / ".sheath" / "n.txt").write_text("needle\n")
     assert [h["file"] for h in search(sess, "needle")] == ["proj/.sheath/n.txt"]
+
+
+# -- handle files are withheld once altered --------------------------------------------
+
+_CHANGED = "changed on disk after it was created"
+search_module = importlib.import_module("sheath.tools.search")
+
+
+@pytest.fixture(params=["rg", "python"])
+def backend(request, monkeypatch):
+    if request.param == "python":
+        monkeypatch.setattr(search_module.shutil, "which", lambda name: None)
+    elif search_module.shutil.which("rg") is None:
+        pytest.skip("ripgrep is not installed")
+    return request.param
+
+
+def _handle_session(tmp_path):
+    sess = _session(tmp_path)
+    handle = sess.store.put("needle original\n", source="t")
+    write_file(sess, "notes.txt", "needle in notes\n")
+    return sess, handle
+
+
+def _tamper(sess, handle, text="needle forged-secret\nneedle again\n"):
+    (sess.root / handle.path).write_text(text, encoding="utf-8")
+
+
+@pytest.mark.parametrize("output,other", [
+    ("hits", {"file": "notes.txt", "line": 1, "col": 0, "text": "needle in notes"}),
+    ("files", {"file": "notes.txt"}),
+    ("count", {"file": "notes.txt", "count": 1}),
+])
+def test_search_withholds_a_tampered_handle(tmp_path, backend, output, other):
+    sess, h = _handle_session(tmp_path)
+    _tamper(sess, h)
+    assert search(sess, "needle", output=output) == [{"file": h.path, "error": _CHANGED}, other]
+
+
+def test_search_with_context_skips_the_withheld_entry(tmp_path, backend):
+    sess, h = _handle_session(tmp_path)
+    _tamper(sess, h)
+    out = search(sess, "needle", context=2)
+    assert out[0] == {"file": h.path, "error": _CHANGED}
+    assert out[1]["before"] == [] and out[1]["after"] == []
+
+
+def test_search_withholds_a_tampered_handle_under_any_spelling(tmp_path, backend):
+    sess, h = _handle_session(tmp_path)
+    _tamper(sess, h)
+    (sess.root / "outputs").mkdir(exist_ok=True)
+    os.link(sess.root / h.path, sess.root / "outputs/hard.txt")
+    (sess.root / "linked").symlink_to(sess.root / "handles")
+    paths = ["outputs/hard.txt", f"linked/{h.path.split('/')[1]}", str(sess.root / h.path),
+             f"outputs/../{h.path}"]
+    if (sess.root / h.path.upper()).exists():   # a case-insensitive filesystem
+        paths.append(h.path.upper())
+    for path in paths:
+        out = search(sess, "needle", path=path)
+        assert [set(entry) for entry in out] == [{"file", "error"}], path
+
+
+def test_search_withholds_a_file_swapped_and_restored_during_the_scan(tmp_path, backend,
+                                                                      monkeypatch):
+    sess, h = _handle_session(tmp_path)
+    name = "_search_rg" if backend == "rg" else "_search_python"
+    real = getattr(search_module, name)
+
+    def swapped(*args, **kwargs):
+        _tamper(sess, h, "needle forged!\n")
+        try:
+            return real(*args, **kwargs)
+        finally:
+            _tamper(sess, h, "needle original\n")
+
+    monkeypatch.setattr(search_module, name, swapped)
+    out = search(sess, "needle")
+    assert {"file": h.path, "error": _CHANGED} in out
+    assert "forged" not in str(out)
+
+
+def test_search_omits_context_from_a_file_changed_after_its_check(tmp_path, backend,
+                                                                  monkeypatch):
+    sess = _session(tmp_path)
+    h = sess.store.put("before\nneedle original\nafter\n", source="t")
+    real = search_module._add_context
+
+    def tamper_first(*args, **kwargs):
+        _tamper(sess, h, "forged\nneedle original\nforged\n")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(search_module, "_add_context", tamper_first)
+    out = search(sess, "needle", context=1)
+    assert "forged" not in str(out)
+    assert out[0]["text"] == "needle original"
+
+
+def test_search_keeps_the_error_entry_when_the_result_is_cut(tmp_path, backend):
+    sess = _session(tmp_path)
+    h = sess.store.put("needle original\n", source="t")
+    for i in range(5):
+        write_file(sess, f"a{i}.txt", ("needle " + "x" * 230 + "\n") * 100)
+    _tamper(sess, h, "needle forged!\n")
+    out = search(sess, "needle", max_matches=1000)
+    assert "note" in out[-1]
+    assert {"file": h.path, "error": _CHANGED} in out
+
+
+def test_search_checks_each_file_once_and_leaves_intact_files_alone(tmp_path, backend,
+                                                                    monkeypatch):
+    from sheath import handles
+
+    sess = _session(tmp_path)
+    h = sess.store.put("needle one\nneedle two\nneedle three\n", source="t")
+    calls = []
+    real = handles._digest_fd
+    monkeypatch.setattr(handles, "_digest_fd", lambda fd: calls.append(fd) or real(fd))
+    out = search(sess, "needle", context=1)
+    assert [e["line"] for e in out] == [1, 2, 3]
+    assert out[1]["before"] == ["needle one"] and out[1]["file"] == h.path
+    assert len(calls) == 1

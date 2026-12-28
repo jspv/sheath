@@ -16,6 +16,7 @@ import threading
 from pathlib import Path
 
 from .. import workspace
+from ..handles import HandleFileCheck, HandleTamperedError, file_signature
 from ..paths import safe_path
 from ..procio import run_bounded
 from ..session import Session
@@ -32,6 +33,7 @@ _MAX_SEARCH_RESULT_CHARS = 60_000
 _SNIPPET_WIDTH = 240  # cap each hit's text so a single huge line can't flood context
 _MAX_CONTEXT = 10     # neighbouring lines per side a hit may carry
 _OUTPUTS = ("hits", "files", "count")
+_CHANGED = "changed on disk after it was created"
 _STATE_DIR = ".sheath"  # the root's harness state: never searched, as list_files never lists it
 
 
@@ -47,11 +49,12 @@ def _snippet(line: str, col: int) -> str:
 
 
 def _fit(hits: list[dict]) -> list[dict]:
-    """Keep the longest prefix of ``hits`` whose JSON stays under the result budget."""
+    """Keep the longest prefix of ``hits`` whose JSON stays under the result budget. Error
+    entries lead the list and are never cut."""
     size = 0
     for i, hit in enumerate(hits):
         size += len(json.dumps(hit)) + 2
-        if size > _MAX_SEARCH_RESULT_CHARS:
+        if size > _MAX_SEARCH_RESULT_CHARS and "error" not in hit:
             return hits[:i] + [{"note": f"{len(hits) - i} more matches omitted; narrow the "
                                         "pattern or the path"}]
     return hits
@@ -89,6 +92,9 @@ def search(session: Session, pattern: str, path: str = ".", glob: str | None = N
     and ignore-listed paths included (a ``.git/`` directory too), except the root's
     ``.sheath/``. Uses ripgrep if installed, else a Python scan. Links, special files and
     files over 50 MiB are skipped.
+
+    A handle's file altered after the handle was created yields only ``{"file", "error"}``,
+    listed first.
     """
     if output not in _OUTPUTS:
         raise ValueError(f"output must be one of {', '.join(map(repr, _OUTPUTS))}")
@@ -105,6 +111,7 @@ def search(session: Session, pattern: str, path: str = ".", glob: str | None = N
         rel = base.relative_to(session.root).parts
         if rel and rel[0] == _STATE_DIR:
             return []   # ripgrep searches an explicit path even when a glob excludes it
+        check = session.store.file_check()   # before the scan, to see changes during it
         rg = shutil.which("rg")
         if rg:
             hits = _search_rg(rg, session.root, base, pattern, glob, ignore_case, max_matches,
@@ -112,22 +119,44 @@ def search(session: Session, pattern: str, path: str = ".", glob: str | None = N
         else:
             hits = _search_python(session.root, base, pattern, ignore_case, max_matches, glob,
                                   output)
+        hits, checked = _withhold_altered(hits, check)
         if context:
-            _add_context(session.root, hits, context)
+            _add_context(session.root, hits, context, checked)
         return _fit(hits)
 
 
-def _add_context(root: Path, hits: list[dict], context: int) -> None:
+def _withhold_altered(hits: list[dict], check: HandleFileCheck) -> tuple[list[dict], dict]:
+    """Replace everything found in an altered handle file with one error entry, ahead of the
+    other results. Also returns the signatures of the handle files that passed."""
+    seen: dict = {}   # file -> what the check returned, or False if refused
+    errors: list[dict] = []
+    kept: list[dict] = []
+    for hit in hits:
+        rel = hit["file"]
+        if rel not in seen:
+            try:
+                seen[rel] = check.check(rel)
+            except HandleTamperedError:
+                seen[rel] = False
+                errors.append({"file": rel, "error": _CHANGED})
+        if seen[rel] is not False:
+            kept.append(hit)
+    return errors + kept, {rel: signature for rel, signature in seen.items() if signature}
+
+
+def _add_context(root: Path, hits: list[dict], context: int, checked: dict) -> None:
     """Attach ``before``/``after`` lines to each hit, in place.
 
     Done here rather than per backend so rg and the Python scan give identical context. Each
     file with hits is read once, line by line with a per-line bound, and only up to the last
-    line any of its hits needs. Called under ``file_io``, so the file cannot change between
-    the scan and this read; a file that can no longer be opened just gets no context.
+    line any of its hits needs. Called under ``file_io``, so no tool or script run changes the
+    file between the scan and this read; a file that can no longer be opened just gets no
+    context, and so does a handle file that no longer has the signature in ``checked``.
     """
     by_file: dict[str, list[dict]] = {}
     for hit in hits:
-        by_file.setdefault(hit["file"], []).append(hit)
+        if "error" not in hit:
+            by_file.setdefault(hit["file"], []).append(hit)
     for rel, file_hits in by_file.items():
         wanted: dict[int, str] = {}
         need = {n for h in file_hits for n in range(h["line"] - context, h["line"] + context + 1)}
@@ -146,6 +175,8 @@ def _add_context(root: Path, hits: list[dict], context: int) -> None:
                     break
                 if lineno in need:
                     wanted[lineno] = _snippet(line, 0)
+            if rel in checked and file_signature(os.fstat(fh.fileno())) != checked[rel]:
+                continue
         for hit in file_hits:
             n = hit["line"]
             hit["before"] = [wanted[i] for i in range(n - context, n) if i in wanted]
