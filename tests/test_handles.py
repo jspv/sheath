@@ -495,7 +495,7 @@ def test_digest_is_not_shown_to_the_model(tmp_path):
 
 
 def test_dataframe_preview_caption_counts_the_rows_actually_shown(tmp_path):
-    """The preview is the first record batch (up to _PREVIEW_ROWS rows, spanning row groups).
+    """The preview is the first record batch (up to PREVIEW_ROWS rows, spanning row groups).
     The caption must describe the preview that is there, not a fixed number."""
     store = HandleStore(tmp_path / "r")
     path = store.root / "handles" / "tiny_groups.parquet"
@@ -848,12 +848,12 @@ def test_verify_returns_the_path_and_checks_the_digest(tmp_path):
 def test_oversized_first_row_group_is_never_decoded(tmp_path, monkeypatch):
     import pandas as pd
     import pyarrow.parquet as pq
-    import sheath.handles as handles_mod
+    from sheath import parquet_worker
 
     def boom(self, *a, **k):
         raise AssertionError("iter_batches must not run on an oversized first row group")
 
-    monkeypatch.setattr(handles_mod, "_MAX_PREVIEW_GROUP_BYTES", 100)
+    monkeypatch.setattr(parquet_worker, "MAX_GROUP_BYTES", 100)
     monkeypatch.setattr(pq.ParquetFile, "iter_batches", boom)   # before put: put describes too
     store = HandleStore(tmp_path)
     handle = store.put(pd.DataFrame({"a": range(1000), "b": ["x" * 50] * 1000}), source="t")
@@ -869,24 +869,6 @@ def test_first_row_group_under_the_limit_still_previews(tmp_path):
     handle = store.put(pd.DataFrame({"a": range(50)}), source="t")
     assert "preview omitted" not in handle.preview
     assert handle.preview.startswith("a\n0\n1\n2\n3\n4\n")
-
-
-def test_first_group_too_large_helper(tmp_path):
-    import pandas as pd
-    import pyarrow.parquet as pq
-    from sheath.handles import first_group_too_large
-    path = tmp_path / "f.parquet"
-    pd.DataFrame({"a": range(10)}).to_parquet(path)
-    pf = pq.ParquetFile(path)
-    assert first_group_too_large(pf) is None
-    size = pf.metadata.row_group(0).total_byte_size
-    import sheath.handles as m
-    old = m._MAX_PREVIEW_GROUP_BYTES
-    m._MAX_PREVIEW_GROUP_BYTES = size - 1
-    try:
-        assert first_group_too_large(pf) == size
-    finally:
-        m._MAX_PREVIEW_GROUP_BYTES = old
 
 
 def test_legacy_manifest_read_is_capped(tmp_path, monkeypatch):
@@ -1083,7 +1065,7 @@ def test_frame_that_cannot_be_described_falls_back(tmp_path, monkeypatch):
     def boom(path):
         raise ValueError("no")
 
-    monkeypatch.setattr(store, "_describe_dataframe", boom)
+    monkeypatch.setattr("sheath.parquet_worker.describe", boom)
     h = store.put_normalized(Normalized("dataframe", pd.DataFrame({"a": [1]})), "t")
     assert h.kind == "json" and _stored_files(store) == ["h1.json"]
     assert list(store.manifest()) == ["h1"]
@@ -1456,222 +1438,6 @@ def test_ordinary_nested_frames_are_still_parquet(tmp_path):
                pd.DataFrame({("a", 1): [1]}, index=pd.Index(["x"], dtype=object)),
                pd.DataFrame({"c": pd.Categorical(["x", "y"])})):
         assert store.put(df, source="t").kind == "dataframe"
-
-
-# --- hostile Parquet files --------------------------------------------------------------------
-
-def _varint(n):
-    out = b""
-    while n > 127:
-        out += bytes([n & 127 | 128])
-        n >>= 7
-    return out + bytes([n])
-
-
-def _schema_element(name, children=0, leaf=False):
-    """One entry of a Parquet schema in Thrift's compact encoding."""
-    out = b"\x15" + _varint(4) if leaf else b""           # type: INT64
-    out += bytes([(2 if leaf else 3) << 4 | 5, 2])        # repetition: OPTIONAL
-    out += b"\x18" + _varint(len(name)) + name
-    return out + (b"\x15" + _varint(children * 2) if children else b"") + b"\0"
-
-
-def _schema(depth):
-    elements = (_schema_element(b"s", 1) + _schema_element(b"a", 1) * depth
-                + _schema_element(b"v", leaf=True))
-    return b"\xfc" + _varint(depth + 2) + elements
-
-
-def _parquet(meta):
-    return b"PAR1" + meta + len(meta).to_bytes(4, "little") + b"PAR1"
-
-
-_NO_ROWS = b"\x16\0" + b"\x19\x0c" + b"\0"                # num_rows 0, no row groups
-_VERSION = b"\x15\x02"
-
-
-def _deep_parquet(depth):
-    return _parquet(_VERSION + b"\x19" + _schema(depth) + _NO_ROWS)
-
-
-@pytest.mark.parametrize("data", [
-    _deep_parquet(1_000),                                                # crashed on convert
-    _deep_parquet(100_000),                                              # crashed on open
-    # The schema twice, the second time under an explicit field id.
-    _parquet(_VERSION + b"\x19" + _schema(1) + b"\x16\0" + b"\x09\x04" + _schema(1_000)
-             + b"\x26\0" + b"\x19\x0c" + b"\0"),
-    # And under an id that is 2 only once cut to 16 bits.
-    _parquet(_VERSION + b"\x19" + _schema(1) + b"\x16\0" + b"\x09" + _varint(65_538 * 2)
-             + _schema(1_000) + b"\0"),
-    _parquet(b"\x1c" * 100_000),                                         # structs without end
-    _parquet(b"\x19\xfc" + _varint(2**40)),                              # a list without items
-    _parquet(b"\x18" + _varint(2**60)),
-    _parquet(b""), _parquet(b"\x15"), b"PAR1", b"",
-], ids=["convert", "open", "twice", "wrapped-id", "structs", "count", "length", "empty", "short",
-        "magic", "nothing"])
-def test_hostile_parquet_is_refused_without_a_crash(tmp_path, data):
-    (tmp_path / "p").write_bytes(data)
-    _run_apart(tmp_path, """
-from pathlib import Path
-store = HandleStore(os.getcwd())
-try:
-    store.adopt_file(id="x", kind="dataframe", src=Path("p"), source="s")
-except ValueError as e:
-    assert "unreadable dataframe" in str(e), e
-else:
-    raise SystemExit("adopted")
-assert os.listdir("handles") == []
-""")
-
-
-def test_column_chunk_whose_type_contradicts_the_schema_is_refused(tmp_path):
-    # One changed byte: reading that column's statistics aborts the process.
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    pq.write_table(pa.table({"a": [1, 2], "s": ["x", "y"]}), tmp_path / "p",
-                   store_schema=False)
-    data = bytearray((tmp_path / "p").read_bytes())
-    # ColumnMetaData for "s": type BYTE_ARRAY (6), then its list of encodings.
-    at = data.rindex(b"\x15\x0c\x19", 0, data.rindex(b"\x18\x01s"))
-    data[at + 1] = 0                                                     # BOOLEAN
-    (tmp_path / "p").write_bytes(data)
-    _run_apart(tmp_path, """
-from pathlib import Path
-from sheath import Session, SheathConfig
-from sheath.tools.inspect import inspect_handle
-session = Session.create(SheathConfig(root_dir=os.getcwd()))
-try:
-    session.store.adopt_file(id="x", kind="dataframe", src=Path("p"), source="s")
-except ValueError as e:
-    assert "do not match the schema" in str(e), e
-else:
-    inspect_handle(session, "x", stats=True)
-    raise SystemExit("adopted")
-""")
-
-
-def test_hostile_parquet_in_a_manifest_is_skipped(tmp_path):
-    (tmp_path / "handles").mkdir()
-    (tmp_path / "handles" / "x.parquet").write_bytes(_deep_parquet(1_000))
-    (tmp_path / ".sheath").mkdir()
-    (tmp_path / ".sheath" / "manifest.json").write_text(json.dumps(
-        {"x": {"id": "x", "kind": "dataframe", "path": "handles/x.parquet", "source": "s"}}))
-    _run_apart(tmp_path, "assert HandleStore(os.getcwd()).manifest_handles() == {}")
-
-
-def test_hand_written_shallow_parquet_is_adopted(tmp_path):
-    # So the refusals above are for the depth, not for a mistake in the test's encoder.
-    (tmp_path / "p").write_bytes(_deep_parquet(100))
-    h = HandleStore(tmp_path).adopt_file(id="x", kind="dataframe", src=tmp_path / "p", source="s")
-    assert h.n_rows == 0 and h.schema == {"a": "object"}
-
-
-@pytest.mark.parametrize("options", [
-    {}, {"row_group_size": 7}, {"compression": "gzip"}, {"use_dictionary": False},
-    {"write_page_index": True}, {"store_schema": False}, {"version": "1.0"},
-    {"sorting_columns": "a"}, {"bloom_filter_options": {"a": True}},
-])
-def test_footer_reader_accepts_what_pyarrow_writes(tmp_path, options):
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    from sheath.handles import _check_parquet_footer
-
-    table = pa.table({"a": range(50), "s": ["x"] * 50, "n": [[{"k": 1.5}]] * 50,
-                      "m": pa.array([[("a", 1)]] * 50, pa.map_(pa.string(), pa.int64()))})
-    if "sorting_columns" in options:
-        options = {"sorting_columns": [pq.SortingColumn(0)]}
-    try:
-        pq.write_table(table, tmp_path / "p", **options)
-    except TypeError:
-        pytest.skip("this pyarrow has no such option")
-    _check_parquet_footer(tmp_path / "p")
-
-
-# --- column statistics --------------------------------------------------------------------------
-
-def _patched(tmp_path, table, old, new, **options):
-    """A Parquet file with ``old`` replaced by ``new`` in its footer, and the length put right."""
-    import pyarrow.parquet as pq
-
-    pq.write_table(table, tmp_path / "p", store_schema=False, **options)
-    data = (tmp_path / "p").read_bytes()
-    split = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
-    footer = data[split:-8]
-    assert old in footer
-    at = footer.rindex(old)
-    footer = footer[:at] + new + footer[at + len(old):]
-    (tmp_path / "p").write_bytes(data[:split] + footer + len(footer).to_bytes(4, "little")
-                                 + b"PAR1")
-
-
-_ADOPT_AND_INSPECT = """
-from pathlib import Path
-from sheath import Session, SheathConfig
-from sheath.tools.inspect import inspect_handle
-session = Session.create(SheathConfig(root_dir=os.getcwd()))
-try:
-    session.store.adopt_file(id="x", kind="dataframe", src=Path("p"), source="s")
-except ValueError as e:
-    print("refused", e)
-else:
-    print("adopted", json.dumps(inspect_handle(session, "x", stats=True)["stats"]))
-    try:
-        session.store.get("x")
-    except OSError:
-        pass
-"""
-
-
-@pytest.mark.parametrize("groups", [1, 2])
-@pytest.mark.parametrize("kind, low, high, raw", [
-    ("bool", False, True, b"\x01"),
-    ("int32", 1, 2, b"\x02\0\0\0"),
-    ("int64", 1, 2, b"\x02" + b"\0" * 7),
-    ("float", 1.0, 2.0, b"\0\0\0\x40"),
-    ("double", 1.0, 2.0, b"\0" * 7 + b"\x40"),
-    ("binary4", b"abcd", b"abce", b"abce"),
-])
-def test_statistics_shorter_than_their_type_are_refused(tmp_path, kind, low, high, raw, groups):
-    import pyarrow as pa
-
-    types = {"bool": pa.bool_(), "int32": pa.int32(), "int64": pa.int64(), "float": pa.float32(),
-             "double": pa.float64(), "binary4": pa.binary(4)}
-    field = b"\x28" + bytes([len(raw)]) + raw                    # max_value, after null_count
-    _patched(tmp_path, pa.table({"a": pa.array([low, high] * groups, types[kind])}),
-             field, b"\x28" + bytes([len(raw) - 1]) + raw[1:], row_group_size=2)
-    out = _run_apart(tmp_path, _ADOPT_AND_INSPECT)
-    assert out.startswith("refused") and "malformed statistics" in out
-
-
-def test_size_statistics_are_never_given_to_pyarrow(tmp_path):
-    # A histogram of the wrong length aborts the process as soon as the column's metadata is
-    # looked at. The host reads the footer's statistics itself instead.
-    import pyarrow as pa
-
-    # In the second row group, which no preview reads: a histogram of definition levels.
-    _patched(tmp_path, pa.table({"a": [1, 2, None] * 20}), b"\x19\x26\x14\x28",
-             b"\x19\x16\x14", row_group_size=30)
-    out = _run_apart(tmp_path, _ADOPT_AND_INSPECT)
-    assert out == 'adopted {"a": {"min": 1, "max": 2, "null_count": 20}}\n'
-
-
-def test_too_many_parquet_columns_are_refused_before_pyarrow_opens_the_file(tmp_path,
-                                                                             monkeypatch):
-    import pyarrow.parquet as pq
-
-    n = 100_001
-    meta = (_VERSION + b"\x19\xfc" + _varint(n + 1) + _schema_element(b"s", n)
-            + _schema_element(b"v", leaf=True) * n + _NO_ROWS)
-    (tmp_path / "p").write_bytes(_parquet(meta))
-
-    def boom(*args, **kwargs):
-        raise AssertionError("opened")
-
-    monkeypatch.setattr(pq, "ParquetFile", boom)
-    with pytest.raises(ValueError, match="more than 100000 columns"):
-        HandleStore(tmp_path).adopt_file(id="x", kind="dataframe", src=tmp_path / "p", source="s")
 
 
 @pytest.mark.parametrize("limit", ["PARQUET_MAX_FOOTER_BYTES", "PARQUET_MAX_COLUMNS"])

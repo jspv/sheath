@@ -1062,7 +1062,7 @@ def test_rejected_records_are_named_with_a_reason(tmp_path):
     assert error.startswith("sheath: 6 handle record(s) rejected")
     assert "bad-kind (unknown handle kind: 'exe')" in error
     assert "gone (handle payload is missing)" in error
-    assert "no-table (unreadable dataframe handle payload: not a Parquet file)" in error
+    assert "no-table (unreadable dataframe handle payload: ArrowInvalid: " in error
     assert "no-file (the record has no 'file')" in error
     assert "sixth" not in error and error.endswith("...")
     assert str(tmp_path) not in error and "\n" not in error and "\x1b" not in error
@@ -1086,7 +1086,7 @@ def test_wide_frame_is_saved_as_json_not_lost(tmp_path, last):
     assert store.get(hid)["data"][2][-1] == 119_999.0
 
 
-def test_many_hostile_footers_cannot_stall_the_host(tmp_path, monkeypatch):
+def test_many_files_that_crash_the_reader_cannot_stall_the_host(tmp_path, monkeypatch):
     import time
 
     from sheath import sandbox
@@ -1094,8 +1094,11 @@ def test_many_hostile_footers_cannot_stall_the_host(tmp_path, monkeypatch):
     monkeypatch.setattr(sandbox, "_MAX_INGEST_S", 1.0)
     sb, _ = _sandbox(tmp_path)
     code = _forge(
-        "body = b'\\x19\\xfc' + b'\\x80\\x80\\x20' + b'\\0' * 2**19 + b'\\x1d'\n"
-        "open(run + '/a', 'wb').write(b'PAR1' + body + len(body).to_bytes(4, 'little') + b'PAR1')\n"
+        "import pyarrow as pa, pyarrow.parquet as pq\n"
+        "t = pa.list_(pa.int32(), 2)\n"
+        "field = pa.field('a', t, metadata={'ARROW:extension:name': 'arrow.fixed_shape_tensor',\n"
+        "                                   'ARROW:extension:metadata': '[' * 200_000})\n"
+        "pq.write_table(pa.table([pa.array([[1, 2]], t)], schema=pa.schema([field])), run + '/a')\n"
         "for i in range(2000):\n"
         "    os.link(run + '/a', run + f'/f{i}')\n"
         "    f.write(json.dumps({'id': f'x{i}', 'kind': 'dataframe', 'file': f'f{i}'}) + '\\n')\n")

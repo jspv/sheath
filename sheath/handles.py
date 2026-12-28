@@ -4,30 +4,31 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import mimetypes
 import os
 import re
 import stat
 import tempfile
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any
 
-from . import workspace
+from . import parquet_worker, workspace
+from .parquet_worker import ParquetRefusedError, ParquetWorker, ParquetWorkerUnavailableError
 from .paths import PathEscapesRootError, safe_path
-from .runtime import _normalize
 from .runtime._normalize import (
-    MAX_DEPTH,
     Normalized,
     TooLarge,
     Unconvertible,
     frame_as_json,
     parquet_can_hold,
+    parquet_fits,
 )
 
-_PREVIEW_CHARS = 800  # dataframe and uploaded-input previews
+_PREVIEW_CHARS = 800  # uploaded-input previews
 # json and text previews: whole up to this many characters, else the head and the tail.
 _TEXT_WHOLE_CHARS = 2000
 _TEXT_END_CHARS = 1000
@@ -38,15 +39,9 @@ _SUMMARY_STRING_CHARS = 500  # serialized; source and note are cut first in a lo
 # Summary fields that may be cut short once the schema and preview have been. ``id``, ``kind``
 # and the counts are never touched.
 _TRIMMABLE = ("source", "note", "description", "content_type", "path", "input_id")
-_PREVIEW_ROWS = 5
-_MAX_SCHEMA_COLS = 200
-_MAX_COL_NAME_CHARS = 128
 _MAX_SOURCE_CHARS = 200
 _DIGEST_BYTES = 64 * 1024
 _MAX_LEGACY_MANIFEST_BYTES = 8 * 1024 * 1024   # migration reads the old, sandbox-writable file
-# Arrow decodes a whole column chunk of the first row group to yield even one small batch, so
-# a preview is skipped when the footer says that group is larger than this.
-_MAX_PREVIEW_GROUP_BYTES = 16 * 1024 * 1024
 # Uploaded-input previews: raw first lines, for text-like extensions only. Never parsed.
 _TEXT_PREVIEW_EXTS = {".csv", ".tsv", ".txt", ".json", ".md"}
 _PREVIEW_LINES = 5
@@ -60,6 +55,7 @@ _KIND_EXT = {"dataframe": ".parquet", "json": ".json", "text": ".txt"}
 
 
 _DIGEST_TAG = "v2:"
+_log = logging.getLogger(__name__)
 
 
 def _digest_file(path: Path) -> str:
@@ -101,265 +97,6 @@ def _digest_file(path: Path) -> str:
             f.seek(size - _DIGEST_BYTES)
             h.update(f.read(_DIGEST_BYTES))
     return _DIGEST_TAG + h.hexdigest()
-
-
-def first_group_too_large(pf: Any) -> int | None:
-    """The footer's byte size of row group 0 if it exceeds ``_MAX_PREVIEW_GROUP_BYTES``,
-    else ``None``. Callers must not decode a preview from a file for which this returns a size.
-
-    The size is sandbox-authored footer metadata: a lying footer can defeat this guard.
-    """
-    if not pf.num_row_groups:
-        return None
-    size = int(pf.metadata.row_group(0).total_byte_size)
-    return size if size > _MAX_PREVIEW_GROUP_BYTES else None
-
-
-# A Parquet schema may nest this many groups; a list takes two.
-_MAX_SCHEMA_DEPTH = 2 * MAX_DEPTH + 10
-
-
-class ColumnStatistics(NamedTuple):
-    """One column chunk's statistics, as the raw bytes in the footer."""
-    min: Any
-    max: Any
-    null_count: int | None
-    legacy: bool = False  # from the old min and max fields, whose order is right for signed numbers
-
-
-# A row group's rows, and the statistics of its first columns.
-RowGroupStatistics = tuple[int, list[ColumnStatistics | None]]
-
-
-def parquet_statistics(path: Path, max_columns: int) -> list[RowGroupStatistics]:
-    """The statistics in a Parquet footer, one entry per row group. pyarrow must not be asked for
-    them, not even for a column chunk's metadata: some malformed ones make it abort."""
-    return _check_parquet_footer(path, max_columns)
-
-
-def _check_parquet_footer(path: Path, max_columns: int = 0) -> list[RowGroupStatistics]:
-    """Raise ``ValueError`` for a Parquet file that would kill this process when opened, or take
-    it too long. Returns the statistics of the first ``max_columns`` columns.
-
-    pyarrow builds and converts schemas recursively, so a few kilobytes written by sandboxed
-    code can overflow the C stack; and it aborts on a column chunk that contradicts the schema.
-    So the footer (a Thrift struct in the compact encoding) is read here first. Anything out of
-    the ordinary is refused, so that pyarrow can't understand the bytes differently.
-    """
-    with path.open("rb") as f:
-        size = f.seek(0, os.SEEK_END)
-        f.seek(max(0, size - 8))
-        tail = f.read(8)
-        length = int.from_bytes(tail[:4], "little")
-        if tail[4:] != b"PAR1" or length > size - 8:
-            raise ValueError("not a Parquet file")
-        if length > _normalize.PARQUET_MAX_FOOTER_BYTES:
-            raise ValueError("the Parquet footer is too large")
-        f.seek(size - 8 - length)
-        footer = f.read(length)
-    try:
-        return _FooterReader(footer).check(max_columns)
-    except IndexError:
-        raise ValueError("the Parquet footer is cut short") from None
-
-
-# Bytes in one value of a physical type: BOOLEAN, INT32, INT64, INT96, FLOAT, DOUBLE.
-_TYPE_WIDTHS = {0: 1, 1: 4, 2: 8, 3: 12, 4: 4, 5: 8}
-
-
-class _FooterReader:
-    """Just enough of Thrift's compact encoding to skip values and check the schema."""
-
-    def __init__(self, data: bytes) -> None:
-        self.data = data
-        self.pos = 0
-
-    def byte(self) -> int:
-        self.pos += 1
-        return self.data[self.pos - 1]
-
-    def varint(self) -> int:
-        value = shift = 0
-        while True:
-            byte = self.byte()
-            value |= (byte & 0x7F) << shift
-            if byte < 0x80:
-                return value
-            shift += 7
-            if shift > 63:
-                raise ValueError("malformed Parquet footer")
-
-    def small(self) -> int:
-        """A zigzag integer that must fit in 32 bits, as pyarrow would cut it to that."""
-        value = self.integer()
-        if not -1 << 31 <= value < 1 << 31:
-            raise ValueError("malformed Parquet footer")
-        return value
-
-    def integer(self) -> int:
-        value = self.varint()
-        return (value >> 1) ^ -(value & 1)
-
-    def fields(self) -> Iterator[tuple[int, int]]:
-        """(field id, type) for each field of a struct. The caller reads or skips the value.
-        Every writer goes in order; a field given twice could be read in two ways."""
-        last = 0
-        while header := self.byte():
-            field = last + (header >> 4) if header >> 4 else self.small()
-            if not last < field < 1 << 15:
-                raise ValueError("malformed Parquet footer")
-            yield field, header & 0x0F
-            last = field
-
-    def list_header(self) -> tuple[int, int]:
-        header = self.byte()
-        count = header >> 4
-        return (self.varint() if count == 15 else count), header & 0x0F
-
-    def skip(self, kind: int, *, in_struct: bool = True, depth: int = 0) -> None:
-        if kind in (4, 5, 6):  # integers
-            self.varint()
-        elif kind == 8:  # bytes
-            length = self.varint()
-            self.pos += length
-        elif kind in (1, 2):  # a bool field is all in its header
-            self.pos += 0 if in_struct else 1
-        elif kind == 3:
-            self.pos += 1
-        elif kind == 7:
-            self.pos += 8
-        elif depth > 32:
-            raise ValueError("malformed Parquet footer")
-        elif kind == 12:
-            for _, inner in self.fields():
-                self.skip(inner, depth=depth + 1)
-        elif kind in (9, 10):  # list, set
-            count, inner = self.list_header()
-            for _ in range(count):
-                self.skip(inner, in_struct=False, depth=depth + 1)
-                if self.pos > len(self.data):
-                    raise IndexError
-        elif kind == 11:  # map
-            count = self.varint()
-            kinds = self.byte() if count else 0
-            for _ in range(count):
-                self.skip(kinds >> 4, in_struct=False, depth=depth + 1)
-                self.skip(kinds & 0x0F, in_struct=False, depth=depth + 1)
-                if self.pos > len(self.data):
-                    raise IndexError
-        else:
-            raise ValueError("malformed Parquet footer")
-
-    def structs(self) -> Iterator[None]:
-        """Once for each struct in a list of them. The caller reads the struct."""
-        count, inner = self.list_header()
-        if inner != 12:
-            raise ValueError("malformed Parquet footer")
-        for _ in range(count):
-            yield
-
-    def check(self, max_columns: int) -> list[RowGroupStatistics]:
-        groups = []
-        columns: list[tuple[int, int | None]] | None = None
-        for field in self.fields():
-            if field == (2, 9):
-                columns = self.schema()
-            elif field == (4, 9):
-                for _ in self.structs():
-                    groups.append(self.row_group(columns or [], max_columns))
-            else:
-                self.skip(field[1])
-        if columns is None:
-            raise ValueError("the Parquet footer has no schema")
-        return groups
-
-    def schema(self) -> list[tuple[int, int | None]]:
-        """(physical type, bytes per value or None if that varies) of each column."""
-        columns = []
-        # The tree is flattened depth first; each entry says how many children follow it.
-        waiting: list[int] = []
-        for _ in self.structs():
-            kind, width, children = None, None, 0
-            for field in self.fields():
-                if field == (1, 5):
-                    kind = self.small()
-                elif field == (2, 5):
-                    width = self.small()
-                elif field == (5, 5):
-                    children = self.small()
-                else:
-                    self.skip(field[1])
-            while waiting and not waiting[-1]:
-                waiting.pop()
-            if waiting:
-                waiting[-1] -= 1
-            if children:
-                waiting.append(children)
-                if children < 0 or len(waiting) > _MAX_SCHEMA_DEPTH:
-                    raise ValueError(
-                        f"the Parquet schema is nested more than {_MAX_SCHEMA_DEPTH} levels")
-            elif kind is not None:
-                columns.append((kind, width if kind == 7 else _TYPE_WIDTHS.get(kind)))
-                if len(columns) > _normalize.PARQUET_MAX_COLUMNS:
-                    raise ValueError("the Parquet file has more than "
-                                     f"{_normalize.PARQUET_MAX_COLUMNS} columns")
-        return columns
-
-    def row_group(self, columns: list[tuple[int, int | None]],
-                  max_columns: int) -> RowGroupStatistics:
-        """Check that a row group holds these columns, and read its statistics."""
-        rows, found, seen = 0, [], 0
-        for field in self.fields():
-            if field == (3, 6):
-                rows = self.integer()
-            elif field == (1, 9):
-                for _ in self.structs():
-                    expected, width = columns[seen] if seen < len(columns) else (None, None)
-                    kind, statistics = self.column_chunk(width)
-                    if kind != expected:
-                        raise ValueError("the Parquet columns do not match the schema")
-                    if seen < max_columns:
-                        found.append(statistics)
-                    seen += 1
-            else:
-                self.skip(field[1])
-        if seen != len(columns):
-            raise ValueError("the Parquet columns do not match the schema")
-        return rows, found
-
-    def column_chunk(self, width: int | None) -> tuple[int, ColumnStatistics | None]:
-        """The physical type a column chunk claims, or -1, and its statistics."""
-        kind, statistics = -1, None
-        for chunk in self.fields():
-            if chunk != (3, 12):
-                self.skip(chunk[1])
-                continue
-            for field in self.fields():
-                if field == (1, 5):
-                    kind = self.small()
-                elif field == (12, 12):
-                    statistics = self.statistics(width)
-                else:
-                    self.skip(field[1])
-        return kind, statistics
-
-    def statistics(self, width: int | None) -> ColumnStatistics:
-        """A Statistics struct. ``width`` is the length of a min or max, if the type fixes it."""
-        nulls, ends = None, {}
-        for field in self.fields():
-            if field == (3, 6):
-                nulls = self.integer()
-            elif field[0] in (1, 2, 5, 6) and field[1] == 8:
-                length = self.varint()
-                if width is not None and length != width:
-                    raise ValueError("a Parquet column has malformed statistics")
-                ends[field[0]] = self.data[self.pos:self.pos + length]
-                self.pos += length
-            else:
-                self.skip(field[1])
-        if 5 in ends or 6 in ends:
-            return ColumnStatistics(ends.get(6), ends.get(5), nulls)
-        return ColumnStatistics(ends.get(2), ends.get(1), nulls, legacy=True)
 
 
 def _joined(*notes: str | None) -> str | None:
@@ -548,10 +285,17 @@ class HandleStore:
         self._state = workspace.state_dir(self.root)
         self._handles: dict[str, Handle] = {}
         self._counter = 0
+        self._parquet = ParquetWorker()  # opens every Parquet file this process did not write
+        self._unread: dict[str, Any] = {}  # manifest records that could not be looked at yet
         # Tool calls in one turn run on worker threads in parallel; every mutation of the
         # id counter, the handle map and the manifest happens under this lock.
         self._lock = threading.RLock()
         self._load_manifest()
+
+    def close(self) -> None:
+        """Stop the process that reads Parquet files. The store stays usable: the next such
+        file starts a new one."""
+        self._parquet.close()
 
     def _new_id(self) -> str:
         self._counter += 1
@@ -686,7 +430,7 @@ class HandleStore:
 
         self._atomic(path, checked)
         try:
-            return self._describe(kind, path)
+            return self._describe(kind, path, written_here=True)
         except BaseException:
             if not existed:
                 path.unlink(missing_ok=True)
@@ -706,7 +450,13 @@ class HandleStore:
         if not parquet_can_hold(df):
             raise ValueError("the frame is nested too deeply for Parquet")
         rel = f"handles/{hid}.parquet"
-        described = self._store("dataframe", rel, lambda tmp: df.to_parquet(tmp), max_bytes)
+
+        def write(tmp: Path) -> None:
+            df.to_parquet(tmp)
+            if not parquet_fits(tmp):
+                raise ValueError("the frame is too wide for a Parquet handle")
+
+        described = self._store("dataframe", rel, write, max_bytes)
         return Handle(id=hid, kind="dataframe", path=rel, source=source, **described)
 
     def _write_json(self, hid: str, obj: Any, source: str, max_bytes: int | None) -> Handle:
@@ -725,69 +475,31 @@ class HandleStore:
             "text", rel, lambda tmp: tmp.write_text(obj, encoding="utf-8"), max_bytes)
         return Handle(id=hid, kind="text", path=rel, source=source, **described)
 
-    def _describe(self, kind: str, path: Path) -> dict[str, Any]:
+    def _describe(self, kind: str, path: Path, *,
+                  written_here: bool = False) -> dict[str, Any]:
         """Derive every described field for ``kind`` from the bytes at ``path``.
 
         The single place metadata is produced: ``put``, ``adopt`` and manifest rehydration
         all route through here, so a handle's summary always describes the file, whoever
         wrote it. The integrity digest is taken here too, alongside the describer, so it is
-        recorded at exactly the moment the metadata it protects is derived.
+        recorded at exactly the moment the metadata it protects is derived. ``written_here``
+        says that this process has just produced the bytes, so it can parse them itself.
         """
         describer = self._DESCRIBERS.get(kind)
         if describer is None:
             raise ValueError(f"unknown handle kind: {kind!r}")
-        described = getattr(self, describer)(path)
+        if kind == "dataframe" and written_here:
+            described = parquet_worker.describe(path) | {"bytes": path.stat().st_size}
+        else:
+            described = getattr(self, describer)(path)
         described["digest"] = _digest_file(path)
         return described
 
     def _describe_dataframe(self, path: Path) -> dict[str, Any]:
-        """Describe a parquet file without materializing it.
-
-        Schema and row count come from the footer; the preview decodes only the first
-        record batch of ``_PREVIEW_ROWS`` rows, never a whole row group (a row group in a
-        file sandboxed code wrote can be arbitrarily large). The preview text and the
-        schema listing are capped, because cell values and column names are untrusted and
-        this summary goes into model context.
-
-        Bounded: the preview text, the schema listing, and (via the footer-size guard
-        ``first_group_too_large``) the memory spent on the preview -- a first row group over
-        ``_MAX_PREVIEW_GROUP_BYTES`` is not decoded at all. The footer is checked before pyarrow
-        sees it, with limits on its size, columns and nesting. Not bounded: the footer's own
-        claims -- sizes are sandbox-authored, so a footer that understates its row group
-        defeats the guard (a disclosed residual).
-        """
-        import pyarrow.parquet as pq
-
-        _check_parquet_footer(path)  # first: opening a hostile file can kill the process
-        pf = pq.ParquetFile(path)
-        n_rows = int(pf.metadata.num_rows)
-        schema_df = pf.schema_arrow.empty_table().to_pandas()
-        too_large = first_group_too_large(pf)
-        batch = (None if too_large is not None
-                 else next(pf.iter_batches(batch_size=_PREVIEW_ROWS), None))
-        shown = 0
-        preview = ""
-        if batch is not None:
-            head = batch.to_pandas()
-            shown = len(head)
-            preview = head.to_csv(index=False)
-        elif too_large is not None:
-            preview = (f"<preview omitted: first row group is {too_large} bytes; "
-                       f"inspect it in run_python>")
-        if len(preview) > _PREVIEW_CHARS:
-            preview = preview[:_PREVIEW_CHARS] + "\n"
-        # Caption the rows actually shown, not _PREVIEW_ROWS.
-        if n_rows > shown:
-            preview += f"... ({shown} of {n_rows} rows)"
-        dtypes = list(schema_df.dtypes.items())
-        return {
-            "bytes": path.stat().st_size,
-            "preview": preview,
-            "schema": {str(c)[:_MAX_COL_NAME_CHARS]: str(t)
-                       for c, t in dtypes[:_MAX_SCHEMA_COLS]},
-            "n_rows": n_rows,
-            "n_cols": int(len(dtypes)),
-        }
+        """Describe a Parquet file without opening it here: sandboxed code may have written it,
+        and pyarrow can crash on such a file (see ``parquet_worker``). Raises ``ValueError``
+        if it cannot be read safely."""
+        return self._parquet.describe(path) | {"bytes": path.stat().st_size}
 
     def _describe_textual(self, path: Path) -> dict[str, Any]:
         """Describe a json or text handle. One body serves both kinds: their summaries are
@@ -1029,7 +741,8 @@ class HandleStore:
         Rewrites the whole manifest on every mutation -- fine at handle frequency.
         """
         with self._lock:
-            payload = json.dumps({hid: h.record() for hid, h in self._handles.items()})
+            payload = json.dumps(
+                self._unread | {hid: h.record() for hid, h in self._handles.items()})
             self._atomic(self._manifest_file,
                          lambda tmp: tmp.write_text(payload, encoding="utf-8"))
 
@@ -1068,14 +781,29 @@ class HandleStore:
             migrating = records is not None
         if records is None:
             return
-        for record in records.values():
+        unavailable: ParquetWorkerUnavailableError | None = None
+        for hid, record in records.items():
             try:
+                if unavailable and isinstance(record, dict) and record.get("kind") == "dataframe":
+                    raise unavailable
                 self._register_record(record)
+            except ParquetWorkerUnavailableError as e:
+                # The files may be fine, so keep their records for the next time.
+                if unavailable is None:
+                    _log.warning("dataframe handles are not available in this session: %s", e)
+                unavailable = e
+                self._unread[hid] = record
+                self._advance_counter(hid)
             except Exception:  # noqa: BLE001 - a describer may raise anything on a corrupt file
                 continue
         if migrating:
             self._save_manifest()
             self._legacy_manifest_file.unlink(missing_ok=True)
+
+    def inspect_dataframe(self, handle_id: str, rows: int, stats: bool) -> dict[str, Any]:
+        """The first rows and column statistics of a dataframe handle; see
+        ``ParquetWorker.inspect``."""
+        return self._parquet.inspect(self.verify(handle_id), rows, stats)
 
     def verify(self, handle_id: str) -> Path:
         """Digest-check a handle and return its absolute path, without loading it."""
@@ -1088,11 +816,17 @@ class HandleStore:
         return path
 
     def get(self, handle_id: str) -> Any:
+        """The stored value. A dataframe is first read whole by a separate process with limits
+        on time and memory, and ``ParquetRefusedError`` (a ``ValueError``) is raised if that
+        fails: sandboxed code may have written the file."""
         path = self.verify(handle_id)
         handle = self._handles[handle_id]
         if handle.kind == "dataframe":
-            import pandas as pd
-            return pd.read_parquet(path)
+            try:
+                self._parquet.check(path)
+            except ParquetRefusedError as e:
+                raise type(e)(f"cannot read handle {handle_id!r}: {e}") from None
+            return parquet_worker.load(path)
         if handle.kind == "json":
             return json.loads(path.read_text(encoding="utf-8"))
         if handle.kind == "binary":

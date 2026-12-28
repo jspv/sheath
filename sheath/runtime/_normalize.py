@@ -30,8 +30,8 @@ ITER_MAX_BYTES = 100 * 1024 * 1024  # generator cap when the caller sets no max_
 # Shared data is converted once, but serializing writes it out every time. This is how much
 # those repeats may add when max_bytes doesn't stop them first; distinct data is not limited.
 _REPEAT_BYTES = 1 << 30
-# Limits on a Parquet handle, which the host checks before pyarrow opens the file: its footer is
-# read in Python first, and each column takes time and memory. save() must keep to them too.
+# Limits on a frame kept as Parquet, so that the host can read the file again within its limits
+# on time and memory: each column takes some of both.
 PARQUET_MAX_FOOTER_BYTES = 16 * 1024 * 1024
 PARQUET_MAX_COLUMNS = 100_000
 _MAX_REPEATS = 1 << 25  # list items that shared cells may add before Parquet is refused

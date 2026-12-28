@@ -1,0 +1,563 @@
+"""Reads Parquet files that sandboxed code wrote, in a process of their own.
+
+pyarrow is not safe on hostile input: a few kilobytes can overflow the C stack, abort the
+process, or expand to gigabytes. So the host never opens such a file itself. ``ParquetWorker``
+starts this file as a script, sends it one JSON request per line, and gets one JSON line back.
+A file that crashes the reader, or takes it too long or too much memory, is refused with a
+reason, and the next request gets a new process.
+
+The process is there to contain crashes and runaway memory. It runs as the host user, so it is
+not a sandbox for an attacker who can run code through a pyarrow bug.
+
+Nothing here may import ``sheath``: the script runs in Python's isolated mode, where only the
+standard library and installed packages can be imported.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import resource
+import secrets
+import selectors
+import signal
+import subprocess
+import sys
+import threading
+import time
+import weakref
+from pathlib import Path
+from typing import Any
+
+MAX_SECONDS = 10.0
+MAX_MEMORY_BYTES = 1024 * 1024 * 1024
+MAX_ROWS = 100
+PREVIEW_ROWS = 5
+PREVIEW_CHARS = 800
+MAX_INSPECT_CHARS = 20_000
+MAX_SCHEMA_COLS = 200
+MAX_NAME_CHARS = 128
+MAX_SCALAR_CHARS = 200
+# Arrow decodes a whole column chunk of the first row group to yield even one small batch, so
+# nothing is decoded when the footer says that group is larger than this.
+MAX_GROUP_BYTES = 16 * 1024 * 1024
+# A few bytes can stand for millions of equal list items. This many may be decoded, and this
+# many turned into Python objects, which take far more memory.
+MAX_DECODED_ITEMS = 16_000_000
+MAX_SHOWN_ITEMS = 1_000_000
+
+_START_SECONDS = 30.0       # importing pandas and pyarrow, on a slow disk
+_IDLE_SECONDS = 30.0        # an unused process is stopped after this
+_RECYCLE_BYTES = 384 * 1024 * 1024  # a process that still holds this much is replaced
+_MAX_REPLY_BYTES = 4 * 1024 * 1024
+_MAX_REASON_CHARS = 200
+_POLL_SECONDS = 0.02
+# No more than any thread the host may run on (the smallest default is 512 KiB, macOS's for a
+# thread that Python did not start), so what fits in this process's stack fits in the host's.
+_STACK_BYTES = 512 * 1024
+
+
+# --- reading a file: in the worker, or in the host for a file it has just written itself ------
+
+def _first_rows(pf: Any, rows: int) -> tuple[Any, str | None]:
+    """The first rows as a DataFrame (None if there are none), or the reason they are left out."""
+    if not pf.num_row_groups:
+        return None, None
+    group = pf.metadata.row_group(0)
+    if group.total_byte_size > MAX_GROUP_BYTES:
+        return None, f"first row group is {group.total_byte_size} bytes"
+    nested = sum(group.column(j).num_values for j in range(group.num_columns)
+                 if pf.schema.column(j).max_repetition_level)
+    if nested > MAX_DECODED_ITEMS:
+        return None, f"first row group holds {nested} list items"
+    batch = next(pf.iter_batches(batch_size=rows), None)
+    if batch is None:
+        return None, None
+    shown = sum(map(_items, batch.columns))
+    if shown > MAX_SHOWN_ITEMS:
+        return None, f"first {len(batch)} rows hold {shown} list items"
+    return batch.to_pandas(), None
+
+
+def _items(array: Any) -> int:
+    """How many values ``array`` holds, those inside lists and structs included."""
+    import pyarrow as pa
+
+    if isinstance(array, pa.ExtensionArray):
+        return _items(array.storage)
+    if isinstance(array, pa.MapArray):
+        return len(array) + _items(array.keys) + _items(array.items)
+    if pa.types.is_struct(array.type):
+        return len(array) + sum(map(_items, array.flatten()))
+    if pa.types.is_nested(array.type) and hasattr(array, "flatten"):
+        return len(array) + _items(array.flatten())
+    return len(array)
+
+
+def describe(path: Path | str) -> dict[str, Any]:
+    """A Parquet file's schema, row count and first rows as text, without loading it all."""
+    import pyarrow.parquet as pq
+
+    pf = pq.ParquetFile(path)
+    n_rows = int(pf.metadata.num_rows)
+    dtypes = list(pf.schema_arrow.empty_table().to_pandas().dtypes.items())
+    head, omitted = _first_rows(pf, PREVIEW_ROWS)
+    shown = 0 if head is None else len(head)
+    preview = "" if head is None else head.to_csv(index=False)
+    if omitted:
+        preview = f"<preview omitted: {omitted}; inspect it in run_python>"
+    if len(preview) > PREVIEW_CHARS:
+        preview = preview[:PREVIEW_CHARS] + "\n"
+    if n_rows > shown:
+        preview += f"... ({shown} of {n_rows} rows)"
+    return {"preview": preview, "n_rows": n_rows, "n_cols": len(dtypes),
+            "schema": {str(c)[:MAX_NAME_CHARS]: str(t)[:MAX_NAME_CHARS]
+                       for c, t in dtypes[:MAX_SCHEMA_COLS]}}
+
+
+def _inspect(path: str, rows: int, stats: bool) -> dict[str, Any]:
+    """The first rows as data and, on request, each column's statistics from the footer."""
+    import pyarrow.parquet as pq
+
+    pf = pq.ParquetFile(path)
+    out: dict[str, Any] = {}
+    frame, omitted = _first_rows(pf, rows)
+    if omitted:
+        out["head_omitted"] = f"{omitted}; inspect it in run_python"
+    head = []
+    if frame is not None:
+        frame.columns = [str(c) for c in frame.columns]  # JSON has no other keys
+        head = frame.to_dict(orient="records")
+    kept = len(head)
+    while kept > 1 and len(json.dumps(head[:kept], default=_plain)) > MAX_INSPECT_CHARS:
+        kept //= 2
+    if kept < len(head):
+        out["head_truncated"] = True
+    head = head[:kept]
+    text = json.dumps(head, default=_plain)
+    if len(text) > MAX_INSPECT_CHARS:
+        # A single row is still too large: show it as clipped text, not as data.
+        text = json.dumps(head[0], default=_plain)
+        head = [{"row_text": text[:MAX_INSPECT_CHARS - 100]}]
+        while len(json.dumps(head)) > MAX_INSPECT_CHARS:  # quotes in it are escaped again
+            head = [{"row_text": head[0]["row_text"][:-1000]}]
+        text = json.dumps(head)
+        out["head_truncated"] = True
+    out["head"] = json.loads(text)
+    if stats:
+        out["stats"] = _footer_stats(pf)
+    return out
+
+
+def _plain(value: Any) -> Any:
+    """A value JSON has no type for: an array as a list, anything else as text."""
+    return value.tolist() if hasattr(value, "tolist") else str(value)
+
+
+def _scalar(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return str(value)[:MAX_SCALAR_CHARS]
+
+
+def _footer_stats(pf: Any) -> dict[str, dict[str, Any]]:
+    """Per-column min / max / null_count aggregated over row groups, from footer metadata.
+
+    No data page is read. ``min``/``max`` are reported only when every non-empty row group
+    carries them (an all-null group contributes nothing) and they are readable and comparable;
+    otherwise they are ``None`` rather than a partial answer. ``null_count`` is ``None`` when
+    any non-empty row group lacks it.
+    """
+    md = pf.metadata
+    out: dict[str, dict[str, Any]] = {}
+    for j in range(min(md.num_columns, MAX_SCHEMA_COLS)):
+        name = str(md.schema.column(j).path)[:MAX_NAME_CHARS]
+        lo = hi = None
+        known = True                       # min/max still trustworthy (sticky once False)
+        nulls: int | None = 0
+        for i in range(md.num_row_groups):
+            rg = md.row_group(i)
+            if rg.num_rows == 0:
+                continue
+            st = rg.column(j).statistics
+            if st is None:
+                known = False
+                nulls = None
+                continue
+            if st.null_count is None:
+                nulls = None
+            elif nulls is not None:
+                nulls += st.null_count
+            if not known:
+                continue
+            if st.has_min_max:
+                try:
+                    low, high = st.min, st.max
+                    lo = low if lo is None or low < lo else lo
+                    hi = high if hi is None or high > hi else hi
+                except Exception:  # noqa: BLE001 - unreadable, or incomparable across groups
+                    known = False
+            elif st.null_count != rg.num_rows:   # not merely all-null: stats are missing
+                known = False
+        if not known:
+            lo = hi = None
+        out[name] = {"min": _scalar(lo), "max": _scalar(hi), "null_count": nulls}
+    return out
+
+
+def load(path: Path | str) -> Any:
+    """The whole file as a DataFrame. The host does this only once a worker has survived it."""
+    import pandas as pd
+
+    return pd.read_parquet(path)
+
+
+# --- the worker process -----------------------------------------------------------------------
+
+def _answer(request: dict[str, Any]) -> dict[str, Any]:
+    path = request["path"]
+    if request["op"] == "describe":
+        return describe(path)
+    if request["op"] == "inspect":
+        return _inspect(path, request["rows"], request["stats"])
+    load(path)
+    return {}
+
+
+def _limit_resources() -> None:
+    """Limits the kernel enforces: no core files and, on Linux, address space."""
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    try:
+        used = int(Path("/proc/self/statm").read_text().split()[0]) * resource.getpagesize()
+        limit = used + MAX_MEMORY_BYTES
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    except (OSError, ValueError):
+        pass  # macOS: the parent watches the memory instead
+
+
+def _serve() -> None:
+    # Replies go to a private descriptor, so nothing a library prints can end up among them.
+    replies = os.fdopen(os.dup(1), "w", encoding="ascii")
+    null = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(null, 1)
+
+    def reply(message: str) -> None:
+        replies.write(message + "\n")
+        replies.flush()
+
+    try:
+        import pandas  # noqa: F401
+        import pyarrow
+        import pyarrow.parquet  # noqa: F401
+    except Exception as e:  # noqa: BLE001 - a broken install can raise anything
+        reply(json.dumps({"error": f"{type(e).__name__}: {e}"[:_MAX_REASON_CHARS]}))
+        return
+    pyarrow.set_cpu_count(2)
+    pyarrow.set_io_thread_count(2)
+
+    def loop() -> None:
+        for line in sys.stdin:
+            request = json.loads(line)
+            # If the parent is gone it can't stop this process, so the kernel does.
+            signal.alarm(int(MAX_SECONDS) + 5)
+            try:
+                message = json.dumps(_answer(request) | {"id": request["id"]})
+            except MemoryError:
+                message = json.dumps({"error": "memory", "id": request["id"]})
+            except Exception as e:  # noqa: BLE001 - any bytes may be in the file
+                reason = f"{type(e).__name__}: {e}".replace(request["path"], "the file")
+                message = json.dumps({"error": reason[:_MAX_REASON_CHARS], "id": request["id"]})
+            reply(message)
+            signal.alarm(0)
+
+    threading.stack_size(_STACK_BYTES)
+    thread = threading.Thread(target=loop)
+    thread.start()
+    _limit_resources()
+    reply(json.dumps({"ready": True}))
+    thread.join()
+
+
+# --- the host's side --------------------------------------------------------------------------
+
+class ParquetRefusedError(ValueError):
+    """The file could not be read safely, or at all. The message is fit to show."""
+
+
+class ParquetWorkerUnavailableError(ParquetRefusedError):
+    """The process that reads Parquet files could not be started; says nothing of the file."""
+
+
+class _Broken(Exception):
+    """The worker did not answer; the message says why."""
+
+
+class _TooSlow(_Broken):
+    pass
+
+
+def _reap(running: list[subprocess.Popen], owner: int) -> None:
+    """Stop every process in ``running`` and collect its exit status."""
+    while running:
+        proc = running.pop()
+        if owner != os.getpid():  # a forked copy of the host: the process is not its child
+            continue
+        proc.kill()
+        proc.wait()
+        for stream in (proc.stdin, proc.stdout):
+            try:
+                stream.close()
+            except OSError:  # a request it never read
+                pass
+
+
+class ParquetWorker:
+    """One reader process, started on first use and replaced after it dies. Thread-safe:
+    requests take turns.
+
+    The process is stopped by ``close()``, after ``_IDLE_SECONDS`` without a request, when this
+    object is garbage collected, and when the interpreter exits. A request after that starts a
+    new one, so ``close()`` may be called at any time. Every path must already have been
+    checked by the host. Raises ``ParquetRefusedError`` for a file that cannot be read.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._running: list[subprocess.Popen] = []  # one at most; shared with the finalizer
+        self._owner = os.getpid()
+        self._idle: threading.Timer | None = None
+        self._closes = 0
+        weakref.finalize(self, _reap, self._running, self._owner)
+
+    def describe(self, path: Path) -> dict[str, Any]:
+        """As ``describe()`` above. The reply is checked as strictly as sandbox metadata."""
+        reply = self._ask({"op": "describe", "path": str(path)})
+        return {"preview": _text(reply.get("preview"), PREVIEW_CHARS + 100),
+                "schema": {_text(c, MAX_NAME_CHARS): _text(t, MAX_NAME_CHARS)
+                           for c, t in _table(reply.get("schema")).items()},
+                "n_rows": _count(reply.get("n_rows")), "n_cols": _count(reply.get("n_cols"))}
+
+    def inspect(self, path: Path, rows: int, stats: bool) -> dict[str, Any]:
+        """``head`` (a list of rows), maybe ``head_omitted`` and ``head_truncated``, and
+        ``stats`` if asked for."""
+        reply = self._ask({"op": "inspect", "path": str(path), "rows": rows, "stats": stats})
+        out: dict[str, Any] = {}
+        if "head_omitted" in reply:
+            out["head_omitted"] = _text(reply["head_omitted"], _MAX_REASON_CHARS)
+        if reply.get("head_truncated") is True:
+            out["head_truncated"] = True
+        head = reply.get("head")
+        if (not isinstance(head, list) or len(head) > rows
+                or not all(isinstance(row, dict) for row in head)
+                or len(json.dumps(head)) > MAX_INSPECT_CHARS):
+            raise _malformed()
+        out["head"] = _cleaned(head)
+        if stats:
+            out["stats"] = {}
+            for name, column in _table(reply.get("stats")).items():
+                if not isinstance(column, dict):
+                    raise _malformed()
+                low, high, nulls = (column.get(k) for k in ("min", "max", "null_count"))
+                out["stats"][_text(name, MAX_NAME_CHARS)] = {
+                    "min": _checked_scalar(low), "max": _checked_scalar(high),
+                    "null_count": None if nulls is None else _count(nulls)}
+        return out
+
+    def check(self, path: Path) -> None:
+        """Read the whole file, as ``load()`` is about to."""
+        self._ask({"op": "load", "path": str(path)})
+
+    def close(self) -> None:
+        self._closes += 1  # so that the request is not tried again
+        for proc in list(self._running):
+            proc.kill()  # first, so that a request in progress ends now
+        with self._lock:
+            self._stop()
+
+    def _stop(self) -> None:
+        if self._idle is not None:
+            self._idle.cancel()
+            self._idle = None
+        _reap(self._running, self._owner)
+
+    def _ask(self, request: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            if self._idle is not None:
+                self._idle.cancel()
+                self._idle = None
+            if self._owner != os.getpid():
+                self._owner = os.getpid()
+                self._running = []
+                weakref.finalize(self, _reap, self._running, self._owner)
+            closes = self._closes
+            while True:
+                reused = bool(self._running)
+                proc = self._process()
+                try:
+                    reply = _exchange(proc, request)
+                    break
+                except (_Broken, OSError) as e:
+                    self._stop()
+                    # A process that has read other files may have been dying, damaged or short
+                    # of memory already, so this file gets one try in a new one.
+                    if not reused or isinstance(e, _TooSlow) or closes != self._closes:
+                        raise ParquetRefusedError(str(e)) from None
+                except BaseException:  # interrupted: the answer may still be on its way
+                    self._stop()
+                    raise
+            if (_resident(proc.pid) or 0) > _RECYCLE_BYTES:
+                self._stop()
+            else:
+                self._idle = threading.Timer(_IDLE_SECONDS, _stop_idle,
+                                             (weakref.ref(self), proc))
+                self._idle.daemon = True
+                self._idle.start()
+        if "error" in reply:
+            raise ParquetRefusedError(_line(reply["error"]))
+        return reply
+
+    def _process(self) -> subprocess.Popen:
+        """The running process, or a new one. Call with the lock held."""
+        if self._running:
+            if self._running[0].poll() is None:
+                return self._running[0]
+            self._stop()
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-X", "utf8", "-W", "ignore", str(Path(__file__).resolve())],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                bufsize=0, cwd="/", start_new_session=True,
+                # Nothing of the host's environment, which may hold keys.
+                env={"PATH": "/usr/bin:/bin", "ARROW_DEFAULT_MEMORY_POOL": "system",
+                     "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"})
+        except (OSError, ValueError, TypeError) as e:
+            raise ParquetWorkerUnavailableError(
+                f"the Parquet reader could not start: {type(e).__name__}") from None
+        self._running.append(proc)
+        try:
+            hello = _receive(proc, _START_SECONDS)
+            problem = None if hello.get("ready") is True else _line(hello.get("error"))
+        except _Broken as e:
+            problem = str(e)
+        if problem is not None:
+            self._stop()
+            raise ParquetWorkerUnavailableError(f"the Parquet reader could not start: {problem}")
+        return proc
+
+
+def _stop_idle(ref: weakref.ref, proc: subprocess.Popen) -> None:
+    worker = ref()
+    if worker is not None and worker._lock.acquire(blocking=False):  # else it is in use
+        try:
+            if worker._running == [proc] and worker._idle is threading.current_thread():
+                worker._stop()
+        finally:
+            worker._lock.release()
+
+
+def _exchange(proc: subprocess.Popen, request: dict[str, Any]) -> dict[str, Any]:
+    token = secrets.token_hex(8)  # so that no reply can be prepared for a later request
+    proc.stdin.write((json.dumps(request | {"id": token}) + "\n").encode())
+    reply = _receive(proc, MAX_SECONDS)
+    if reply.get("id") != token:
+        raise _Broken("the Parquet reader gave a malformed answer")
+    if reply.get("error") == "memory":
+        raise _Broken(_TOO_MUCH_MEMORY)
+    return reply
+
+
+_TOO_MUCH_MEMORY = f"reading it takes more than {MAX_MEMORY_BYTES >> 20} MiB of memory"
+
+
+def _receive(proc: subprocess.Popen, seconds: float) -> dict[str, Any]:
+    """One reply, while watching the process's time and memory."""
+    deadline = time.monotonic() + seconds
+    data = b""
+    with selectors.DefaultSelector() as selector:
+        selector.register(proc.stdout, selectors.EVENT_READ)
+        while not data.endswith(b"\n"):
+            if selector.select(_POLL_SECONDS):
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    raise _Broken("it crashed the Parquet reader")
+                data += chunk
+                if len(data) > _MAX_REPLY_BYTES:
+                    raise _Broken("the Parquet reader's answer is too large")
+            if time.monotonic() > deadline:
+                raise _TooSlow(f"reading it took more than {seconds:g} s")
+            if not data and (_resident(proc.pid) or 0) > MAX_MEMORY_BYTES:
+                raise _Broken(_TOO_MUCH_MEMORY)
+    try:
+        reply = json.loads(data)
+    except (ValueError, RecursionError):
+        reply = None
+    if not isinstance(reply, dict):
+        raise _Broken("the Parquet reader gave a malformed answer")
+    return reply
+
+
+def _resident(pid: int) -> int | None:
+    """Bytes of memory a process uses, or None where that can't be told."""
+    if sys.platform == "darwin":
+        usage = (ctypes.c_uint64 * 12)()  # struct rusage_info_v0: a UUID, then counters
+        if _libproc().proc_pid_rusage(pid, 0, ctypes.byref(usage)):
+            return None
+        return max(usage[8], usage[9])  # resident size, and with compressed memory
+    try:
+        return int(Path(f"/proc/{pid}/statm").read_text().split()[1]) * resource.getpagesize()
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _libproc() -> Any:
+    return ctypes.CDLL("/usr/lib/libproc.dylib")
+
+
+def _malformed() -> ParquetRefusedError:
+    return ParquetRefusedError("the Parquet reader gave a malformed answer")
+
+
+def _clean(text: str) -> str:
+    return text.encode("utf-8", "replace").decode()  # a lone surrogate can't be written out
+
+
+def _text(value: Any, limit: int) -> str:
+    if not isinstance(value, str) or len(value) > limit:
+        raise _malformed()
+    return _clean(value)
+
+
+def _line(value: Any) -> str:
+    """An error message from the worker: one printable line."""
+    text = value if isinstance(value, str) else "no reason given"
+    return "".join(c if c.isprintable() else "?" for c in text[:_MAX_REASON_CHARS])
+
+
+def _count(value: Any) -> int:
+    if type(value) is not int or not 0 <= value < 1 << 63:
+        raise _malformed()
+    return value
+
+
+def _table(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict) or len(value) > MAX_SCHEMA_COLS:
+        raise _malformed()
+    return value
+
+
+def _checked_scalar(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, float)):
+        return value
+    if isinstance(value, int) and -1 << 64 < value < 1 << 64:
+        return value
+    return _text(value, MAX_SCALAR_CHARS)
+
+
+def _cleaned(value: Any) -> Any:
+    """JSON data whose size is already bounded, with every string cleaned."""
+    return json.loads(_clean(json.dumps(value, ensure_ascii=False)))
+
+
+if __name__ == "__main__":
+    _serve()

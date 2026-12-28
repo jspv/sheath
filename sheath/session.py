@@ -283,8 +283,8 @@ class Session:
             _log.warning("releasing sub-agent tasks failed", exc_info=True)
 
     async def aclose(self) -> None:
-        """Cancel sub-agent tasks, close every connected MCP server, then honor the cleanup
-        policy. In that order: no sub-agent outlives its MCP servers or its root.
+        """Cancel sub-agent tasks, close every connected MCP server, stop the store's reader
+        process, then honor the cleanup policy. In that order: no sub-agent outlives its MCP servers or its root.
 
         Removing the root is best effort, as for ``Conversation.aclose``: an entry that cannot
         be removed is skipped, and a root left behind is logged as a warning, not raised."""
@@ -298,6 +298,7 @@ class Session:
                 except Exception:  # noqa: BLE001 - best-effort teardown
                     pass
             self._mcp_connected.clear()
+            await asyncio.to_thread(self.store.close)
             if self.config.cleanup:
                 await asyncio.to_thread(_remove_root_locked, self.root, self.io_lock,
                                         getattr(self.sandbox, "check_quarantine", None))
@@ -883,6 +884,7 @@ class Session:
                 self._status_cm = None
 
     def cleanup(self) -> None:
+        self.store.close()
         if self.root.exists():
             shutil.rmtree(self.root)
 
