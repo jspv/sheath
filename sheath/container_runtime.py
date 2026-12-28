@@ -64,14 +64,14 @@ def prepare_container(argv: Callable[[str], list[str]], *, prefix: str,
             else:
                 return name, None
         except BaseException:
-            _remove_unstarted(runtime, name, run)
+            _remove_container(runtime, name, run)
             raise
-        _remove_unstarted(runtime, name, run)
+        _remove_container(runtime, name, run)
     return name, failed
 
 
-def _remove_unstarted(runtime: str, name: str, run: Callable) -> None:
-    """Remove a container that nothing ran in; one left behind does no harm."""
+def _remove_container(runtime: str, name: str, run: Callable) -> None:
+    """Remove container ``name``, as well as possible."""
     try:
         run([runtime, "rm", "-f", name], capture_output=True, text=True, timeout=_RM_TIMEOUT_S)
     except (subprocess.TimeoutExpired, OSError):
@@ -260,17 +260,18 @@ def ensure_layer(runtime: str, config: SandboxConfig, base: Path | None = None,
         name, proc = f"sheath-layer-{secrets.token_hex(8)}", None
         install = argv(name)
     if proc is None:
+        done = False
         try:
             proc = run(install, capture_output=True, text=True,
                        timeout=_remaining(deadline, f"provisioning pip_packages into {target}"))
+            done = proc.returncode not in (125, 126)   # those may be the runtime's own failure
         except subprocess.TimeoutExpired as e:
-            try:   # killing the CLI does not stop the container; remove it by name
-                run([runtime, "rm", "-f", name], capture_output=True, timeout=_RM_TIMEOUT_S)
-            except (subprocess.TimeoutExpired, OSError):
-                pass
             raise SandboxImageError(
                 f"provisioning pip_packages into {target} timed out after "
                 f"{config.build_timeout_s:.0f}s") from e
+        finally:
+            if not done:   # the container may be left, and even running: remove it by name
+                _remove_container(runtime, name, run)
     if proc.returncode != 0:
         raise SandboxImageError(f"failed to provision pip_packages into {target}:\n{proc.stderr}")
     sentinel.write_text("ok", encoding="utf-8")   # only after a successful install

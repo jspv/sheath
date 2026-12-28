@@ -1,4 +1,5 @@
 import json
+import os
 
 import pandas as pd
 import pytest
@@ -1219,6 +1220,33 @@ def test_a_failed_replace_keeps_the_old_data(tmp_path, monkeypatch, step, links)
     store.put("new", source="second", id="words")      # and it can still be replaced
     assert store.get("words") == "new"
     assert list((tmp_path / ".sheath" / "tmp").iterdir()) == []
+
+
+def test_the_old_data_survives_when_it_cannot_be_put_back_either(tmp_path, monkeypatch, caplog):
+    store = HandleStore(tmp_path)
+    store.put("old", source="first", id="x")
+    replace = os.replace
+
+    def full(src, dst):
+        if "replaced-" in str(src):
+            raise OSError(5, "Input/output error")
+        replace(src, dst)
+
+    _fail_saves(store, monkeypatch)
+    monkeypatch.setattr("os.replace", full)
+    with pytest.raises(OSError, match="No space"):     # the first error is the one raised
+        store.put("new", source="second", id="x")
+    (spare,) = (tmp_path / ".sheath" / "tmp").iterdir()
+    assert spare.read_text() == "old" and str(spare) in caplog.text
+
+
+def test_replacing_a_handle_does_not_touch_one_with_a_longer_id(tmp_path):
+    store = HandleStore(tmp_path)
+    store.put("v1", source="t", id="report")
+    other = store.root / store.put("other", source="t", id="report.v2").path
+    before = other.stat().st_ctime_ns
+    store.put("v2", source="t", id="report")
+    assert other.stat().st_ctime_ns == before
 
 
 def test_a_failed_replace_keeps_the_data_of_a_handle_not_read_yet(tmp_path, monkeypatch):

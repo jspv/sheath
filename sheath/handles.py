@@ -518,7 +518,8 @@ class HandleStore:
                 self._advance_counter(hid)  # keep auto-ids from colliding with an explicit id
             before = set(os.listdir(self.dir))
             previous = self._handles.get(hid)
-            with self._restoring(name for name in before
+            others = {Path(h.path).name for h in self._handles.values() if h.id != hid}
+            with self._restoring(name for name in before - others
                                  if name.casefold().startswith(f"{hid}.".casefold())):
                 if kind == "dataframe":
                     handle = self._write_dataframe(hid, obj, source, max_bytes)
@@ -545,7 +546,7 @@ class HandleStore:
     def _restoring(self, names: Iterable[str]) -> Iterator[None]:
         """Put the files ``names`` in ``handles/`` back if the block, which may replace them,
         raises. Call with the lock held. The spares are second links to the files, or copies
-        where there are no links."""
+        where there are no links. One that cannot be put back is kept, and logged."""
         spares: list[tuple[Path, Path]] = []
         try:
             for name in names:
@@ -561,8 +562,15 @@ class HandleStore:
             try:
                 yield
             except BaseException:
+                kept = []
                 for spare, path in spares:
-                    os.replace(spare, path)
+                    try:
+                        os.replace(spare, path)
+                    except OSError as e:
+                        kept.append((spare, path))
+                        _log.error("%s could not be put back (%s); its data is in %s",
+                                   path, e, spare)
+                spares = [pair for pair in spares if pair not in kept]
                 raise
         finally:
             for spare, _ in spares:
