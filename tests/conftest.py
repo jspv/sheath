@@ -9,6 +9,10 @@ tests do), and a test asserting denial can use a literal IP, which skips resolut
 entirely.
 """
 
+import os
+import re
+import zlib
+
 import mcp.client.stdio  # noqa: F401  (imported here on purpose; see below)
 import pytest
 
@@ -17,6 +21,25 @@ import pytest
 # session-wide stream. First imported inside a test that captures output (capsys, capfd), it
 # would be that test's stream, closed when the test ends, and every later stdio MCP server
 # would fail to start ("fileno", "I/O operation on closed file").
+
+
+def pytest_collection_modifyitems(config, items):
+    """Run one part of the suite: SHEATH_TEST_PART="2/4" is the second of four (used by CI).
+
+    A test's name alone decides its part, so separate runs agree without sharing anything.
+    """
+    part = os.environ.get("SHEATH_TEST_PART")
+    if not part:
+        return
+    match = re.fullmatch(r"([1-9][0-9]*)/([1-9][0-9]*)", part)
+    if not match or int(match[1]) > int(match[2]):
+        raise pytest.UsageError(f"SHEATH_TEST_PART must be like 2/4, not {part!r}")
+    number, count = int(match[1]) - 1, int(match[2])
+    mine, others = [], []
+    for item in items:
+        (mine if zlib.crc32(item.nodeid.encode()) % count == number else others).append(item)
+    items[:] = mine
+    config.hook.pytest_deselected(items=others)
 
 
 @pytest.fixture(autouse=True)

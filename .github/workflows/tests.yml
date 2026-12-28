@@ -10,12 +10,14 @@ permissions:
 
 jobs:
   test:
-    name: Lint and test (Python ${{ matrix.python }})
+    name: Lint and test (Python ${{ matrix.python }}, part ${{ matrix.part }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         python: ["3.12", "3.13"]
+        # Each job runs one part of the suite (tests/conftest.py); together they run all of it.
+        part: ["1/4", "2/4", "3/4", "4/4"]
     steps:
       - uses: actions/checkout@v5
 
@@ -41,4 +43,6 @@ jobs:
       # ships a usable container runtime, so they build the sandbox image (pulling the base
       # image and packages) on each matrix leg. They skip only when no runtime is usable.
       - name: Test
-        run: uv run pytest -p no:warnings
+        env:
+          SHEATH_TEST_PART: ${{ matrix.part }}
+        run: uv run pytest -p no:warnings --durations=10
