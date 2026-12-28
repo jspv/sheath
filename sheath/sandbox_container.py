@@ -116,14 +116,24 @@ class ContainerSandbox(_OrchestratedSandbox):
         return argv
 
     def _launch(self, ctx: _RunContext) -> _LaunchResult:
-        from .container_runtime import ensure_image, ensure_layer, image_tag
+        from .container_runtime import ensure_image, ensure_layer, image_tag, prepare_container
 
         tag = image_tag(self.config.preinstalled)
         ensure_image(self._runtime, tag, self.config)
         layer = ensure_layer(self._runtime, self.config) if self.config.pip_packages else None
-        name = f"sheath-{secrets.token_hex(8)}"
-        argv = self._build_run_argv(ctx, tag, layer, name=name)
-        run = run_bounded(argv, timeout=ctx.config.timeout_s,
+
+        def argv(name: str) -> list[str]:
+            return self._build_run_argv(ctx, tag, layer, name=name)
+
+        if self._runtime == "podman":
+            name, failed = prepare_container(argv, prefix="sheath-", run=subprocess.run)
+            if failed is not None:
+                return _LaunchResult(failed.stdout, failed.stderr, failed.returncode)
+            command = [self._runtime, "start", "--attach", name]
+        else:
+            name = f"sheath-{secrets.token_hex(8)}"
+            command = argv(name)
+        run = run_bounded(command, timeout=ctx.config.timeout_s,
                           cap=ctx.config.max_output_bytes, spool_dir=ctx.spool_dir,
                           spool_cap=self.limits.max_spool_bytes)
         if run.timed_out:
@@ -135,6 +145,13 @@ class ContainerSandbox(_OrchestratedSandbox):
                 self._orphans.append(name)
             return _LaunchResult(run.stdout, run.stderr + "\nsheath: killed (timeout)" + note,
                                  -1, killed_by="timeout", orphaned=bool(note), **_spooled(run))
+        if self._runtime == "podman" and run.returncode in (125, 126):
+            # Perhaps podman's own failure: the container may be left, not started or running.
+            note = self._remove_container(name)
+            if note:
+                self._orphans.append(name)
+                return _LaunchResult(run.stdout, run.stderr + note, run.returncode, orphaned=True,
+                                     **_spooled(run))
         # 137 == 128 + SIGKILL: the runtime killed the container, typically the memory cap.
         killed_by = "killed" if run.returncode == 137 else None
         return _LaunchResult(run.stdout, run.stderr, run.returncode, killed_by=killed_by,
@@ -199,4 +216,4 @@ class ContainerSandbox(_OrchestratedSandbox):
         gone, detail = self._confirm_gone(name, _RM_TIMEOUT_S)
         if gone:
             return ""
-        return f"\nsheath: WARNING: could not remove timed-out container {name}: {detail}"
+        return f"\nsheath: WARNING: could not remove container {name}: {detail}"

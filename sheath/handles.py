@@ -8,11 +8,13 @@ import logging
 import mimetypes
 import os
 import re
+import secrets
+import shutil
 import stat
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -508,26 +510,71 @@ class HandleStore:
              max_bytes: int | None = None) -> Handle:
         kind = kind or self._detect_kind(obj)
         with self._creating():
-            if id and id.casefold() in self._checking:
+            if id and (id.casefold() in self._checking or (
+                    id not in self._handles and self._used_in_other_case(id))):
                 raise HandleIdReuseError(id)
             hid = id or self._new_id()
             if id is not None:
                 self._advance_counter(hid)  # keep auto-ids from colliding with an explicit id
             before = set(os.listdir(self.dir))
-            if kind == "dataframe":
-                handle = self._write_dataframe(hid, obj, source, max_bytes)
-            elif kind == "json":
-                handle = self._write_json(hid, obj, source, max_bytes)
-            elif kind == "text":
-                handle = self._write_text(hid, obj, source, max_bytes)
-            elif kind == "binary":
-                handle = self._write_binary(hid, obj, source, ext, max_bytes)
-            else:
-                raise ValueError(f"unknown handle kind: {kind!r}")
-            handle.note = note
-            self._commit(handle, previous=self._handles.get(hid),
-                         created=Path(handle.path).name not in before)
+            previous = self._handles.get(hid)
+            others = {Path(h.path).name for h in self._handles.values() if h.id != hid}
+            with self._restoring(name for name in before - others
+                                 if name.casefold().startswith(f"{hid}.".casefold())):
+                if kind == "dataframe":
+                    handle = self._write_dataframe(hid, obj, source, max_bytes)
+                elif kind == "json":
+                    handle = self._write_json(hid, obj, source, max_bytes)
+                elif kind == "text":
+                    handle = self._write_text(hid, obj, source, max_bytes)
+                elif kind == "binary":
+                    handle = self._write_binary(hid, obj, source, ext, max_bytes)
+                else:
+                    raise ValueError(f"unknown handle kind: {kind!r}")
+                handle.note = note
+                self._commit(handle, previous=previous,
+                             created=Path(handle.path).name not in before)
             return handle
+
+    def _used_in_other_case(self, hid: str) -> bool:
+        """Whether a handle's id differs from ``hid`` only in letter case: where the filesystem
+        ignores case, both would be one file."""
+        return any(other != hid and other.casefold() == hid.casefold()
+                   for other in (*self._handles, *self._unread))
+
+    @contextmanager
+    def _restoring(self, names: Iterable[str]) -> Iterator[None]:
+        """Put the files ``names`` in ``handles/`` back if the block, which may replace them,
+        raises. Call with the lock held. The spares are second links to the files, or copies
+        where there are no links. One that cannot be put back is kept, and logged."""
+        spares: list[tuple[Path, Path]] = []
+        try:
+            for name in names:
+                path = self.dir / name
+                if path.is_symlink() or not path.is_file():
+                    continue
+                spare = workspace.scratch_dir(self.root) / f"replaced-{secrets.token_hex(8)}"
+                spares.append((spare, path))
+                try:
+                    os.link(path, spare)
+                except OSError:
+                    shutil.copy2(path, spare)
+            try:
+                yield
+            except BaseException:
+                kept = []
+                for spare, path in spares:
+                    try:
+                        os.replace(spare, path)
+                    except OSError as e:
+                        kept.append((spare, path))
+                        _log.error("%s could not be put back (%s); its data is in %s",
+                                   path, e, spare)
+                spares = [pair for pair in spares if pair not in kept]
+                raise
+        finally:
+            for spare, _ in spares:
+                spare.unlink(missing_ok=True)
 
     def _commit(self, handle: Handle, *, previous: Handle | None,
                 created: bool = False) -> None:
@@ -572,6 +619,12 @@ class HandleStore:
         larger than ``max_bytes`` or cannot be written or described."""
         path = self.root / rel
         existed = os.path.lexists(path)
+        if existed:   # an older version may have kept ids that differ only in case
+            for other in self._handles.values():
+                if (other.path != rel and other.path.casefold() == rel.casefold()
+                        and (self.root / other.path).exists()
+                        and path.samefile(self.root / other.path)):
+                    raise HandleIdReuseError(other.id)
 
         def checked(tmp: Path) -> None:
             write(tmp)
@@ -681,8 +734,9 @@ class HandleStore:
         return {"bytes": size, "preview": f"<binary file, {size} bytes, {ext}>"}
 
     def _advance_counter(self, hid: str) -> None:
-        """Keep the auto-id counter ahead of an externally-supplied ``h<N>`` id."""
-        if hid.startswith("h") and hid[1:].isdigit():
+        """Keep the auto-id counter ahead of an externally-supplied ``h<N>`` id. ``H<N>`` counts
+        too: where the filesystem ignores letter case, its file is ``h<N>``'s."""
+        if hid[:1] in ("h", "H") and hid[1:].isdigit():
             self._counter = max(self._counter, int(hid[1:]))
 
     def _from_record(self, record: dict[str, Any]) -> Handle:
@@ -783,7 +837,8 @@ class HandleStore:
         claim = object()
         try:
             with self._lock:
-                if id in self._handles or id.casefold() in self._checking:
+                if (id in self._handles or id.casefold() in self._checking
+                        or self._used_in_other_case(id)):
                     raise HandleIdReuseError(id)
                 if kind not in self._DESCRIBERS:
                     raise ValueError(f"unknown handle kind: {kind!r}")
@@ -824,7 +879,7 @@ class HandleStore:
         try:
             with self._lock:
                 if (id in self._handles or id.casefold() in self._checking
-                        or os.path.lexists(dst)):
+                        or self._used_in_other_case(id) or os.path.lexists(dst)):
                     raise HandleIdReuseError(id)
                 try:
                     st = os.lstat(src)

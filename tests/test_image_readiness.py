@@ -289,3 +289,27 @@ def test_layer_timeout_removes_named_container(tmp_path):
     name = pip_argv[pip_argv.index("--name") + 1]
     assert name.startswith("sheath-layer-")
     assert ["podman", "rm", "-f", name] in calls
+
+
+@pytest.mark.parametrize("how", ["start fails", "no time left", "interrupted"])
+def test_a_layer_container_is_never_left_behind(tmp_path, monkeypatch, how):
+    import sheath.container_runtime as cr
+
+    clock, calls = [0.0], []
+    monkeypatch.setattr(cr.time, "monotonic", lambda: clock[0])
+
+    def run(argv, **kw):
+        calls.append(argv)
+        if argv[1] == "init" and how == "no time left":
+            clock[0] += 150.0
+        if argv[1] == "start":
+            if how == "interrupted":
+                raise KeyboardInterrupt
+            return _Proc(125, err="Error: connection lost")
+        return _Proc(0)
+
+    with pytest.raises(KeyboardInterrupt if how == "interrupted" else SandboxImageError):
+        ensure_layer("podman", SandboxConfig(pip_packages=("six",), build_timeout_s=100.0),
+                     base=tmp_path, run=run)
+    name = next(a[-1] for a in calls if a[1] == "init")
+    assert ["podman", "rm", "-f", name] in calls

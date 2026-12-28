@@ -1,9 +1,10 @@
 import json
+import os
 
 import pandas as pd
 import pytest
 
-from sheath.handles import HandleStore, HandleTamperedError
+from sheath.handles import HandleIdReuseError, HandleStore
 from sheath.runtime._normalize import Normalized, TooLarge, Unconvertible, normalize
 
 
@@ -1186,11 +1187,133 @@ def test_failed_save_over_an_existing_id_restores_the_record(tmp_path, monkeypat
         store.put("new", source="second", id="h1")
     assert store.manifest_handles() == {"h1": old}
     assert _stored_files(store) == ["h1.txt"]          # existed before: not deleted
-    with pytest.raises(HandleTamperedError):           # but its bytes were replaced
-        store.get("h1")
+    assert store.get("h1") == "old"                    # and its bytes are back
     with pytest.raises(OSError):                       # another kind: a new file, removed
         store.put({"a": 1}, source="third", id="h1")
     assert store.manifest_handles() == {"h1": old} and _stored_files(store) == ["h1.txt"]
+
+
+@pytest.mark.parametrize("links", [True, False])
+@pytest.mark.parametrize("step", ["_save_manifest", "_describe", "_atomic"])
+def test_a_failed_replace_keeps_the_old_data(tmp_path, monkeypatch, step, links):
+    store = HandleStore(tmp_path)
+    old = pd.DataFrame({"a": [1, 2]})
+    store.put(old, source="first", id="frame")
+    store.put("old", source="first", id="words")
+    if not links:                                      # a filesystem without hard links
+        def refuse(*args, **kwargs):
+            raise OSError(45, "Operation not supported")
+        monkeypatch.setattr("os.link", refuse)
+
+    with monkeypatch.context() as m:
+        def boom(*args, **kwargs):
+            raise OSError(28, "No space left on device")
+        m.setattr(store, step, boom)
+        for hid, value in (("frame", pd.DataFrame({"a": [3]})), ("words", "new")):
+            with pytest.raises(OSError, match="No space"):
+                store.put(value, source="second", id=hid)
+
+    for reopened in (store, HandleStore(tmp_path)):
+        assert reopened.get("frame").equals(old) and reopened.get("words") == "old"
+    assert _stored_files(store) == ["frame.parquet", "words.txt"]
+    assert list((tmp_path / ".sheath" / "tmp").iterdir()) == []
+    store.put("new", source="second", id="words")      # and it can still be replaced
+    assert store.get("words") == "new"
+    assert list((tmp_path / ".sheath" / "tmp").iterdir()) == []
+
+
+def test_the_old_data_survives_when_it_cannot_be_put_back_either(tmp_path, monkeypatch, caplog):
+    store = HandleStore(tmp_path)
+    store.put("old", source="first", id="x")
+    replace = os.replace
+
+    def full(src, dst):
+        if "replaced-" in str(src):
+            raise OSError(5, "Input/output error")
+        replace(src, dst)
+
+    _fail_saves(store, monkeypatch)
+    monkeypatch.setattr("os.replace", full)
+    with pytest.raises(OSError, match="No space"):     # the first error is the one raised
+        store.put("new", source="second", id="x")
+    (spare,) = (tmp_path / ".sheath" / "tmp").iterdir()
+    assert spare.read_text() == "old" and str(spare) in caplog.text
+
+
+def test_replacing_a_handle_does_not_touch_one_with_a_longer_id(tmp_path):
+    store = HandleStore(tmp_path)
+    store.put("v1", source="t", id="report")
+    other = store.root / store.put("other", source="t", id="report.v2").path
+    before = other.stat().st_ctime_ns
+    store.put("v2", source="t", id="report")
+    assert other.stat().st_ctime_ns == before
+
+
+def test_a_failed_replace_keeps_the_data_of_a_handle_not_read_yet(tmp_path, monkeypatch):
+    old = pd.DataFrame({"a": [1, 2]})
+    HandleStore(tmp_path).put(old, source="first", id="frame")
+    with monkeypatch.context() as m:
+        m.setattr("sheath.handles._MAX_RELOAD_S", -1)
+        store = HandleStore(tmp_path)
+        assert "frame" not in store.manifest()
+        _fail_saves(store, m)
+        with pytest.raises(OSError):
+            store.put(pd.DataFrame({"a": [666]}), source="second", id="frame")
+    assert HandleStore(tmp_path).get("frame").equals(old)
+
+
+def test_automatic_ids_step_over_a_saved_id_in_another_letter_case(tmp_path):
+    store = HandleStore(tmp_path)
+    payload = tmp_path / ".sheath" / "runs" / "p"
+    payload.write_text("saved by a script")
+    store.adopt_file(id="H1", kind="text", src=payload, source="script")
+    assert store.put("automatic", source="t").id == "h2"
+    assert store.get("H1") == "saved by a script"
+    store.put("host", source="t", id="H7")
+    reopened = HandleStore(tmp_path)
+    assert reopened.put("later", source="t").id == "h8"
+    assert reopened.get("H1") == "saved by a script"
+
+
+def test_put_refuses_an_id_that_differs_only_in_case(tmp_path):
+    store = HandleStore(tmp_path)
+    store.put("first", source="t", id="Report")
+    with pytest.raises(HandleIdReuseError):
+        store.put("second", source="t", id="report")
+    assert store.get("Report") == "first"
+    store.put("third", source="t", id="Report")        # its own id still replaces
+    assert store.get("Report") == "third"
+
+
+def _save(store, hid, value, kind="json"):
+    payload = store.root / ".sheath" / "runs" / "p"
+    payload.write_text(json.dumps(value))
+    return store.adopt_file(id=hid, kind=kind, src=payload, source="script")
+
+
+def test_a_script_cannot_save_an_id_that_differs_only_in_case(tmp_path):
+    store = HandleStore(tmp_path)
+    store.put("mine", source="host", id="report")
+    with pytest.raises(HandleIdReuseError):
+        _save(store, "REPORT", 1)
+    store.put("v2", source="host", id="report")
+    assert store.get("report") == "v2"
+
+
+def test_ids_already_apart_only_in_case_can_be_replaced_but_not_by_each_other(
+        tmp_path, monkeypatch):
+    store = HandleStore(tmp_path)                      # as an older version allowed
+    store.put("mine", source="host", id="report")
+    with monkeypatch.context() as m:
+        m.setattr(store, "_used_in_other_case", lambda hid: False)
+        _save(store, "REPORT", [1])
+    store = HandleStore(tmp_path)
+    store.put("v2", source="host", id="report")
+    assert store.get("report") == "v2" and store.get("REPORT") == [1]
+    if (store.dir / "report.json").exists():           # the filesystem ignores letter case
+        with pytest.raises(HandleIdReuseError):
+            store.put([2], source="host", id="report")
+    assert store.get("report") == "v2" and store.get("REPORT") == [1]
 
 
 def test_failed_describe_never_deletes_a_file_it_did_not_create(tmp_path, monkeypatch):

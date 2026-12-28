@@ -104,8 +104,7 @@ def test_timed_out_container_is_removed(tmp_path, monkeypatch):
                           config=SandboxConfig(backend="container", timeout_s=1))
     res = sb.run_code("1")
     assert res.killed_by == "timeout"
-    run_argv = next(a for a in calls if a[1] == "run")
-    name = run_argv[run_argv.index("--name") + 1]
+    name = next(a for a in calls if a[1] == "start")[-1]
     assert name.startswith("sheath-")
     assert ["podman", "rm", "-f", name] in calls
 

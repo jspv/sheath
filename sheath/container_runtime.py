@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import random
 import secrets
 import shlex
 import shutil
@@ -23,6 +24,58 @@ _RUNTIME_DIR = Path(__file__).resolve().parent / "runtime"
 _CONTAINERFILE = _RUNTIME_DIR / "Containerfile"
 _RM_TIMEOUT_S = 30.0
 _INSPECT_TIMEOUT_S = 10.0   # `image inspect` must never hang a check, even on a wedged daemon
+
+
+_PREPARE_RETRIES = 3
+_PREPARE_TIMEOUT_S = 30.0   # for each step
+
+
+def prepare_container(argv: Callable[[str], list[str]], *, prefix: str,
+                      run: Callable = subprocess.run,
+                      timeout: Callable[[], float] = lambda: _PREPARE_TIMEOUT_S,
+                      ) -> tuple[str, subprocess.CompletedProcess | None]:
+    """Make a podman container ready to start, and return its name and ``None``, or the name and
+    how the last attempt failed.
+
+    Rootless podman with ``--userns=keep-id`` often fails to set up a container while another
+    starts (on macOS, in most tries). ``create`` and ``init`` do all of that without running
+    anything in the container, so they can be repeated whatever went wrong. The start itself is
+    the caller's to do, once: its failure looks like whatever the command chose to print.
+
+    ``argv(name)`` is a ``<runtime> run ...`` command line; ``timeout()`` gives each step's limit
+    in seconds, and may raise."""
+    for tries in range(_PREPARE_RETRIES + 1):
+        if tries:
+            time.sleep(random.uniform(0, 0.25 * 2 ** tries))   # so that they do not meet again
+        name = f"{prefix}{secrets.token_hex(8)}"
+        runtime, _, *rest = argv(name)
+        failed = None
+        try:
+            for step in ([runtime, "create", *rest], [runtime, "init", name]):
+                limit = timeout()
+                try:
+                    done = run(step, capture_output=True, text=True, timeout=limit)
+                except subprocess.TimeoutExpired:
+                    done = subprocess.CompletedProcess(
+                        step, 125, "", f"Error: {runtime} {step[1]} timed out after {limit:.0f} s\n")
+                if done.returncode != 0:
+                    failed = done
+                    break
+            else:
+                return name, None
+        except BaseException:
+            _remove_container(runtime, name, run)
+            raise
+        _remove_container(runtime, name, run)
+    return name, failed
+
+
+def _remove_container(runtime: str, name: str, run: Callable) -> None:
+    """Remove container ``name``, as well as possible."""
+    try:
+        run([runtime, "rm", "-f", name], capture_output=True, text=True, timeout=_RM_TIMEOUT_S)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
 
 
 class SandboxImageError(RuntimeError):
@@ -185,8 +238,7 @@ def ensure_layer(runtime: str, config: SandboxConfig, base: Path | None = None,
     tag = image_tag(config.preinstalled)
     ensure_image(runtime, tag, config, run,
                  timeout_s=_remaining(deadline, f"building sandbox image {tag}"))
-    name = f"sheath-layer-{secrets.token_hex(8)}"
-    cmd = [runtime, "run", "--rm", "--name", name]
+    cmd = []
     # See ContainerSandbox._build_run_argv: rootless podman maps the host user to container-root,
     # so the host-owned /layer bind mount is unwritable to the hardening --user. keep-id maps the
     # host uid through so --user owns the mount. (podman-only; docker rootless rejects it.)
@@ -195,17 +247,31 @@ def ensure_layer(runtime: str, config: SandboxConfig, base: Path | None = None,
     cmd += ["--user", f"{os.getuid()}:{os.getgid()}",
             "-v", f"{target}:/layer:rw", tag,
             "pip", "install", "--no-cache-dir", "--target", "/layer", *config.pip_packages]
-    try:
-        proc = run(cmd, capture_output=True, text=True,
-                   timeout=_remaining(deadline, f"provisioning pip_packages into {target}"))
-    except subprocess.TimeoutExpired as e:
-        try:   # killing the CLI does not stop the container; remove it by name
-            run([runtime, "rm", "-f", name], capture_output=True, timeout=_RM_TIMEOUT_S)
-        except (subprocess.TimeoutExpired, OSError):
-            pass
-        raise SandboxImageError(
-            f"provisioning pip_packages into {target} timed out after "
-            f"{config.build_timeout_s:.0f}s") from e
+
+    def argv(name: str) -> list[str]:
+        return [runtime, "run", "--rm", "--name", name, *cmd]
+
+    if runtime == "podman":
+        name, proc = prepare_container(
+            argv, prefix="sheath-layer-", run=run,
+            timeout=lambda: _remaining(deadline, f"provisioning pip_packages into {target}"))
+        install = [runtime, "start", "--attach", name]
+    else:
+        name, proc = f"sheath-layer-{secrets.token_hex(8)}", None
+        install = argv(name)
+    if proc is None:
+        done = False
+        try:
+            proc = run(install, capture_output=True, text=True,
+                       timeout=_remaining(deadline, f"provisioning pip_packages into {target}"))
+            done = proc.returncode not in (125, 126)   # those may be the runtime's own failure
+        except subprocess.TimeoutExpired as e:
+            raise SandboxImageError(
+                f"provisioning pip_packages into {target} timed out after "
+                f"{config.build_timeout_s:.0f}s") from e
+        finally:
+            if not done:   # the container may be left, and even running: remove it by name
+                _remove_container(runtime, name, run)
     if proc.returncode != 0:
         raise SandboxImageError(f"failed to provision pip_packages into {target}:\n{proc.stderr}")
     sentinel.write_text("ok", encoding="utf-8")   # only after a successful install
