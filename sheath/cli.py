@@ -17,6 +17,7 @@ from .lock import LOCK_FILE, LockError, SheathDriftWarning, compare, read_lock
 from .lock_capture import capture_static
 from .lock_runtime import is_lock_notice
 from .sandbox import SandboxRuntimeUnavailable
+from .workspace import UnsafeRootError
 from .profile_schema import case_schema, profile_schema, role_schema
 from .profile_tables import Problem
 from .profiles import Profile, ProfileError, load_profile
@@ -468,7 +469,7 @@ def run_cli(argv: list[str] | None = None, client=None) -> int:
 
 
 def main() -> None:
-    """Console-script entry. Exit 2 on an unusable sandbox, with the message, not a traceback.
+    """Console-script entry. Exit 2 on an unusable sandbox or workspace folder, with the message, not a traceback.
 
     ``SandboxRuntimeUnavailable`` is a configuration problem with a remedy spelled out in
     its message (install a runtime, or opt into the local tier). A stack trace buries that
@@ -476,7 +477,7 @@ def main() -> None:
     """
     try:
         code = run_cli()
-    except SandboxRuntimeUnavailable as e:
+    except (SandboxRuntimeUnavailable, UnsafeRootError) as e:
         print(str(e), file=sys.stderr)
         code = 2
     raise SystemExit(code)

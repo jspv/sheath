@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import secrets
 import stat
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -29,8 +30,54 @@ class WorkspaceTamperedError(RuntimeError):
     parent would otherwise write trusted state wherever a link points."""
 
 
+class UnsafeRootError(ValueError):
+    """The workspace would hold code that this Python program loads. The message says which."""
+
+
 class ControlFileError(ValueError):
     """A sandbox-written control file was rejected (not a regular file, or too large)."""
+
+
+def _host_code() -> Iterator[str]:
+    """The files and folders this process loads code from: its import path, the modules it has
+    loaded and the Python program."""
+    for entry in list(sys.path):
+        if isinstance(entry, str):
+            yield entry or os.getcwd()
+    for module in list(sys.modules.values()):
+        try:   # not getattr: reading an attribute of a lazy module would load it
+            file = object.__getattribute__(module, "__dict__").get("__file__")
+        except AttributeError:
+            continue
+        if isinstance(file, str):
+            yield file
+    if sys.executable:
+        yield sys.executable
+
+
+def refuse_host_code(root: Path) -> None:
+    """Raise ``UnsafeRootError`` if ``root``, which must exist, holds code of the host's, where
+    what the model writes in it could run outside the sandbox. Compares by file identity,
+    whatever the spelling or letter case. A folder beside the host's code is not refused."""
+    there = os.stat(root)
+    seen: set[str] = set()
+    for code in _host_code():
+        for spelling in (os.path.abspath(code), os.path.realpath(code)):
+            path = spelling
+            while path not in seen:
+                seen.add(path)
+                try:
+                    found = os.path.samestat(os.stat(path), there)
+                except (OSError, ValueError):
+                    found = False
+                if found:
+                    raise UnsafeRootError(
+                        f"root_dir {str(root)!r} holds code that this Python program loads "
+                        f"({spelling!r}), so what the model writes there could run outside the "
+                        f"sandbox. Use a folder of its own, such as "
+                        f"{str(root / 'sheath-work')!r}. To accept the risk, set "
+                        f"SheathConfig(allow_importable_root=True).")
+                path = os.path.dirname(path)
 
 
 def _is_real_dir(path: Path) -> bool:

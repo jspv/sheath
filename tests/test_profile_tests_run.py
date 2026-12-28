@@ -123,7 +123,7 @@ def test_a_passing_case(tmp_path):
     assert (None, "list_files") in case.tools_used
     assert case.final_text == "There are 42."
     assert case.workspace is not None and case.workspace.is_dir()
-    assert case.workspace.parent == tmp_path / "ws"
+    assert case.workspace.parent == tmp_path / "ws" / ".sheath" / "sessions"
     assert case.seconds >= 0
 
 

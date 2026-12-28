@@ -134,9 +134,13 @@ class SheathConfig:
     max_input_tree_files: int = 50_000             # most files add_input_tree() will stage
     max_input_tree_bytes: int = 1024 * 1024 * 1024  # most bytes add_input_tree() will stage
     root_dir: Path | None = None  # None -> a fresh one-shot dir ./.sheath/runs/run-XXXXXXXX
-    cleanup: bool = False  # delete the root on async-context exit (throwaway runs)
+    # Accept a workspace that holds code this Python program loads (a folder it imports from, or
+    # its environment), where what the model writes could run outside the sandbox. By default
+    # that raises UnsafeRootError. Conversations have folders of their own, so it is not for them.
+    allow_importable_root: bool = False
+    cleanup: bool = False  # delete the root on async-context exit, if the session made it
     idle_ttl_s: float | None = None  # continuous-session idle TTL (None = never expire)
-    # Leave a continuous conversation's workspace (<root>/<id>) on disk when it is closed or
+    # Leave a continuous conversation's workspace (<root_dir>/.sheath/sessions/<id>) on disk when it is closed or
     # expires, e.g. when the workspace is the audit trail. aopen(keep=...) overrides it.
     keep_conversation_workspaces: bool = False
     sandbox: SandboxConfig = field(default_factory=SandboxConfig)

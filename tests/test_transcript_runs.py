@@ -536,7 +536,7 @@ def test_concurrent_conversations_do_not_mix(tmp_path):
 
     asyncio.run(run())
     for i in range(4):
-        lines = _lines(tmp_path / f"c{i}")
+        lines = _lines(tmp_path / ".sheath" / "sessions" / f"c{i}")
         assert [x["task"] for x in _only(lines, "turn_start")] == [f"question {i}"]
         assert len(_only(lines, "result")) == 1
 
@@ -820,9 +820,13 @@ def test_second_turn_appends(tmp_path):
 
 
 def test_kept_and_deleted_with_the_workspace(tmp_path):
-    h = Sheath(SheathConfig(root_dir=tmp_path / "r"), client=StubChatClient([text("ok")]))
-    assert _path(h.solve("x", keep=True).session_dir).exists()
-    assert not h.solve("x").session_dir.exists()
+    def solve(folder, **kwargs):
+        h = Sheath(SheathConfig(root_dir=tmp_path / folder), client=StubChatClient([text("ok")]))
+        return h.solve("x", **kwargs).session_dir
+
+    assert _path(solve("kept", keep=True)).exists()
+    assert _path(solve("kept")).exists()       # it was there before this run
+    assert not solve("new").exists()
 
 
 def test_idle_expiry(tmp_path):

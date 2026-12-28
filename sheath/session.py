@@ -43,6 +43,7 @@ from .sandbox import (
 from .status import StatusBus, StatusEvent, bind_bus
 from .transcript import (Transcript, environment_secrets, record_agent, redact_values,
                          transcript_middleware)
+from .workspace import refuse_host_code
 
 if TYPE_CHECKING:
     from .delegation import Delegation
@@ -177,6 +178,8 @@ class Session:
     # Problems with tool results in the current turn, for the host (Result.warnings). One list
     # for the agent and its sub-agents; Conversation clears it when a turn starts.
     result_warnings: list[str] = field(default_factory=list, init=False, repr=False)
+    # Whether ``root`` was there before this session: then the cleanup policy leaves it alone.
+    root_pre_existing: bool = field(default=False, init=False, repr=False)
     # The log of this session's runs; None when config.transcript is "off".
     transcript: Transcript | None = field(default=None, init=False, repr=False)
     # Why the transcript stopped, until a turn's Result.warnings has said so.
@@ -217,6 +220,7 @@ class Session:
             raise
         session = cls(root=root, store=store, sandbox=sandbox, config=config,
                       on_publish=on_publish)
+        session.root_pre_existing = pre_existing
         if hasattr(sandbox, "lock"):
             session.io_lock = sandbox.lock        # one lock for sandbox runs + parent file work
         deliver = bundles is None or _DELIVER in _bundles.selected_bundles(bundles)
@@ -350,7 +354,7 @@ class Session:
             self._mcp_connected.clear()
             await asyncio.to_thread(self.store.close)
             self._close_transcript()
-            if self.config.cleanup:
+            if self.config.cleanup and not self.root_pre_existing:
                 await asyncio.to_thread(_remove_root_locked, self.root, self.io_lock,
                                         getattr(self.sandbox, "check_quarantine", None))
 
@@ -1040,7 +1044,8 @@ def _rewire_after_reloads(tool: Any, wire: Callable[[], None]) -> None:
 def _resolve_root(config: SheathConfig) -> tuple[Path, bool]:
     """Return ``(root, pre_existing)``, creating the root.
 
-    A pinned ``root_dir`` is used verbatim. Otherwise a fresh directory is created under
+    A pinned ``root_dir`` is used verbatim, unless it holds code the host loads
+    (``workspace.refuse_host_code``). Otherwise a fresh directory is created under
     ``./.sheath/runs/`` with ``mkdtemp``, which is atomic: two threads or processes can
     never be handed the same root. That base is deliberately not ``./.sheath/sessions/``,
     where conversation roots are named by a caller-supplied id.
@@ -1049,6 +1054,13 @@ def _resolve_root(config: SheathConfig) -> tuple[Path, bool]:
         root = Path(config.root_dir).resolve()
         pre_existing = root.exists()
         root.mkdir(parents=True, exist_ok=True)
+        if not config.allow_importable_root:
+            try:
+                refuse_host_code(root)
+            except BaseException:
+                if not pre_existing:
+                    root.rmdir()
+                raise
         return root, pre_existing
     base = Path.cwd() / ".sheath" / "runs"
     base.mkdir(parents=True, exist_ok=True)

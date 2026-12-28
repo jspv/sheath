@@ -281,7 +281,7 @@ else:
     record = dict(id="x", kind="dataframe", path="handles/x.parquet", source="s")
     if use == "reopen":
         Path(".sheath/manifest.json").write_text(json.dumps({"x": record}))
-    session = Session.create(SheathConfig(root_dir="."))
+    session = Session.create(SheathConfig(root_dir=".", allow_importable_root=True))
     store = session.store
     if use == "reopen":
         refused = "x" not in store.manifest()
@@ -342,7 +342,7 @@ def test_hostile_file_from_a_script_does_not_stop_the_run(tmp_path):
     out = _run(tmp_path, """
         import os
         from sheath import Session, SheathConfig
-        session = Session.create(SheathConfig(root_dir=os.getcwd()))
+        session = Session.create(SheathConfig(root_dir=os.getcwd(), allow_importable_root=True))
         res = session.sandbox.run_code('''
         import json, os, pyarrow as pa, pyarrow.parquet as pq
         run = os.environ["SHEATH_RUN_DIR"]
