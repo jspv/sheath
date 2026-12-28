@@ -25,7 +25,13 @@ from agent_framework import FunctionTool
 from agent_framework._types import Content
 
 from .handles import _SUMMARY_CHARS
-from .runtime._normalize import Normalized, TooLarge, Unconvertible, normalize
+from .runtime._normalize import (
+    Normalized,
+    TooLarge,
+    Unconvertible,
+    normalize,
+    normalize_parsed,
+)
 from .session import Session, printable_label
 from .status import report_progress
 
@@ -43,23 +49,6 @@ def _payload(text: str) -> Any:
     except (ValueError, RecursionError):
         return text
     return parsed if isinstance(parsed, (dict, list)) else text
-
-
-def normalize_mcp_result(result: Any) -> Any:
-    """Collapse an MCP ``list[Content]`` return into its underlying payload.
-
-    MAF hands our parser the raw return value, and MCP tools return their result as a
-    ``list[Content]`` -- almost always a single text item carrying JSON. Left as-is, a
-    spill would store the Content objects (double-encoded as ``["[{...}]"]``) instead of
-    the data. We join the text, parse it as JSON when possible (so it stores as a clean
-    ``json`` handle), and otherwise return the raw string.
-
-    Any non-text Content (image/data/resource has ``text is None``) means a plain join
-    would silently drop bytes, so such a result is returned unchanged.
-    """
-    if not (isinstance(result, list) and result and all(map(_is_text, result))):
-        return result
-    return _payload("".join(c.text for c in result))
 
 
 def _size(text: str) -> float:
@@ -141,7 +130,10 @@ class _Spiller:
                 return _Part(Content.from_text(text), "text")
         # From here on ``obj`` itself must not be read again: normalize() uses up iterators.
         def convert() -> _Part:
-            n = normalize(obj, max_bytes=self.limit)
+            if raw is None or isinstance(obj, str):
+                n = normalize(obj, max_bytes=self.limit)
+            else:
+                n = normalize_parsed(obj, _size(raw), max_bytes=self.limit)
             if raw is not None and n.note:  # not kept whole as JSON, e.g. nested too deeply
                 return self.stored_text(raw)
             text, n = self.shown(obj, n)

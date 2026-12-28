@@ -70,7 +70,7 @@ def final_text(response: Any) -> str:
 
 def _is_empty_answer(response: Any) -> bool:
     """Whether the run ended with no answer at all: no text, or only whitespace, after its last
-    tool result. Not empty: an answer of another kind (an image, a file, a structured value), a
+    tool result, even if the provider reported an error in its place. Not empty: an answer of another kind (an image, a file, a structured value), a
     call or an approval request waiting for the host, a run a host's middleware ended at a tool
     (its last content is that tool's result), and a response that isn't the framework's."""
     messages = getattr(response, "messages", None)
@@ -83,7 +83,7 @@ def _is_empty_answer(response: Any) -> bool:
         kind = str(content.type)
         if kind.endswith("_result"):
             break
-        if kind not in ("text", "text_reasoning", "usage"):
+        if kind not in ("text", "text_reasoning", "usage", "error"):
             return False
     try:
         return getattr(response, "value", None) is None

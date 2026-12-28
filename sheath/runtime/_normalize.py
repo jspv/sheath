@@ -108,6 +108,80 @@ def normalize(obj: Any, *, max_bytes: int | None = None) -> Normalized:
         raise Unconvertible(f"could not convert the value ({type(e).__name__})") from None
 
 
+def quick_json(obj: Any) -> str | None:
+    """What ``normalize()`` would give as JSON, several times faster, for ordinary nested data;
+    ``None`` for anything else. (Except that an integer over ``_MAX_INT_BITS`` is written as it
+    is, if Python agrees to.)"""
+    walk = _Walk(None)
+    try:
+        if _is_ordinary(obj):
+            return json.dumps(obj, default=lambda value: walk.scalar(value, 0))
+    except Exception:  # e.g. a huge int; normalize() deals with it
+        pass
+    return None
+
+
+def normalize_parsed(value: Any, size: float, *, max_bytes: int) -> Normalized:
+    """``normalize(value, max_bytes=max_bytes)``, several times faster for ordinary data.
+    ``value`` is a dict or list that ``json.loads()`` made from ``size`` bytes of UTF-8, and is
+    returned itself where ``normalize()`` would make an equal copy."""
+    # normalize() counts no value as more than twice its text: a float is 8 bytes, and takes at
+    # least 4 with the comma or bracket after it. So a value this small is not too large for it.
+    if 2 * size <= max_bytes and _is_ordinary(value, max_int_bits=_MAX_INT_BITS):
+        return Normalized("json", value)
+    return normalize(value, max_bytes=max_bytes)
+
+
+_MAPS = {dict, collections.defaultdict, collections.OrderedDict, collections.Counter}
+_CONTAINERS = _MAPS | {list, tuple}
+_ATOMS = {str, int, float, bool, type(None)}
+
+
+def _is_ordinary(obj: Any, max_int_bits: int | None = None) -> bool:
+    """Whether ``obj`` is only builtin containers of scalars, with keys JSON keeps apart, no
+    deeper than the converter allows, and with no container met twice on a level (so shared
+    references can't multiply). With ``max_int_bits``, also whether no plain int is longer. Reads
+    a level at a time and in C, and little but types, to stay cheap."""
+    chain, compress = itertools.chain, itertools.compress
+    if type(obj) not in _CONTAINERS:
+        return False
+    level = [obj]
+    for _ in range(MAX_DEPTH):
+        maps = [c for c in level if type(c) in _MAPS]
+        if set(map(type, chain.from_iterable(maps))) - {str} and not all(
+                set(map(type, m)) in ({str}, {int}) for m in maps if m):
+            return False
+        values = [*map(dict.values, maps), *(c for c in level if type(c) not in _MAPS)]
+        found = set(map(type, chain.from_iterable(values)))
+        if max_int_bits is not None and int in found:
+            is_int = map({int}.__contains__, map(type, chain.from_iterable(values)))
+            if max(map(int.bit_length,
+                       compress(chain.from_iterable(values), is_int))) > max_int_bits:
+                return False
+        others = found - _ATOMS
+        if not all(t in _CONTAINERS or _is_scalar(t) for t in others):
+            return False
+        if others.isdisjoint(_CONTAINERS):
+            return True
+        nested = map(_CONTAINERS.__contains__, map(type, chain.from_iterable(values)))
+        level = list(filter(None, compress(chain.from_iterable(values), nested)))
+        if not level:
+            return True
+        if len(set(map(id, level))) < len(level):
+            return False
+    return False
+
+
+def _is_scalar(cls: type) -> bool:
+    """A type that json writes, or that the converter turns into one value json writes."""
+    pd, np = sys.modules.get("pandas"), sys.modules.get("numpy")
+    if issubclass(cls, (enum.Enum, bytes)) or (np is not None and issubclass(cls, np.void)):
+        return False
+    return (issubclass(cls, _SCALARS)
+            or (np is not None and issubclass(cls, np.generic))
+            or (pd is not None and cls is type(pd.NA)))
+
+
 def frame_as_json(df: Any, *, max_bytes: int | None = None) -> Normalized:
     """A frame Parquet rejects, as {"columns", "index", "data"} (keeps duplicate columns)."""
     walk = _Walk(max_bytes)

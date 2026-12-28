@@ -16,7 +16,8 @@ import pytest
 from agent_framework._types import Content
 
 from sheath import SheathConfig, Session
-from sheath.spill import looks_like_mcp, make_spill_parser, normalize_mcp_result, spill_tool
+from sheath.runtime._normalize import normalize
+from sheath.spill import looks_like_mcp, make_spill_parser, spill_tool
 
 
 def _session(tmp_path, **cfg):
@@ -220,29 +221,90 @@ def test_parser_unwraps_mcp_content_list_to_clean_json(tmp_path):
     assert sess.store.get(hid) == payload   # round-trips to the original, not ["[{...}]"]
 
 
-def test_normalize_unwraps_json_text_content():
-    payload = [{"id": 1}, {"id": 2}]
-    assert normalize_mcp_result([Content.from_text(json.dumps(payload))]) == payload
+@pytest.mark.parametrize("returned, seen", [
+    ([Content.from_text('[{"id": 1}, {"id": 2}]')], '[{"id": 1}, {"id": 2}]'),
+    ([Content.from_text("plain log line")], "plain log line"),
+    ([Content.from_text("foo"), Content.from_text("bar")], "foobar"),
+    ([Content.from_text('{"a": '), Content.from_text("1}")], '{"a": 1}'),    # one text, in two
+    ({"a": 1}, '{"a": 1}'), ([1, 2, 3], "[1, 2, 3]"),
+])
+def test_small_results_are_unwrapped(tmp_path, returned, seen):
+    sess = _session(tmp_path)
+    (out,) = make_spill_parser(sess, "t")(returned)
+    assert out.text == seen and not sess.handles
 
 
-def test_normalize_unwraps_non_json_text_content_to_string():
-    assert normalize_mcp_result([Content.from_text("plain log line")]) == "plain log line"
+@pytest.mark.parametrize("texts, kind, value", [
+    ([json.dumps([{"id": 1}] * 2000)], "json", [{"id": 1}] * 2000),
+    (["[" + "1, " * 5000, "1]"], "json", [1] * 5001),
+    (["log line " * 2000], "text", "log line " * 2000),
+    (["foo" * 3000, "bar"], "text", "foo" * 3000 + "bar"),
+])
+def test_large_text_results_are_unwrapped(tmp_path, texts, kind, value):
+    sess = _session(tmp_path)
+    make_spill_parser(sess, "t")([Content.from_text(t) for t in texts])
+    ((hid, summary),) = sess.handles.items()
+    assert summary["kind"] == kind and sess.store.get(hid) == value
 
 
-def test_normalize_joins_multiple_text_contents():
-    chunks = [Content.from_text("foo"), Content.from_text("bar")]
-    assert normalize_mcp_result(chunks) == "foobar"
+def test_an_image_alone_is_passed_on(tmp_path):
+    image = Content.from_data(data=b"\x89PNG", media_type="image/png")
+    sess = _session(tmp_path)
+    (out,) = make_spill_parser(sess, "t")([image])
+    assert out is image and not sess.handles
 
 
-def test_normalize_preserves_non_text_content_unchanged():
-    # An image/data Content has no text -- collapsing would silently drop it.
-    blob = [Content.from_data(data=b"\x89PNG", media_type="image/png")]
-    assert normalize_mcp_result(blob) is blob
+# --- values parsed from text, which take a shorter way ------------------------------------------
+
+_JSON_TEXTS = {
+    "records": json.dumps([{"id": i, "v": i * 1.5, "tags": ["a", {}], "n": None, "é": True}
+                           for i in range(300)]),
+    "numbers": "[NaN, Infinity, -Infinity, -0.0, 1e5, 1E400, 0, -12345678901234567890]",
+    "escapes": r'{"\u00e9": "\ud83d\ude00", "漢": "漢字\/", "a\nb": "\u0000", "lone": "\ud800"}',
+    "repeated keys": '{"a": 1, "a": [2], "": {"": []}}',
+    "floats": "[" + "1.5," * 500 + "1.5]", "digits": "[" + "9," * 500 + "9]",
+    "large integer": f"[{'9' * 3010}]", "larger integer": f'{{"a": [-{"9" * 3100}]}}',
+    "99 levels": "[" * 99 + "]" * 99, "100 levels": "[" * 100 + "]" * 100,
+    "101 levels": "[" * 101 + "1" + "]" * 101, "102 levels": "[" * 102 + "1" + "]" * 102,
+    "long strings": json.dumps({"k" * 2000: ["漢" * 2000, "x" * 2000]}),
+}
 
 
-def test_normalize_leaves_non_content_values_unchanged():
-    assert normalize_mcp_result({"a": 1}) == {"a": 1}
-    assert normalize_mcp_result([1, 2, 3]) == [1, 2, 3]
+@pytest.mark.parametrize("name", _JSON_TEXTS)
+def test_parsed_json_is_stored_as_the_converter_would(tmp_path, monkeypatch, name):
+    """Same handle, bytes and refusals, whatever the limit is."""
+    raw = _JSON_TEXTS[name]
+    ways = []
+    for way in ("short", "long"):
+        if way == "long":
+            monkeypatch.setattr("sheath.spill.normalize_parsed",
+                                lambda value, size, max_bytes: normalize(value, max_bytes=max_bytes))
+        seen = []
+        size = len(raw.encode())
+        limits = {size // 2, size - 1, size, size + 1, size * 3 // 2, 2 * size - 1, 2 * size,
+                  2 * size + 1, 3 * size, 10**8}
+        for limit in sorted(limits):
+            sess = _session(tmp_path / f"{way}{limit}", spill_threshold_bytes=20,
+                            max_spill_bytes=limit)
+            (out,) = make_spill_parser(sess, "t")([Content.from_text(raw)])
+            files = [(h.kind, h.note, (sess.root / h.path).read_bytes())
+                     for h in sess.store.manifest_handles().values()]
+            seen.append((limit, out.text, files))
+        ways.append(seen)
+    assert ways[0] == ways[1]
+    assert ways[0][-1][2]      # it was stored
+
+
+def test_ordinary_parsed_json_is_not_converted(tmp_path, monkeypatch):
+    def slow(*args, **kwargs):
+        raise AssertionError("converted value by value")
+
+    monkeypatch.setattr("sheath.runtime._normalize._Walk", slow)
+    sess = _session(tmp_path)
+    page = [{"id": i, "v": 1.5, "tags": ["a"], "n": None} for i in range(2000)]
+    make_spill_parser(sess, "t")([Content.from_text(json.dumps(page))])
+    ((hid, summary),) = sess.handles.items()
+    assert summary["kind"] == "json" and sess.store.get(hid) == page
 
 
 # --- max_spill_bytes: the upper bound of the spill-over zone -------------------

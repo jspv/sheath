@@ -751,9 +751,19 @@ _MAX_ASKED = 1000   # tool calls remembered while nothing has run them
 
 
 def environment_secrets() -> list[str]:
-    """The values of environment variables whose names say they are secret."""
-    return [value for name, value in os.environ.items()
-            if len(value) >= 8 and name.upper().endswith(_SECRET_NAMES)]
+    """The values of the variables whose names say they are secret, in the environment and in
+    ``./.env``, where sheath and its clients look for keys too. A file that cannot be read gave
+    them none either."""
+    from dotenv import dotenv_values
+
+    named = list(os.environ.items())
+    try:
+        if Path(".env").is_file():   # reading a pipe could wait for ever
+            named += dotenv_values(".env").items()
+    except (OSError, ValueError):
+        pass
+    return [value for name, value in named
+            if value and len(value) >= 8 and name.upper().endswith(_SECRET_NAMES)]
 
 
 def record_agent(session: Session, agent: Any, path: str = "") -> None:

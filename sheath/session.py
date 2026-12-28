@@ -193,8 +193,8 @@ class Session:
         and the ``deliver`` bundle is selected (``bundles=None`` means all bundles).
 
         The transcript never holds ``secrets``, ``config.search.api_key`` or the values of
-        environment variables named like secrets; each string in it then goes through
-        ``transcript_redact``. This is best effort: see ``sheath.transcript``."""
+        variables named like secrets in the environment or ``./.env``; each string in it then
+        goes through ``transcript_redact``. This is best effort: see ``sheath.transcript``."""
         root, pre_existing = _resolve_root(config)
         # The root has to exist before the HandleStore, which has to exist before the
         # sandbox -- so it cannot simply be created last. Instead, a root this call brought

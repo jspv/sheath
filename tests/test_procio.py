@@ -269,3 +269,23 @@ def test_spooling_leaks_no_descriptors(tmp_path):
         _spooled("print('x' * 5000)", tmp_path)
         _spooled("print('x' * 5000)", tmp_path / "missing")
     assert len(os.listdir("/dev/fd")) == before
+
+
+@pytest.mark.parametrize("at", ["write", "close"])
+def test_the_reason_a_stream_was_not_saved_is_logged(tmp_path, monkeypatch, caplog, at):
+    from sheath import procio
+
+    def full(*args):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(procio, "_write", full) if at == "write" else monkeypatch.setattr(
+        procio._Spool, "_check", full)
+    r = _spooled("print('x' * 5000)", tmp_path)
+    assert r.spool_failed == ("stdout",)
+    (record,) = [r for r in caplog.records if r.name == "sheath.procio"]
+    assert record.levelname == "WARNING" and "No space left on device" in record.getMessage()
+
+
+def test_nothing_is_logged_for_a_stream_that_needed_no_saving(tmp_path, caplog):
+    _spooled("print('x')", tmp_path)
+    assert [r for r in caplog.records if r.name == "sheath.procio"] == []

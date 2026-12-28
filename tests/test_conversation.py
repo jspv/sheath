@@ -459,10 +459,18 @@ def test_a_limited_run_with_no_answer_reports_the_limit(tmp_path):
     [text("")], [text(" \n\t")], [_count(), text("")],
     [[text("I will count first."), _count()], text("")],
     [[Content("text_reasoning", text="hmm")]], [_count(), []],
-], ids=["empty", "blank", "after-a-tool", "narration-only", "reasoning-only", "no-content"])
+    [[Content("error", message="provider failed", error_code="500")]],
+    [_count(), [Content("error", message="provider failed")]],
+], ids=["empty", "blank", "after-a-tool", "narration-only", "reasoning-only", "no-content",
+        "error-only", "error-after-a-tool"])
 def test_empty_answer_is_an_error(tmp_path, script):
     [result] = _ask(tmp_path, script)
     assert result.error == EMPTY
+
+
+def test_an_answer_beside_an_error_is_an_answer(tmp_path):
+    [result] = _ask(tmp_path, [[text("done"), Content("error", message="late")]])
+    assert result.error is None and result.final_text == "done"
 
 
 def test_normal_and_next_turn_are_clean(tmp_path):

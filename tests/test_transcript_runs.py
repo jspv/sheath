@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import threading
 
 import pandas as pd
@@ -1016,6 +1017,41 @@ def test_an_unreadable_env_file_does_not_stop_a_run(tmp_path, monkeypatch):
     server = McpSpec(name="a", transport="http", url="https://x.example/mcp",
                      headers={"X-Key": EnvRef("SHEATH_TEST_UNSET_VAR")})
     assert redact_declared("text", [server]) == "text"
+
+
+def test_secrets_in_the_env_file_are_redacted(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BOTH_TOKEN", "both-from-environment")
+    (tmp_path / ".env").write_text(
+        "OPENAI_API_KEY=sk-fake-abcdef\nexport crm_password='crm fake value'\n"
+        "BOTH_TOKEN=both-from-file\nSHORT_SECRET=the\nEMPTY_TOKEN\nREGION_NAME=region-value\n")
+    said = "the sk-fake-abcdef, crm fake value, both-from-environment, both-from-file, region-value"
+
+    def fail():
+        """Fails."""
+        raise RuntimeError(said)
+
+    h = Sheath(SheathConfig(root_dir=tmp_path / "r"), tools=[fail],
+               client=StubChatClient([tool_call("fail", {}), text(said)]))
+    h.solve(said, keep=True)
+    lines = _lines(tmp_path / "r")
+    shown = "the [redacted], [redacted], [redacted], [redacted], region-value"
+    assert _only(lines, "turn_start")[0]["task"] == _only(lines, "turn_end")[0]["answer"] == shown
+    assert shown in _only(lines, "tool_result")[0]["error"]
+    assert "OPENAI_API_KEY" not in os.environ
+
+
+@pytest.mark.parametrize("make", [
+    lambda path: path.write_bytes(b"A_TOKEN=\xff\xfe\n"), lambda path: path.mkdir(), os.mkfifo,
+    lambda path: (path.write_text("A_TOKEN=12345678"), path.chmod(0))],
+    ids=["not UTF-8", "folder", "pipe", "no permission"])
+def test_an_unusable_env_file_does_not_stop_a_session(tmp_path, monkeypatch, make):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SOME_VENDOR_TOKEN", "vendor-token-value")
+    make(tmp_path / ".env")
+    session = Session.create(SheathConfig(root_dir=tmp_path / "r"))
+    session.transcript.write("turn_start", task="a vendor-token-value")
+    assert _only(_lines(tmp_path / "r"), "turn_start")[0]["task"] == "a [redacted]"
 
 
 def test_host_redactor_applies(tmp_path, monkeypatch):

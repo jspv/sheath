@@ -16,9 +16,7 @@ Files in SHEATH_RUN_DIR:
 from __future__ import annotations
 
 import base64
-import collections
 import contextlib
-import enum
 import itertools
 import json
 import os
@@ -26,7 +24,6 @@ import re
 import secrets
 import sys
 from collections.abc import Callable, Iterator
-from itertools import chain, compress
 from pathlib import Path
 from typing import Any
 
@@ -127,66 +124,12 @@ def _convert(obj: Any) -> tuple[str, Any, str | None]:
     if isinstance(obj, (bytes, bytearray, memoryview)):  # the parent accepts no binary files
         return "text", base64.b64encode(bytes(obj)), (
             "bytes stored as base64 text; decode with base64.b64decode(load(id))")
-    quick = _quick_json(obj)
+    quick = _normalize.quick_json(obj)
     if quick is not None:
         plain = type(obj) in (dict, list)
         return "json", quick, None if plain else f"stored as JSON from {type(obj).__name__}"
     n = _normalize.normalize(obj)
     return n.kind, json.dumps(n.value) if n.kind == "json" else n.value, n.note
-
-
-def _quick_json(obj: Any) -> str | None:
-    """What ``normalize()`` would give as JSON, several times faster, for ordinary nested data;
-    ``None`` for anything else."""
-    walk = _normalize._Walk(None)
-    try:
-        if _is_ordinary(obj):
-            return json.dumps(obj, default=lambda value: walk.scalar(value, 0))
-    except Exception:  # e.g. a huge int; normalize() deals with it
-        pass
-    return None
-
-
-_MAPS = {dict, collections.defaultdict, collections.OrderedDict, collections.Counter}
-_CONTAINERS = _MAPS | {list, tuple}
-_ATOMS = {str, int, float, bool, type(None)}
-
-
-def _is_ordinary(obj: Any) -> bool:
-    """Whether ``obj`` is only builtin containers of scalars, with keys JSON keeps apart, no
-    deeper than the converter allows, and with no container met twice on a level (so shared
-    references can't multiply). Reads types only, a level at a time and in C, to stay cheap."""
-    if type(obj) not in _CONTAINERS:
-        return False
-    level = [obj]
-    for _ in range(_normalize.MAX_DEPTH):
-        maps = [c for c in level if type(c) in _MAPS]
-        if set(map(type, chain.from_iterable(maps))) - {str} and not all(
-                set(map(type, m)) in ({str}, {int}) for m in maps if m):
-            return False
-        values = [*map(dict.values, maps), *(c for c in level if type(c) not in _MAPS)]
-        others = set(map(type, chain.from_iterable(values))) - _ATOMS
-        if not all(t in _CONTAINERS or _is_scalar(t) for t in others):
-            return False
-        if others.isdisjoint(_CONTAINERS):
-            return True
-        nested = map(_CONTAINERS.__contains__, map(type, chain.from_iterable(values)))
-        level = list(filter(None, compress(chain.from_iterable(values), nested)))
-        if not level:
-            return True
-        if len(set(map(id, level))) < len(level):
-            return False
-    return False
-
-
-def _is_scalar(cls: type) -> bool:
-    """A type that json writes, or that the converter turns into one value json writes."""
-    pd, np = sys.modules.get("pandas"), sys.modules.get("numpy")
-    if issubclass(cls, (enum.Enum, bytes)) or (np is not None and issubclass(cls, np.void)):
-        return False
-    return (issubclass(cls, _normalize._SCALARS)
-            or (np is not None and issubclass(cls, np.generic))
-            or (pd is not None and cls is type(pd.NA)))
 
 
 def _write(path: Path, write: Callable[[Path], Any]) -> None:

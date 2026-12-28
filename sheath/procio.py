@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import codecs
 import contextlib
+import logging
 import os
 import secrets
 import signal
@@ -22,6 +23,7 @@ from pathlib import Path
 _CHUNK = 65536
 _JOIN_TIMEOUT_S = 5.0
 _write = os.write
+_log = logging.getLogger(__name__)
 
 
 class _Spool:
@@ -58,8 +60,8 @@ class _Spool:
                 if self._fd is None:
                     self._create()
                 self._append(self._decoder.decode(data))
-            except Exception:  # noqa: BLE001 - e.g. a full disk; the run must go on
-                self._drop()
+            except Exception as e:  # noqa: BLE001 - e.g. a full disk; the run must go on
+                self._drop(e)
 
     def finish(self, *, ended: bool) -> Path | None:
         """Close the file and return its path, or ``None`` if there is none. ``ended`` says
@@ -74,8 +76,8 @@ class _Spool:
                     fd, self._fd = self._fd, None
                     os.close(fd)   # some filesystems report a full disk only here
                     return self.path
-            except Exception:  # noqa: BLE001 - as in write()
-                self._drop()
+            except Exception as e:  # noqa: BLE001 - as in write()
+                self._drop(e)
             finally:
                 self._close()
         return None
@@ -112,8 +114,11 @@ class _Spool:
         if (ours.st_dev, ours.st_ino) != (there.st_dev, there.st_ino) or ours.st_size != self._size:
             raise OSError("the spool file was changed")
 
-    def _drop(self) -> None:
+    def _drop(self, reason: Exception | None = None) -> None:
         self.failed = True
+        if reason is not None:
+            _log.warning("the full output of a script could not be saved: %s: %s",
+                         type(reason).__name__, reason)
         if self._fd is not None:
             fd, self._fd = self._fd, None
             with contextlib.suppress(OSError):
