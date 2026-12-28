@@ -294,3 +294,18 @@ def test_open_during_a_sweep_or_close_teardown_keeps_its_root(tmp_path, how):
         await m.aclose()
 
     asyncio.run(run())
+
+
+def test_a_conversation_gets_the_hosts_transcript_redactor(tmp_path):
+    async def run():
+        h = Sheath(SheathConfig(root_dir=tmp_path, keep_conversation_workspaces=True),
+                   client=StubChatClient([text("Jane Doe")]),
+                   transcript_redact=lambda s: s.replace("Jane", "[name]"))
+        conv = await h.aopen("t1")
+        answer = (await conv.aask("Who is Jane?")).final_text
+        await h.aclose_sessions()
+        return answer
+
+    assert asyncio.run(run()) == "Jane Doe"
+    raw = (tmp_path / "t1" / ".sheath" / "transcript.jsonl").read_text()
+    assert "[name] Doe" in raw and "Jane" not in raw

@@ -8,7 +8,7 @@ import pandas as pd
 import pytest
 from agent_framework import (AgentMiddleware, ChatMiddleware, ChatResponse,
                              ChatResponseUpdate, FunctionMiddleware, FunctionTool, Message,
-                             MiddlewareTermination, ResponseStream)
+                             MiddlewareTermination, ResponseStream, tool)
 from agent_framework._types import Content
 
 from profile_helpers import write_profile
@@ -101,7 +101,9 @@ def test_run_is_explained(tmp_path):
     assert {x["agent"] for x in lines} == {None}
     session, turn = lines[:2]
     assert session["sheath"] and session["model"] == "StubChatClient"
-    assert len(session["instructions_sha256"]) == len(session["tools_sha256"]) == 64
+    model = lines[2]
+    assert len(model["instructions_sha256"]) == len(model["tools_sha256"]) == 64
+    assert "tools_sha256" not in session
     assert turn["task"] == "the task"
     first, second = _only(lines, "handle")
     assert (first["id"], first["n_rows"], first["created_by"]) == ("h1", 50_000, "a orders")
@@ -256,13 +258,13 @@ def test_subagents_are_tagged(tmp_path):
         client_factory=lambda model: StubChatClient([tool_call("list_files", {}, "l"),
                                                      text("chased")]))
     assert result.error is None
-    for path, task, tool, answer in (("reader", "go", "rows", "read"),
+    for path, task, used, answer in (("reader", "go", "rows", "read"),
                                      ("chaser", "chase it", "list_files", "chased")):
         own = [x for x in lines if x["agent"] == path]
         assert [e for e in _events(own) if e != "handle"] == [
             "session", "turn_start", "model", "tool_call", "tool_result", "model", "turn_end"]
         assert _only(own, "turn_start")[0]["task"] == task
-        assert [x["name"] for x in _only(own, "tool_call")] == [tool]
+        assert [x["name"] for x in _only(own, "tool_call")] == [used]
         assert _only(own, "turn_end")[0]["answer"] == answer
     made = {(x["agent"], x["created_by"]) for x in _only(lines, "handle")}
     assert made == {("reader", "same rows"), (None, "same rows")}
@@ -271,14 +273,18 @@ def test_subagents_are_tagged(tmp_path):
 
 
 def test_events_of_a_stream_read_elsewhere_keep_their_agent(tmp_path):
+    def rows():
+        """Rows."""
+        return pd.DataFrame({"a": [1]})
+
     client_side = FunctionTool(name="pick", description="Asks the user.", func=None,
                                input_model={"type": "object", "properties": {}})
 
     async def run():
         async with Session.create(SheathConfig(root_dir=tmp_path / "r")) as session:
-            agent = await session.create_agent(StubChatClient([tool_call("pick", {}, "k1")]),
-                                               bundles=("files",), tools=[client_side],
-                                               _agent_path="reader")
+            agent = await session.create_agent(
+                StubChatClient([tool_call("rows", {}, "k0"), tool_call("pick", {}, "k1")]),
+                bundles=("files",), tools=[client_side, rows], _agent_path="reader")
             with bind_agent("reader"):
                 stream = agent.run("go", stream=True, session=agent.create_session())
                 await anext(stream)
@@ -287,8 +293,178 @@ def test_events_of_a_stream_read_elsewhere_keep_their_agent(tmp_path):
 
     asyncio.run(run())
     lines = _lines(tmp_path / "r")
-    assert _events(lines) == ["session", "turn_start", "model", "tool_call", "turn_end"]
-    assert {x["agent"] for x in lines} == {"reader"}
+    assert _events(lines) == ["session", "turn_start", "model", "tool_call", "handle",
+                              "tool_result", "model", "tool_call", "turn_end"]
+    assert [(x["event"], x["agent"]) for x in lines if x["agent"] != "reader"] == []
+
+
+def test_a_nested_session_has_its_own_agents(tmp_path):
+    """One a sub-agent's tool opens: its top agent is not that sub-agent."""
+    def rows():
+        """Rows."""
+        return pd.DataFrame({"a": [1]})
+
+    async def ask_another():
+        """Asks another sheath."""
+        conv = await _open(tmp_path / "inner", StubChatClient([
+            tool_call("rows", call_id="n1"), start("helper", 1), wait([1], 1), text("inner")]),
+            tools=[rows], subagents={"helper": SubagentSpec(
+                description="h", tools=[rows],
+                client=StubChatClient([tool_call("rows", call_id="n2"), text("helped")]))})
+        await conv.aadd_input(b"a\n1\n", input_id="u1", name="data.csv")
+        answer = (await conv.aask("inner task")).final_text
+        await conv.aclose()
+        return answer
+
+    _, outer = _solve(tmp_path, [start("reader", 1), wait([1], 1), text("done")],
+                      bundles=("files",), subagents={"reader": SubagentSpec(
+                          description="reads", tools=[ask_another],
+                          client=StubChatClient([tool_call("ask_another", call_id="o1"),
+                                                 text("read")]))})
+    inner = _lines(tmp_path / "inner" / "r")
+    assert {x["agent"] for x in outer} == {None, "reader"}
+    assert {x["agent"] for x in inner} == {None, "helper"}
+    assert len(_only(inner, "session", None)) == len(_only(inner, "session", "helper")) == 1
+    assert [(x["agent"], x["created_by"]) for x in _only(inner, "handle")] == [
+        (None, "host"), (None, "n1 rows"), ("helper", "n2 rows")]
+
+
+# --- what each agent was sent --------------------------------------------------------------------
+
+def _setups(lines, agent=...):
+    """The digests recorded, in order: (instructions, tools)."""
+    return [(x["instructions_sha256"], x["tools_sha256"]) for x in _only(lines, "model", agent)
+            if "tools_sha256" in x]
+
+
+def test_what_a_provider_adds_changes_the_digests(tmp_path):
+    def spec():
+        return {"reader": SubagentSpec(description="reads", client=StubChatClient([text("x")]))}
+
+    seen = {}
+    for name, kw in {"plain": {}, "todos": {"behaviors": Behaviors(todos=True)},
+                     "declared": {"subagents": spec()},
+                     "spawn": {"spawn": SpawnPolicy(models=("m",)),
+                               "client_factory": lambda model: StubChatClient([text("x")])},
+                     }.items():
+        _, lines = _solve(tmp_path / name, [text("ok")], bundles=("files",), **kw)
+        [seen[name]] = _setups(lines)
+    assert len({i for i, _ in seen.values()}) == len({t for _, t in seen.values()}) == 4
+
+
+def test_the_same_setup_has_the_same_digests_and_records_them_once(tmp_path):
+    def rows():
+        """Rows."""
+        return pd.DataFrame({"a": [1]})
+
+    folder = tmp_path / "tree"
+    folder.mkdir()
+    (folder / "a.txt").write_text("x")
+
+    async def one(root, trees):
+        script = [tool_call("rows", call_id="1"), text("a"), text("b")]
+        conv = await _open(tmp_path / root, StubChatClient(script), tools=[rows],
+                           agent_instructions=f"Work in {tmp_path / root / 'r'}.",
+                           behaviors=Behaviors(todos=True))
+        await conv.aask("one")
+        if trees:   # announced in the instructions of each run from now on
+            await conv.aadd_input_tree(folder, input_id="t1", description="files")
+        await conv.aask("two")
+        await conv.aclose()
+
+    asyncio.run(one("w1", False))
+    asyncio.run(one("w2", True))
+    first, second = (_setups(_lines(tmp_path / w / "r")) for w in ("w1", "w2"))
+    assert len(first) == 1 and first == second
+
+
+def test_a_spent_spawn_budget_is_not_another_setup(tmp_path):
+    """``spawn_subagent``'s description says how many are left. A new agent to delegate to is
+    a change, but of the instructions, which name it."""
+    script = [tool_call("spawn_subagent", {"name": "chaser", "instructions": "Chase.",
+                                           "task": "go"}, "sp"), wait([1], 1), text("a"),
+              text("b")]
+
+    async def run():
+        conv = await _open(tmp_path, StubChatClient(script), spawn=SpawnPolicy(models=("m",)),
+                           client_factory=lambda model: StubChatClient([text("chased")]))
+        await conv.aask("one")
+        await conv.aask("two")
+        await conv.aclose()
+
+    asyncio.run(run())
+    setups = _setups(_lines(tmp_path / "r"), None)
+    assert len({tools for _, tools in setups}) == 1
+    assert len(setups) == len({text_ for text_, _ in setups}) == 2
+
+
+def test_a_tool_added_between_turns_records_new_digests(tmp_path):
+    def extra():
+        """Extra."""
+        return "x"
+
+    async def run():
+        conv = await _open(tmp_path, StubChatClient([text("a"), text("b"), text("c")]))
+        session = conv.agent.create_session()
+        await conv.agent.run("one", session=session)
+        await conv.agent.run("two", session=session, tools=[extra])
+        await conv.agent.run("three", session=session, tools=[extra])
+        await conv.aclose()
+
+    asyncio.run(run())
+    first, second = _setups(_lines(tmp_path / "r"))
+    assert first[0] == second[0] and first[1] != second[1]
+
+
+def test_digests_are_of_what_was_sent(tmp_path):
+    """After a host's own middleware; and a request it answers itself was not sent."""
+    class Edit(ChatMiddleware):
+        async def process(self, context, call_next):
+            context.options["instructions"] += f" {edit}"
+            await call_next()
+
+    class Answer(ChatMiddleware):
+        async def process(self, context, call_next):
+            raise MiddlewareTermination(result=ChatResponse(
+                messages=[Message(role="assistant", contents=["cached"])]))
+
+    setups = []
+    for edit in ("one", "two"):
+        _, lines = _solve(tmp_path / edit, [text("ok")], agent_kwargs={"middleware": [Edit()]})
+        setups += _setups(lines)
+    assert len(setups) == 2 and setups[0][0] != setups[1][0] and setups[0][1] == setups[1][1]
+    _, lines = _solve(tmp_path / "c", [text("no")], agent_kwargs={"middleware": [Answer()]})
+    assert _only(lines, "model") and _setups(lines) == []
+
+
+def test_the_last_request_without_tool_choice_is_not_another_setup(tmp_path):
+    _, lines = _solve(tmp_path, [tool_call("list_files", {}), text("partial")],
+                      config={"tool_loop_max_iterations": 1})
+    assert len(_only(lines, "model")) == 2 and len(_setups(lines)) == 1
+
+
+@pytest.mark.parametrize("approved", [True, False])
+def test_an_approval_decision_is_recorded(tmp_path, approved):
+    @tool(approval_mode="always_require")
+    def pay(amount: int) -> str:
+        """Pay."""
+        return "paid"
+
+    async def run():
+        conv = await _open(tmp_path, StubChatClient([tool_call("pay", {"amount": 1}, "k1"),
+                                                     text("done")]), tools=[pay])
+        session = conv.agent.create_session()
+        [request] = (await conv.agent.run("pay it", session=session)).user_input_requests
+        await conv.agent.run(Message(role="user", contents=[
+            request.to_function_approval_response(approved)]), session=session)
+        await conv.aclose()
+
+    asyncio.run(run())
+    lines = _lines(tmp_path / "r")
+    assert len(_only(lines, "tool_call")) == 1
+    [done] = _only(lines, "tool_result")
+    assert (done["id"], done["name"], done["ok"]) == ("k1", "pay", approved)
+    assert ("rejected" in done["result"]) is not approved
 
 
 def test_parallel_calls_keep_their_own_ids(tmp_path):
@@ -319,7 +495,7 @@ def test_nested_call_restores_the_outer_one(tmp_path):
 
     async def run():
         async with Session.create(SheathConfig(root_dir=tmp_path / "r")) as session:
-            _, _, call = transcript_middleware(session)
+            call = transcript_middleware(session)[2]
 
             class Context:
                 def __init__(self, name):
@@ -735,22 +911,30 @@ def test_what_the_model_sees_is_unchanged(tmp_path):
 
 
 def _busy_run(tmp_path, mode):
-    """A run that writes every kind of event, with SECRET in all content."""
+    """Two turns, the second failing, that write every kind of event, with SECRET in all
+    content."""
+    conv = None
+
     def rows(q: str):
         """Rows."""
         return pd.DataFrame({SECRET: [SECRET] * 3})
 
     def broken():
         """Broken."""
+        conv.session.warn_result("broken", SECRET)
         raise ValueError(SECRET)
 
+    def boom(messages):
+        raise RuntimeError(SECRET)
+
     async def run():
+        nonlocal conv
         conv = await _open(tmp_path, _Usage([
             [text(SECRET), tool_call("rows", {"q": SECRET}, "1"), tool_call("broken", {}, "2")],
-            text(SECRET)]), tools=[rows, broken], config={"transcript": mode})
+            text(SECRET), boom]), tools=[rows, broken], config={"transcript": mode})
         await conv.aadd_input(SECRET.encode(), input_id="u1", name="data.csv", description=SECRET)
-        conv.session.warn_result("t", SECRET)
-        await conv.aask(SECRET)
+        first, second = await conv.aask(SECRET), await conv.aask(SECRET)
+        assert SECRET in first.warnings[0] and SECRET in second.error
         await conv.aclose()
     asyncio.run(run())
     return _lines(tmp_path / "r")
@@ -764,7 +948,7 @@ def test_every_field_is_a_declared_one(tmp_path):
     assert set(seen) == set(declared)
     for event, fields in seen.items():
         assert fields <= set(declared[event]), event
-        if event not in ("handle", "model", "turn_end"):
+        if event != "handle":
             assert fields == set(declared[event]), event
 
 
@@ -775,7 +959,8 @@ def test_metadata_holds_no_content(tmp_path):
     assert call["name"] == "rows" and call["id"] == "1"
     assert {x["id"]: x["ok"] for x in results_} == {"1": True, "2": False}
     assert _only(lines, "model")[0]["usage"]["input_token_count"] == 7
-    assert _only(lines, "result")[0]["ok"] is True
+    assert [x["ok"] for x in _only(lines, "result")] == [True, False]
+    assert len(_setups(lines)) == 1
 
 
 # --- secrets -----------------------------------------------------------------------------------
@@ -874,7 +1059,7 @@ def test_a_recording_bug_does_not_reach_the_run(tmp_path, monkeypatch):
     def bug(*args, **kwargs):
         raise RuntimeError("a bug")
 
-    for name in ("_task", "_shown", "_describe_agent"):
+    for name in ("_task", "_shown", "_model", "_setup_digests"):
         monkeypatch.setattr(transcript_module, name, bug)
     monkeypatch.setattr(transcript_module.Transcript, "labels_for", bug)
 

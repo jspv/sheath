@@ -844,10 +844,10 @@ def test_metadata_mode_has_no_content(tmp_path):
     (tmp_path / "inputs" / "a.csv").write_text(s)
     store.put_input(path="inputs/a.csv", source="upload:a.csv", input_id="u1", description=s,
                     content_type=s)
-    log.write("session", sheath="1", model="m", instructions_sha256="ab", tools_sha256="cd",
-              instructions=s)
+    log.write("session", sheath="1", model="m", instructions=s)
     log.write("turn_start", task=s)
-    log.write("model", text=s, usage={"input_token_count": 3, "note": s, s: 4, "x": [s]})
+    log.write("model", text=s, usage={"input_token_count": 3, "note": s, s: 4, "x": [s]},
+              instructions_sha256="ab", tools_sha256="cd")
     log.write("tool_call", id="call_1", name="run_python", arguments={"code": s, s: s},
               handles=labels_for("'h1' 'h2' 'h3'", store))
     log.write("tool_result", id="call_1", name="run_python", result=s, seconds=0.5, ok=False,
@@ -866,10 +866,10 @@ def test_metadata_mode_has_no_content(tmp_path):
     assert frame == common | {"event": "handle", "id": "h1", "kind": "dataframe",
                               "source": "fetch_url(https://example.com)", "n_rows": 1,
                               "n_cols": 1, "bytes": frame["bytes"], "created_by": "host"}
-    assert session == common | {"event": "session", "sheath": "1", "model": "m",
-                                "instructions_sha256": "ab", "tools_sha256": "cd"}
+    assert session == common | {"event": "session", "sheath": "1", "model": "m"}
     assert start == common | {"event": "turn_start"}
-    assert model["usage"] == {"input_token_count": 3}
+    assert model == common | {"event": "model", "usage": {"input_token_count": 3},
+                              "instructions_sha256": "ab", "tools_sha256": "cd"}
     assert call["id"] == "call_1" and call["name"] == "run_python" and len(call["handles"]) == 3
     assert result == common | {"event": "tool_result", "id": "call_1", "name": "run_python",
                                "seconds": 0.5, "ok": False, "handles": []}

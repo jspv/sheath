@@ -43,6 +43,7 @@ from .handles import Handle, HandleStore
 from .runtime._normalize import TooLarge, _type_name, _Walk
 
 if TYPE_CHECKING:
+    from .prompts import PromptOverrides
     from .session import Session
 
 FILE_NAME = "transcript.jsonl"
@@ -122,10 +123,10 @@ def _token_counts(value: Any, redact: Callable[[str], str]) -> Any:
 # Every event and its fields. None: content, left out in metadata mode, as is any field or event
 # that is not listed.
 _EVENTS: dict[str, dict[str, Callable[[Any, Callable[[str], str]], Any] | None]] = {
-    "session": {"sheath": _name, "model": _name, "instructions_sha256": _name,
-                "tools_sha256": _name},
+    "session": {"sheath": _name, "model": _name},
     "turn_start": {"task": None},
-    "model": {"text": None, "usage": _token_counts, "error": None, "seconds": _number},
+    "model": {"text": None, "usage": _token_counts, "error": None, "seconds": _number,
+              "instructions_sha256": _name, "tools_sha256": _name},
     "tool_call": {"id": _name, "name": _name, "arguments": None, "handles": _labels},
     "tool_result": {"id": _name, "name": _name, "result": None, "error": None,
                     "seconds": _number, "ok": _flag, "handles": _labels},
@@ -423,7 +424,13 @@ class Transcript:
         ``HandleStore.on_create``. Uses only the handle's record, never its file."""
         if self._stopped:
             return
-        call = CURRENT_CALL.get()
+        call, agent, recorded = CURRENT_CALL.get(), status.current_agent(), _RECORDED_CALL.get()
+        if recorded is not None:
+            transcript, own, tagged = recorded
+            if agent == tagged:   # not inside a sub-agent that the call runs
+                agent = own if transcript is self else None
+            if transcript is not self:   # another session's tool uses this one, as a host does
+                call = None
         known = isinstance(call, tuple) and len(call) == 2 and all(
             isinstance(part, str) for part in call)
         created_by = " ".join(call) if known else "host"
@@ -431,7 +438,7 @@ class Transcript:
             described = self._summary(handle)
         except (Exception, SystemExit):  # noqa: BLE001
             described = {"id": getattr(handle, "id", None)}
-        self.write("handle", agent=status.current_agent(), **described, created_by=created_by)
+        self.write("handle", agent=agent, **described, created_by=created_by)
 
     def labels_for(self, value: Any, store: HandleStore) -> list[str]:
         """``labels_for`` with this transcript's redactors: what to pass as ``handles``."""
@@ -733,6 +740,13 @@ def _strings(value: Any) -> Iterator[str]:
 # --- recording runs ------------------------------------------------------------------------------
 
 _SECRET_NAMES = ("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
+# The tool call under way: the transcript it is in, its agent there, and the ambient agent tag
+# (``status``) at the time. The tag alone does not tell: it is also there for what a sub-agent's
+# tool opens, such as a session of its own.
+_RECORDED_CALL: ContextVar[tuple[Transcript, str | None, str | None] | None] = ContextVar(
+    "sheath_recorded_call", default=None)
+# The counts of sub-agents left, in ``spawn_subagent``'s description.
+_SPAWNS_LEFT = re.compile(r"(Sub-agent budget: |you may create )\d+")
 _MAX_ASKED = 1000   # tool calls remembered while nothing has run them
 
 
@@ -742,24 +756,27 @@ def environment_secrets() -> list[str]:
             if len(value) >= 8 and name.upper().endswith(_SECRET_NAMES)]
 
 
-def record_agent(session: Session, agent: Any) -> None:
-    """Record what ``agent`` is: its model, and digests of its instructions and tools."""
+def record_agent(session: Session, agent: Any, path: str = "") -> None:
+    """Record that ``agent`` is at work, and its model. ``path`` is empty for the top agent."""
     if session.transcript is not None:
         from . import __version__
 
-        session.transcript.write("session", agent=status.current_agent(), sheath=__version__,
-                                 **(_quietly(_describe_agent, agent, session.root) or {}))
+        session.transcript.write("session", agent=path or None, sheath=__version__,
+                                 model=_quietly(_model, agent.client))
 
 
-def transcript_middleware(session: Session) -> list:
-    """What records one agent's runs in ``session.transcript``: agent, chat and function
-    middleware, in this order; nothing without a transcript. It only watches: it changes no
-    request, result, exception or stream, and a failure to record is not seen by the run."""
+def transcript_middleware(session: Session, path: str = "",
+                          overrides: PromptOverrides | None = None) -> list:
+    """What records the runs of the agent at ``path`` (empty: the top agent), built with the
+    prompt ``overrides``, in ``session.transcript``; nothing without a transcript. In this
+    order: agent, chat and function middleware for outside any other, and chat middleware for
+    inside it. It only watches: it changes no request, result, exception or stream, and a
+    failure to record is not seen by the run."""
     if session.transcript is None:
         return []
     from agent_framework import agent_middleware, chat_middleware, function_middleware
 
-    recorder = _Recorder(session, session.transcript)
+    recorder = _Recorder(session, session.transcript, path, overrides)
 
     # Functions, not the methods: the framework marks what it is given.
     @agent_middleware
@@ -774,7 +791,12 @@ def transcript_middleware(session: Session) -> list:
     async def record_call(context: Any, call_next: Callable[[], Awaitable[None]]) -> None:
         await recorder.call(context, call_next)
 
-    return [record_turn, record_request, record_call]
+    @chat_middleware
+    async def record_setup(context: Any, call_next: Callable[[], Awaitable[None]]) -> None:
+        _quietly(recorder.sending, context)
+        await call_next()
+
+    return [record_turn, record_request, record_call, record_setup]
 
 
 def _quietly(fn: Callable[..., Any], *args: Any) -> Any:
@@ -789,11 +811,17 @@ def _quietly(fn: Callable[..., Any], *args: Any) -> Any:
 class _Recorder:
     """Records the runs of one agent. Several may be under way at once."""
 
-    def __init__(self, session: Session, transcript: Transcript) -> None:
+    def __init__(self, session: Session, transcript: Transcript, path: str,
+                 overrides: PromptOverrides | None) -> None:
         self.session = session
         self.transcript = transcript
-        self.agent = status.current_agent()   # a recorder serves one agent; bound as it runs
-        self.described = False
+        self.path = path
+        self.agent = path or None   # as events name it
+        self.overrides = overrides
+        self.described = not path   # the top agent's ``session`` event is written at the start
+        self.setup: dict[str, str] = {}   # the digests last recorded
+        # Of the requests under way, by the id of their context, those of what was sent.
+        self.sent: dict[int, dict[str, str]] = {}
         # The model's tool calls that no tool has run yet: call id -> (name, arguments, whether
         # recorded). Most run at once. One of an unknown tool, with invalid arguments the
         # framework refuses, or left to the host never gets to ``call``.
@@ -805,23 +833,33 @@ class _Recorder:
     # -- the middleware
 
     async def turn(self, context: Any, call_next: Callable[[], Awaitable[None]]) -> None:
-        self.agent = status.current_agent()
-        if not self.described and self.agent is not None:
-            record_agent(self.session, context.agent)   # the top agent's is written at the start
-        self.described = True
+        if not self.described:
+            self.described = True
+            record_agent(self.session, context.agent, self.path)
         self.write("turn_start", task=_quietly(_task, context.messages))
         await self._watch(context, call_next, "turn_end", self._turn_done, self._leftover_calls)
 
     async def request(self, context: Any, call_next: Callable[[], Awaitable[None]]) -> None:
         _quietly(self._results_from_elsewhere, context.messages)
-        await self._watch(context, call_next, "model", self._request_done)
+        sent = self.sent[id(context)] = {}
+        try:
+            await self._watch(context, call_next, "model", self._request_done,
+                              lambda: self._new_setup(sent))
+        finally:
+            self.sent.pop(id(context), None)
+
+    def sending(self, context: Any) -> None:
+        """The request in ``context`` goes to the model like this."""
+        sent = self.sent.get(id(context))
+        if sent is not None:
+            sent.update(_setup_digests(context, self.session, self.overrides))
 
     async def _watch(self, context: Any, call_next: Callable[[], Awaitable[None]], event: str,
                      describe: Callable[[Any], dict[str, Any]],
-                     before: Callable[[], None] = lambda: None) -> None:
+                     before: Callable[[], dict[str, str] | None]) -> None:
         from agent_framework import MiddlewareTermination, ResponseStream
 
-        ending = _Ending(self.transcript, event, describe, before)
+        ending = _Ending(self.transcript, self.agent, event, describe, before)
 
         def reached(result: Any) -> None:
             if isinstance(result, ResponseStream):
@@ -851,8 +889,9 @@ class _Recorder:
         def done(result: Any) -> None:
             self._write_result(call_id, name, _quietly(_shown, result), started=started)
 
-        outer = CURRENT_CALL.get()
+        outer, outer_recorded = CURRENT_CALL.get(), _RECORDED_CALL.get()
         CURRENT_CALL.set((call_id, name))
+        _RECORDED_CALL.set((self.transcript, self.agent, status.current_agent()))
         try:
             await call_next()
         except MiddlewareTermination as e:
@@ -863,6 +902,7 @@ class _Recorder:
             raise
         finally:
             CURRENT_CALL.set(outer)
+            _RECORDED_CALL.set(outer_recorded)
         done(context.result)
 
     # -- what they write
@@ -872,8 +912,10 @@ class _Recorder:
                    handles=self._labels(arguments))
 
     def _write_result(self, call_id: str, name: str, result: Any = None, *,
-                      error: str | None = None, started: float | None = None) -> None:
-        fields: dict[str, Any] = {"id": call_id, "name": name, "ok": error is None}
+                      error: str | None = None, started: float | None = None,
+                      rejected: bool = False) -> None:
+        fields: dict[str, Any] = {"id": call_id, "name": name,
+                                  "ok": error is None and not rejected}
         if error is not None:
             fields["error"] = error
         if error is None or result is not None:
@@ -881,6 +923,13 @@ class _Recorder:
         if started is not None:
             fields["seconds"] = _since(started)
         self.write("tool_result", **fields, handles=self._labels(result))
+
+    def _new_setup(self, sent: dict[str, str]) -> dict[str, str]:
+        """The digests of the request just ended, if they are not those last recorded."""
+        if not sent or sent == self.setup:
+            return {}
+        self.setup = dict(sent)
+        return sent
 
     def _labels(self, value: Any) -> list[str]:
         return _quietly(self.transcript.labels_for, value, self.session.store) or []
@@ -912,6 +961,8 @@ class _Recorder:
         """Record the results, in a request's messages, of calls that never got to ``call``."""
         if not self.asked:
             return
+        from agent_framework._types import _APPROVAL_REJECTION_RESULT_KEY as REJECTED
+
         for message in messages:
             for content in message.contents:
                 if content.type != "function_result" or content.call_id not in self.asked:
@@ -920,19 +971,21 @@ class _Recorder:
                 if not written:
                     self._write_call(content.call_id, name, arguments)
                 self._write_result(content.call_id, name, _shown(content),
-                                   error=content.exception)
+                                   error=content.exception,
+                                   rejected=bool(content.additional_properties.get(REJECTED)))
 
 
 class _Ending:
     """How one agent run or model request ends. Recorded once, by whatever comes first."""
 
-    def __init__(self, transcript: Transcript, event: str,
-                 describe: Callable[[Any], dict[str, Any]], before: Callable[[], None]) -> None:
+    def __init__(self, transcript: Transcript, agent: str | None, event: str,
+                 describe: Callable[[Any], dict[str, Any]],
+                 before: Callable[[], dict[str, str] | None]) -> None:
         self.transcript = transcript
+        self.agent = agent
         self.event = event
         self.describe = describe
-        self.before = before   # writes what belongs ahead of this event
-        self.agent = status.current_agent()   # a stream may be read somewhere else
+        self.before = before   # writes what belongs ahead of this event; may give it fields
         self.started = time.monotonic()
         self.stream: Callable[[], Any] = lambda: None
         self.written = False
@@ -976,7 +1029,7 @@ class _Ending:
         if self.written:
             return
         self.written = True
-        _quietly(self.before)
+        fields.update(_quietly(self.before) or {})
         if self.event == "turn_end":
             fields["ok"] = ok
         self.transcript.write(self.event, agent=self.agent, **fields,
@@ -1033,17 +1086,34 @@ def _content_text(content: Any) -> str:
         f"<{kind}>")
 
 
-def _describe_agent(agent: Any, root: Path) -> dict[str, Any]:
-    from agent_framework import normalize_tools
+def _model(client: Any) -> str:
+    model = getattr(client, "model", None)
+    return model if isinstance(model, str) else type(client).__name__
 
-    def digest(text: str) -> str:   # the same for any workspace
-        return hashlib.sha256(text.replace(str(root), "<workspace>").encode(
-            "utf-8", "surrogatepass")).hexdigest()
 
-    options = agent.default_options
-    model = getattr(agent.client, "model", None)
-    tools = sorted((tool.name, tool.description or "", tool.parameters())
-                   for tool in normalize_tools(options.get("tools")))
-    return {"model": model if isinstance(model, str) else type(agent.client).__name__,
-            "instructions_sha256": digest(options.get("instructions") or ""),
-            "tools_sha256": digest(json.dumps(tools, sort_keys=True))}
+def _setup_digests(context: Any, session: Session,
+                   overrides: PromptOverrides | None) -> dict[str, str]:
+    """Digests of the instructions and tools in a model request: the same for the same setup in
+    any workspace and any turn. They are read as the profile lock reads them."""
+    from .lock_capture import _roots, _scrub
+    from .lock_runtime import without_run_text
+    from .testing import record_request
+
+    roots = _roots(session.root)
+
+    def digest(text: str) -> str:
+        return hashlib.sha256(_scrub(text, roots).encode("utf-8", "surrogatepass")).hexdigest()
+
+    request = record_request(context.messages, context.options)
+    tools = []
+    for tool in request.tool_list:
+        description = tool.description
+        if tool.name == "spawn_subagent":
+            description = _SPAWNS_LEFT.sub(r"\1<n>", description)
+        # A provider's own tool may be a plain dict, with no name to find.
+        own = json.dumps(tool.tool, sort_keys=True, default=str) if isinstance(
+            tool.tool, dict) else ""
+        tools.append((tool.name, description, tool.parameters or "", own))
+    return {"instructions_sha256": digest(without_run_text(request.instructions, session,
+                                                           overrides)),
+            "tools_sha256": digest(json.dumps(sorted(tools)))}

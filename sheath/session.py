@@ -791,10 +791,11 @@ class Session:
         # The recorder is outside the caller's middleware, so it sees what the agent gets from
         # them. Its turn middleware goes outside the framework's too: one run is one turn,
         # however often a loop repeats it. A model request the framework repeats is several.
-        turn, watchers = None, transcript_middleware(self)
-        if watchers:
-            turn, *watchers = watchers
-            maf_kwargs["middleware"] = [*watchers, *(maf_kwargs.get("middleware") or [])]
+        # What a request finally holds is read inside the caller's middleware.
+        turn, recorders = None, transcript_middleware(self, _agent_path, prompt_overrides)
+        if recorders:
+            turn, *outside, inside = recorders
+            maf_kwargs["middleware"] = [*outside, *(maf_kwargs.get("middleware") or []), inside]
         agent = create_harness_agent(
             client,
             name=name,
