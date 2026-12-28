@@ -6,7 +6,7 @@ capture = "full"
 agent-framework-core = "1.29.0"
 agent-framework-openai = "1.19.1"
 python = "3.12.13"
-sheath = "0.5.1"
+sheath = "0.6.0"
 
 [config]
 "agent.bundles" = ["code", "files"]

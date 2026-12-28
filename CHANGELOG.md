@@ -19,7 +19,15 @@ loop ends.
 
 0.5.1 fixes `@tool`-decorated tools, which reached the model under the name `tool`.
 
-## Unreleased
+0.6.0 adds agent profiles (a folder that defines an agent, with a lock file and tests), handles for
+results of any type, and a session transcript that is **on by default**. When upgrading:
+- A conversation's workspace moved from `<root_dir>/<id>` to `<root_dir>/.sheath/sessions/<id>`.
+  Move the ones you kept.
+- A `root_dir` for one-shot runs that holds code your program loads is refused.
+- `SpillLimitExceeded` is gone: read `Result.warnings`. An unfinished run now sets `Result.error`.
+- If the transcript must not hold content, set `SheathConfig(transcript="metadata")` or `"off"`.
+
+## 0.6.0 — 2026-12-28
 
 ### Large results, incomplete runs and the session transcript
 See [Large results and handles](README.md#large-results-and-handles), [Incomplete runs and
@@ -107,7 +115,7 @@ transcript](README.md#session-transcript) in the README.
 - **Fix:** where the filesystem ignores letter case, such as the macOS default, a handle that a
   script saved as `H1` was overwritten by the next automatic `h1`. Automatic ids now step over it,
   and `HandleStore.put(id=...)` raises `HandleIdReuseError` for an id that differs only in letter
-  case from another handle's.
+  case from another handle's. A script cannot save such an id either, on any system.
 - **Fix:** when replacing a handle with `put(id=...)` failed, for example on a full disk, its old
   data was lost. It is now put back.
 - **Fix:** with podman, `run_python` often failed when two containers started at once ("container
@@ -115,6 +123,8 @@ transcript](README.md#session-transcript) in the README.
   starts, and that step is tried up to 3 more times. The script itself is started once.
 - **Fix:** `Sheath(...)` and profiles no longer wait for ever when `./.env` is a named pipe.
   Anything but a regular file is skipped, with a warning to use environment variables.
+- **Fix:** `httpx` is capped below 1.0, which sheath cannot be imported with. Installing with
+  pre-releases allowed picked it.
 
 ### Planning, todos, verification and instruction overrides
 - **New:** `Behaviors(plan, todos, verify)`, all off by default, on `Session.create_agent`,

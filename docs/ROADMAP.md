@@ -1,14 +1,14 @@
 # Roadmap
 
-Status of work beyond the shipped v0.5.0 surface. The README documents what exists;
+Status of work beyond the shipped v0.6.0 surface. The README documents what exists;
 this file tracks what doesn't yet. Per-item design specs and phased plans live in
 `docs/superpowers/specs/` and `docs/superpowers/plans/`.
 
 Last reviewed: 2026-12-28 (against agent-framework-core 1.29.0).
 
-## In progress
+## Delivered
 
-### Agent profiles
+### Agent profiles (0.6.0)
 Design: [`2026-12-26-agent-profiles-design.md`](superpowers/specs/2026-12-26-agent-profiles-design.md).
 Plan for piece 1: [`2026-12-26-prompt-fragments-and-behaviors.md`](superpowers/plans/2026-12-26-prompt-fragments-and-behaviors.md).
 Plan for piece 2: [`2026-12-26-profile-folder-loader-cli.md`](superpowers/plans/2026-12-26-profile-folder-loader-cli.md).
@@ -39,9 +39,7 @@ Plan for piece 4: [`2026-12-27-profile-tests.md`](superpowers/plans/2026-12-27-p
   until its own timeout; `--model` covers the top agent only; checks are deterministic, so an
   answer is judged by the text it contains, not by its meaning.
 
-## Delivered
-
-### Every result type, incomplete runs and the session transcript
+### Every result type, incomplete runs and the session transcript (0.6.0)
 Plan: [`2026-12-27-spill-any-type.md`](superpowers/plans/2026-12-27-spill-any-type.md). Large
 results of any Python type become handles, long script output is kept whole, file tools check
 handle files, sandbox-written Parquet is opened in a separate process, runs that stopped early
