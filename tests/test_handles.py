@@ -1221,6 +1221,19 @@ def test_a_failed_replace_keeps_the_old_data(tmp_path, monkeypatch, step, links)
     assert list((tmp_path / ".sheath" / "tmp").iterdir()) == []
 
 
+def test_a_failed_replace_keeps_the_data_of_a_handle_not_read_yet(tmp_path, monkeypatch):
+    old = pd.DataFrame({"a": [1, 2]})
+    HandleStore(tmp_path).put(old, source="first", id="frame")
+    with monkeypatch.context() as m:
+        m.setattr("sheath.handles._MAX_RELOAD_S", -1)
+        store = HandleStore(tmp_path)
+        assert "frame" not in store.manifest()
+        _fail_saves(store, m)
+        with pytest.raises(OSError):
+            store.put(pd.DataFrame({"a": [666]}), source="second", id="frame")
+    assert HandleStore(tmp_path).get("frame").equals(old)
+
+
 def test_automatic_ids_step_over_a_saved_id_in_another_letter_case(tmp_path):
     store = HandleStore(tmp_path)
     payload = tmp_path / ".sheath" / "runs" / "p"
@@ -1242,6 +1255,37 @@ def test_put_refuses_an_id_that_differs_only_in_case(tmp_path):
     assert store.get("Report") == "first"
     store.put("third", source="t", id="Report")        # its own id still replaces
     assert store.get("Report") == "third"
+
+
+def _save(store, hid, value, kind="json"):
+    payload = store.root / ".sheath" / "runs" / "p"
+    payload.write_text(json.dumps(value))
+    return store.adopt_file(id=hid, kind=kind, src=payload, source="script")
+
+
+def test_a_script_cannot_save_an_id_that_differs_only_in_case(tmp_path):
+    store = HandleStore(tmp_path)
+    store.put("mine", source="host", id="report")
+    with pytest.raises(HandleIdReuseError):
+        _save(store, "REPORT", 1)
+    store.put("v2", source="host", id="report")
+    assert store.get("report") == "v2"
+
+
+def test_ids_already_apart_only_in_case_can_be_replaced_but_not_by_each_other(
+        tmp_path, monkeypatch):
+    store = HandleStore(tmp_path)                      # as an older version allowed
+    store.put("mine", source="host", id="report")
+    with monkeypatch.context() as m:
+        m.setattr(store, "_used_in_other_case", lambda hid: False)
+        _save(store, "REPORT", [1])
+    store = HandleStore(tmp_path)
+    store.put("v2", source="host", id="report")
+    assert store.get("report") == "v2" and store.get("REPORT") == [1]
+    if (store.dir / "report.json").exists():           # the filesystem ignores letter case
+        with pytest.raises(HandleIdReuseError):
+            store.put([2], source="host", id="report")
+    assert store.get("report") == "v2" and store.get("REPORT") == [1]
 
 
 def test_failed_describe_never_deletes_a_file_it_did_not_create(tmp_path, monkeypatch):

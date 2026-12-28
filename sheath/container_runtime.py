@@ -8,7 +8,6 @@ import argparse
 import hashlib
 import os
 import random
-import re
 import secrets
 import shlex
 import shutil
@@ -17,7 +16,7 @@ import sys
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable, TypeVar
+from typing import Callable
 
 from .config import SandboxConfig, SheathConfig
 
@@ -27,30 +26,56 @@ _RM_TIMEOUT_S = 30.0
 _INSPECT_TIMEOUT_S = 10.0   # `image inspect` must never hang a check, even on a wedged daemon
 
 
-_T = TypeVar("_T")
-_START_RETRIES = 3
-# All of what podman prints when it could not make or start the container.
-_NOT_STARTED = re.compile(r'Error: (?:preparing container [0-9a-f]{64} for attach'
-                          r'|Post "[^"\n]*/containers/create"): [^\n]*\n?')
+_PREPARE_RETRIES = 3
+_PREPARE_TIMEOUT_S = 30.0   # for each step
 
 
-def start_container(runtime: str, attempt: Callable[[str], _T],
-                    outcome: Callable[[_T], tuple[int, str, str]], *, prefix: str) -> _T:
-    """``attempt(name)``, again under a new name if podman could not start the container.
+def prepare_container(argv: Callable[[str], list[str]], *, prefix: str,
+                      run: Callable = subprocess.run,
+                      timeout: Callable[[], float] = lambda: _PREPARE_TIMEOUT_S,
+                      ) -> tuple[str, subprocess.CompletedProcess | None]:
+    """Make a podman container ready to start, and return its name and ``None``, or the name and
+    how the last attempt failed.
 
-    Rootless podman with ``--userns=keep-id`` often fails when two containers start at once (on
-    macOS, in most tries), before anything runs in either. ``outcome`` gives an attempt's exit
-    code, stdout and stderr. Unless they are podman's own words for that and nothing else, the
-    command may have run, and is not run again."""
-    for tries in range(_START_RETRIES + 1):
-        result = attempt(f"{prefix}{secrets.token_hex(8)}")
-        code, out, err = outcome(result)
-        if not (runtime == "podman" and code in (125, 126) and not out
-                and _NOT_STARTED.fullmatch(err)):
-            break
-        if tries < _START_RETRIES:
+    Rootless podman with ``--userns=keep-id`` often fails to set up a container while another
+    starts (on macOS, in most tries). ``create`` and ``init`` do all of that without running
+    anything in the container, so they can be repeated whatever went wrong. The start itself is
+    the caller's to do, once: its failure looks like whatever the command chose to print.
+
+    ``argv(name)`` is a ``<runtime> run ...`` command line; ``timeout()`` gives each step's limit
+    in seconds, and may raise."""
+    for tries in range(_PREPARE_RETRIES + 1):
+        if tries:
             time.sleep(random.uniform(0, 0.25 * 2 ** tries))   # so that they do not meet again
-    return result
+        name = f"{prefix}{secrets.token_hex(8)}"
+        runtime, _, *rest = argv(name)
+        failed = None
+        try:
+            for step in ([runtime, "create", *rest], [runtime, "init", name]):
+                limit = timeout()
+                try:
+                    done = run(step, capture_output=True, text=True, timeout=limit)
+                except subprocess.TimeoutExpired:
+                    done = subprocess.CompletedProcess(
+                        step, 125, "", f"Error: {runtime} {step[1]} timed out after {limit:.0f} s\n")
+                if done.returncode != 0:
+                    failed = done
+                    break
+            else:
+                return name, None
+        except BaseException:
+            _remove_unstarted(runtime, name, run)
+            raise
+        _remove_unstarted(runtime, name, run)
+    return name, failed
+
+
+def _remove_unstarted(runtime: str, name: str, run: Callable) -> None:
+    """Remove a container that nothing ran in; one left behind does no harm."""
+    try:
+        run([runtime, "rm", "-f", name], capture_output=True, text=True, timeout=_RM_TIMEOUT_S)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
 
 
 class SandboxImageError(RuntimeError):
@@ -223,10 +248,20 @@ def ensure_layer(runtime: str, config: SandboxConfig, base: Path | None = None,
             "-v", f"{target}:/layer:rw", tag,
             "pip", "install", "--no-cache-dir", "--target", "/layer", *config.pip_packages]
 
-    def install(name: str) -> subprocess.CompletedProcess:
+    def argv(name: str) -> list[str]:
+        return [runtime, "run", "--rm", "--name", name, *cmd]
+
+    if runtime == "podman":
+        name, proc = prepare_container(
+            argv, prefix="sheath-layer-", run=run,
+            timeout=lambda: _remaining(deadline, f"provisioning pip_packages into {target}"))
+        install = [runtime, "start", "--attach", name]
+    else:
+        name, proc = f"sheath-layer-{secrets.token_hex(8)}", None
+        install = argv(name)
+    if proc is None:
         try:
-            return run([runtime, "run", "--rm", "--name", name, *cmd], capture_output=True,
-                       text=True,
+            proc = run(install, capture_output=True, text=True,
                        timeout=_remaining(deadline, f"provisioning pip_packages into {target}"))
         except subprocess.TimeoutExpired as e:
             try:   # killing the CLI does not stop the container; remove it by name
@@ -236,9 +271,6 @@ def ensure_layer(runtime: str, config: SandboxConfig, base: Path | None = None,
             raise SandboxImageError(
                 f"provisioning pip_packages into {target} timed out after "
                 f"{config.build_timeout_s:.0f}s") from e
-
-    proc = start_container(runtime, install, lambda p: (p.returncode, p.stdout, p.stderr),
-                           prefix="sheath-layer-")
     if proc.returncode != 0:
         raise SandboxImageError(f"failed to provision pip_packages into {target}:\n{proc.stderr}")
     sentinel.write_text("ok", encoding="utf-8")   # only after a successful install

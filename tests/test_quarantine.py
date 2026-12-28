@@ -27,8 +27,8 @@ class _FakeRuntime:
 
     def bounded(self, argv, **kw):
         self.calls.append(argv)
-        if argv[1] == "run":
-            self.run_names.append(argv[argv.index("--name") + 1])
+        if argv[1] == "start":
+            self.run_names.append(argv[-1])
         if self.run_times_out:
             return BoundedRun("", "", -9, True)
         return BoundedRun("", "", 0, False)
@@ -38,6 +38,8 @@ class _FakeRuntime:
         if self.fail_text is not None and (argv[1:3] in (["rm", "-f"],
                                                           ["container", "inspect"])):
             return subprocess.CompletedProcess(argv, 125, "", self.fail_text)
+        if argv[1] in ("create", "init"):
+            return subprocess.CompletedProcess(argv, 0, "", "")
         if argv[1:3] == ["rm", "-f"]:
             return subprocess.CompletedProcess(argv, 0 if self.rm_ok else 125, "",
                                                "" if self.rm_ok else "Error: stuck")

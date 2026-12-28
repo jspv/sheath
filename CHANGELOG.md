@@ -111,8 +111,8 @@ transcript](README.md#session-transcript) in the README.
 - **Fix:** when replacing a handle with `put(id=...)` failed, for example on a full disk, its old
   data was lost. It is now put back.
 - **Fix:** with podman, `run_python` often failed when two containers started at once ("container
-  uses ID mappings ... doesn't map GID"). A container that podman could not start is now tried up to
-  3 more times. A script that may have run is never run again.
+  uses ID mappings ... doesn't map GID"). The container is now set up before the script
+  starts, and that step is tried up to 3 more times. The script itself is started once.
 - **Fix:** `Sheath(...)` and profiles no longer wait for ever when `./.env` is a named pipe.
   Anything but a regular file is skipped, with a warning to use environment variables.
 

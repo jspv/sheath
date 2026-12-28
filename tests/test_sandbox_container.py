@@ -1,3 +1,5 @@
+import subprocess
+
 import pytest
 
 from sheath.config import SandboxConfig
@@ -117,6 +119,8 @@ def test_timed_out_container_that_cannot_be_removed_is_orphaned(tmp_path, monkey
     monkeypatch.setattr("sheath.container_runtime.ensure_image", lambda *a, **k: None)
     monkeypatch.setattr(sandbox_container, "run_bounded",
                         lambda *a, **k: BoundedRun("", "", -9, True))
+    monkeypatch.setattr(sandbox_container.subprocess, "run",
+                        lambda argv, **k: subprocess.CompletedProcess(argv, 0, "", ""))
     monkeypatch.setattr(sb, "_remove_container", lambda name: "\nsheath: WARNING: stuck")
     launched = sb._launch(_ctx(tmp_path, cfg))
     assert launched.orphaned and launched.killed_by == "timeout"
@@ -125,66 +129,77 @@ def test_timed_out_container_that_cannot_be_removed_is_orphaned(tmp_path, monkey
     assert not sb._launch(_ctx(tmp_path, cfg)).orphaned
 
 
-# What podman said when two containers started at once (podman 5.8 on macOS).
-_NOT_STARTED = [
-    (126, "Error: preparing container " + "a1" * 32 + " for attach: container uses ID mappings "
-          "([]specs.LinuxIDMapping{specs.LinuxIDMapping{ContainerID:0x3e8, HostID:0x0, Size:0x1}}), "
-          "but doesn't map GID 20\n"),
-    (126, "Error: preparing container " + "b2" * 32 + " for attach: crun: write to "
-          "`/proc/2221037/uid_map`: Operation not permitted: OCI permission denied\n"),
-    (125, 'Error: Post "http://d/v5.8.10/libpod/containers/create": http: ContentLength=1727 with '
-          "Body length 0\n"),
-]
+
+# --- starting a container ----------------------------------------------------------------------
+
+_NO_MAP = "Error: container uses ID mappings (...), but doesn't map GID 20\n"
 
 
-def _launches(tmp_path, monkeypatch, runs, runtime="podman"):
-    """Launch with ``run_bounded`` answering from ``runs``; the result and the names used."""
-    from sheath import container_runtime, sandbox_container
+class _Podman:
+    """Answers the runtime's commands. ``fails`` lists the outcome of each create/init pair:
+    the step that fails, or None."""
 
-    monkeypatch.setattr("sheath.container_runtime.ensure_image", lambda *a, **k: None)
-    monkeypatch.setattr(container_runtime.time, "sleep", lambda s: None)
-    names, runs = [], iter(runs)
+    def __init__(self, monkeypatch, fails=(), started=None):
+        from sheath import container_runtime, sandbox_container
 
-    def bounded(argv, **kwargs):
-        names.append(argv[argv.index("--name") + 1])
-        return next(runs)
+        self.fails, self.calls, self.failing = list(fails), [], None
+        self.started = started or BoundedRun("ok", "", 0, False)
+        monkeypatch.setattr("sheath.container_runtime.ensure_image", lambda *a, **k: None)
+        monkeypatch.setattr(container_runtime.time, "sleep", lambda s: None)
+        monkeypatch.setattr(container_runtime.subprocess, "run", self.run)
+        monkeypatch.setattr(sandbox_container, "run_bounded", self.bounded)
 
-    monkeypatch.setattr(sandbox_container, "run_bounded", bounded)
+    def run(self, argv, **kwargs):
+        self.calls.append(argv[1:])
+        if argv[1] == "create":
+            self.failing = self.fails.pop(0) if self.fails else None
+        if argv[1] == self.failing:
+            return subprocess.CompletedProcess(argv, 125, "", _NO_MAP)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def bounded(self, argv, **kwargs):
+        self.calls.append(argv[1:])
+        return self.started
+
+    def names(self, command):
+        return [c[c.index("--name") + 1] if command == "create" else c[-1]
+                for c in self.calls if c[0] == command]
+
+
+def _launch(tmp_path, runtime="podman"):
     cfg = SandboxConfig(backend="container")
     sb = ContainerSandbox(root=tmp_path, store=None, config=cfg, runtime=runtime)
-    return sb._launch(_ctx(tmp_path, cfg)), names
+    return sb._launch(_ctx(tmp_path, cfg))
 
 
-@pytest.mark.parametrize("code, stderr", _NOT_STARTED)
-def test_a_container_podman_could_not_start_is_tried_again(tmp_path, monkeypatch, code, stderr):
-    failed = BoundedRun("", stderr, code, False)
-    launched, names = _launches(tmp_path, monkeypatch,
-                                [failed, failed, BoundedRun("ok", "", 0, False)])
-    assert (launched.stdout, launched.exit_code) == ("ok", 0)
+@pytest.mark.parametrize("step", ["create", "init"])
+def test_a_container_podman_could_not_prepare_is_made_again(tmp_path, monkeypatch, step):
+    podman = _Podman(monkeypatch, [step, step])
+    assert _launch(tmp_path).stdout == "ok"
+    names = podman.names("create")
     assert len(set(names)) == 3
+    assert podman.names("rm") == names[:2]           # the failed ones, by exact name
+    assert podman.names("start") == names[2:]
 
 
-def test_a_container_that_never_starts_is_given_up_on(tmp_path, monkeypatch):
-    code, stderr = _NOT_STARTED[0]
-    launched, names = _launches(tmp_path, monkeypatch, [BoundedRun("", stderr, code, False)] * 9)
-    assert launched.stderr == stderr and len(names) == 4
+def test_a_container_that_cannot_be_prepared_is_given_up_on(tmp_path, monkeypatch):
+    podman = _Podman(monkeypatch, ["init"] * 9)
+    launched = _launch(tmp_path)
+    assert (launched.exit_code, launched.stderr) == (125, _NO_MAP)
+    assert podman.names("rm") == podman.names("create") and len(podman.names("rm")) == 4
+    assert podman.names("start") == []
 
 
-@pytest.mark.parametrize("run", [
-    BoundedRun("", "Traceback\n" + _NOT_STARTED[0][1], 126, False),     # not all podman's words
-    BoundedRun("", _NOT_STARTED[0][1] + "more\n", 126, False),
-    BoundedRun("printed", _NOT_STARTED[0][1], 126, False),              # the script ran
-    BoundedRun("", _NOT_STARTED[0][1], 1, False),
-    BoundedRun("", _NOT_STARTED[0][1], -9, True),
-    BoundedRun("", "Error: short-name resolution failed\n", 125, False)])
-def test_a_script_that_may_have_run_is_never_run_again(tmp_path, monkeypatch, run):
-    monkeypatch.setattr(ContainerSandbox, "_remove_container", lambda self, name: "")
-    _, names = _launches(tmp_path, monkeypatch, [run] * 9)
-    assert len(names) == 1
+@pytest.mark.parametrize("code", [125, 126])
+def test_a_script_is_started_once_whatever_it_prints(tmp_path, monkeypatch, code):
+    said = "Error: preparing container " + "a1" * 32 + " for attach: doesn't map GID 20\n"
+    podman = _Podman(monkeypatch, started=BoundedRun("", said, code, False))
+    assert _launch(tmp_path).stderr == said
+    assert len(podman.names("start")) == 1
+    assert podman.names("rm") == podman.names("start")   # in case it did not start after all
 
 
-def test_only_podman_is_tried_again(tmp_path, monkeypatch):
-    code, stderr = _NOT_STARTED[0]
-    _, names = _launches(tmp_path, monkeypatch, [BoundedRun("", stderr, code, False)] * 9,
-                         runtime="docker")
-    assert len(names) == 1
+def test_docker_starts_in_one_step(tmp_path, monkeypatch):
+    docker = _Podman(monkeypatch)
+    assert _launch(tmp_path, runtime="docker").stdout == "ok"
+    assert [c[0] for c in docker.calls] == ["run"]

@@ -38,3 +38,13 @@ def test_a_missing_env_file_is_no_warning(tmp_path):
         from sheath.testing import StubChatClient, text
         Sheath(client=StubChatClient([text("x")]))
     """).stderr
+
+
+def test_a_deleted_working_directory_is_no_error(tmp_path):
+    _run(tmp_path, """
+        import os
+        from sheath import Sheath
+        from sheath.testing import StubChatClient, text
+        os.mkdir("gone"); os.chdir("gone"); os.rmdir("../gone")
+        Sheath(client=StubChatClient([text("x")]))
+    """)
