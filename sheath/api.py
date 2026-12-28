@@ -69,9 +69,9 @@ def expand_tools(tools: list | None) -> list:
 
 def _dotenv_value(name: str) -> str | None:
     """Read one value from ./.env without touching os.environ."""
-    from dotenv import dotenv_values
+    from ._dotenv import dotenv_values
 
-    return dotenv_values(".env").get(name)
+    return dotenv_values().get(name)
 
 
 def _default_openai_client(model: str) -> Any:

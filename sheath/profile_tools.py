@@ -173,10 +173,10 @@ def _dotenv_names() -> set[str]:
     """The variable names ``./.env`` sets, parsed by python-dotenv exactly as the build reads
     the file (names only: each value is dropped as soon as it is parsed). A name with no value
     (a bare ``NAME`` line) is not set, as at build time."""
-    from dotenv import dotenv_values
+    from ._dotenv import dotenv_values
 
     try:
-        return {name for name, value in dotenv_values(".env").items() if value is not None}
+        return {name for name, value in dotenv_values().items() if value is not None}
     except (OSError, UnicodeDecodeError):
         return set()
 

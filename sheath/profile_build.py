@@ -217,8 +217,8 @@ class _EnvReader:
         found = os.environ.get(name)
         if found is None:
             if self._dotenv is None:
-                from dotenv import dotenv_values
-                self._dotenv = dotenv_values(".env")
+                from ._dotenv import dotenv_values
+                self._dotenv = dotenv_values()
             found = self._dotenv.get(name)
         return found
 
