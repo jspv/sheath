@@ -157,7 +157,7 @@
         "max_spill_bytes": {
           "type": "integer",
           "default": 104857600,
-          "description": "A tool return larger than this is rejected, not stored."
+          "description": "A tool return larger than this is rejected, not stored; saved script output is cut to it."
         },
         "max_context_window_tokens": {
           "type": "integer",
@@ -322,7 +322,7 @@
         "max_output_bytes": {
           "type": "integer",
           "default": 10000,
-          "description": "Bytes kept per output stream (head and tail)."
+          "description": "Bytes shown per output stream (head and tail); a longer stream is saved as a handle."
         }
       },
       "additionalProperties": false,

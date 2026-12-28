@@ -98,7 +98,7 @@ class _ToolChoices(ChatMiddleware):
     The framework does not report the limit. When one is reached it sends one last request with
     ``tool_choice="none"``, right after a tool result, and returns whatever text comes back.
     That is observed behavior of agent-framework-core 1.29.0, not a documented contract:
-    ``test_framework_limit_signal`` pins it, and the README roadmap says to verify it again on
+    ``test_framework_limit_signal`` pins it, and docs/ROADMAP.md says to verify it again on
     every framework upgrade. So this is best effort, and prefers a miss to a false alarm.
     """
 

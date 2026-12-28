@@ -44,7 +44,8 @@ _FIELD_DOCS: Mapping[str, str] = {
     "Behaviors.todos": "Give the agent a todo list tool.",
     "Behaviors.verify": "Have the agent check its work before it finishes.",
     "SheathConfig.spill_threshold_bytes": "Tool returns larger than this become handles.",
-    "SheathConfig.max_spill_bytes": "A tool return larger than this is rejected, not stored.",
+    "SheathConfig.max_spill_bytes": "A tool return larger than this is rejected, not stored; "
+                                    "saved script output is cut to it.",
     "SheathConfig.max_context_window_tokens": "The model's context window, in tokens.",
     "SheathConfig.max_output_tokens": "Tokens reserved for the model's output.",
     "SheathConfig.keep_last_tool_call_groups": "Compaction keeps this many of the newest "
@@ -81,7 +82,8 @@ _FIELD_DOCS: Mapping[str, str] = {
     "SandboxConfig.build_on_demand": "Build a missing sandbox image on first use; omit to "
                                      "build unless isolation is required.",
     "SandboxConfig.build_timeout_s": "Seconds allowed to build the image and package layer.",
-    "SandboxConfig.max_output_bytes": "Bytes kept per output stream (head and tail).",
+    "SandboxConfig.max_output_bytes": "Bytes shown per output stream (head and tail); a longer "
+                                      "stream is saved as a handle.",
     "FetchConfig.max_bytes": "Largest response fetch_url will read.",
     "FetchConfig.timeout_s": "Seconds to wait on one request.",
     "FetchConfig.allowed_schemes": "URL schemes fetch_url may use.",

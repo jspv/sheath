@@ -4,7 +4,7 @@ Status of work beyond the shipped v0.5.0 surface. The README documents what exis
 this file tracks what doesn't yet. Per-item design specs and phased plans live in
 `docs/superpowers/specs/` and `docs/superpowers/plans/`.
 
-Last reviewed: 2026-12-27 (against agent-framework-core 1.29.0).
+Last reviewed: 2026-12-28 (against agent-framework-core 1.29.0).
 
 ## In progress
 
@@ -41,6 +41,15 @@ Plan for piece 4: [`2026-12-27-profile-tests.md`](superpowers/plans/2026-12-27-p
 
 ## Delivered
 
+### Every result type, incomplete runs and the session transcript
+Plan: [`2026-12-27-spill-any-type.md`](superpowers/plans/2026-12-27-spill-any-type.md). Large
+results of any Python type become handles, long script output is kept whole, file tools check
+handle files, sandbox-written Parquet is opened in a separate process, runs that stopped early
+are errors, and every workspace has a transcript. The README describes each. Known gaps: the
+limit check is best effort and covers `solve`, `asolve` and `aask`, not AG-UI turns or
+sub-agents; nothing caps the total disk space of a workspace; the digest does not cover the
+middle of a file over 128 KiB; the transcript has no size limit.
+
 ### Agent Framework 1.29 and MCP SDK 2.x (0.5.0)
 Raised `agent-framework-core` from `<1.25` to `>=1.29,<1.30`, which brings MCP SDK 2.x. sheath's
 MCP status capture was ported (bare notifications, `progress_token`, per-request log level),
@@ -49,9 +58,20 @@ a 30 s default MCP request timeout, bounded MCP tool discovery, and an authoriza
 MAF's own AG-UI endpoint helper; and an MCP server still connected when the event loop closes
 now keeps `asyncio.run` from returning, so hosts must close conversations (the documented
 contract, now followed by the AG-UI example and live tests). MAF 1.27 also refreshes retained MCP tool schemas after a
-reload; sheath's own re-wire after a reload still runs, and its tests pass alongside it. On each
-later minor, re-diff `inspect.signature(create_harness_agent)` (1.26 added
-`loop_return_final_only`).
+reload; sheath's own re-wire after a reload still runs, and its tests pass alongside it.
+
+On each later framework upgrade:
+- Re-diff `inspect.signature(create_harness_agent)` (1.26 added `loop_return_final_only`).
+- Re-run `test_framework_limit_signal` (`tests/test_tool_loop_limits.py`), and search the
+  framework for other uses of `tool_choice="none"`. Incomplete-run detection infers the tool-loop
+  limit from a last request sent that way, which the framework does not document. A new use of it
+  could raise false alarms that the test does not show.
+- Check the private names the transcript reads. A response stream's `_stream_error` tells a failed
+  stream from a finished one (`test_a_failing_stream_is_recorded`,
+  `test_an_unfinished_stream_neither_hangs_nor_leaks`), and `_result_hooks` is the fallback for a
+  stream that takes no more hooks (`test_a_stream_that_takes_no_hook_is_passed_on`).
+  `_APPROVAL_REJECTION_RESULT_KEY` marks a call the user rejected
+  (`test_an_approval_decision_is_recorded`). All are in `tests/test_transcript_runs.py`.
 
 ### Sub-agents, runtime spawn and messaging (0.4.0, 0.4.1)
 Designs in `docs/superpowers/specs/2026-11-04-subagents-design.md` and
@@ -133,6 +153,27 @@ session-scoped by default, does not extract memories automatically and keeps no 
 history. Target that API, not the deprecated one. Memory text the model wrote is untrusted
 under the threat model, and a store must live under `safe_path`.
 
+### AG-UI tool approvals
+A tool with `approval_mode="always_require"` asks for approval through `Sheath.agui_stream`, but
+the user's reply fails with "No pending approval interrupt found". `sheath/agui.py` builds a new
+`AgentFrameworkAgent` for each request, and the pending approval is kept in memory on the old one.
+Fix: keep one per conversation, or keep its approval state. Frontend tools are not affected.
+
+### Graded evals
+The evals grade nothing, and `sheath test` checks an answer's text. Grade answers on real
+integration tasks, where the expected result is known.
+
+### Stricter MCP secrets
+A literal credential in an MCP server's `env` or `headers` is a notice today. Making it an error
+would break existing profiles, so it is a policy choice still to be made.
+
+### Per-tool spill thresholds
+One `spill_threshold_bytes` serves every tool. Wait until a real tool needs its own.
+
+### Transcript viewer and resume
+A viewer for `.sheath/transcript.jsonl`, and resuming a conversation from it. The file is an audit
+log today and lacks what a resume needs.
+
 ### Workflow durability / HITL outer shell
 Wrap the agent loop in a MAF Workflow to get checkpointing, resume, and human-gated steps —
 the durable outer orchestration that the original research reserved Workflows for, with the
@@ -150,9 +191,9 @@ Real but low-severity; each is a contained fix.
   a container-side equivalent (or a warning when it is set) is still open.
 - **`_OrchestratedSandbox` is sequential and not re-entrant per root** — fine at current
   scale; revisit if concurrent runs per conversation are ever needed.
-- **Parquet parsing in the host process** — the harness still reads the footer and first
-  record batch of a file sandboxed code wrote; a hostile data page is decoded whole. Moving
-  description into the sandbox (with the host trusting only sizes) would close it.
+- **The Parquet reader process is not a sandbox** — it contains crashes and memory use, but runs
+  as the host user, and `HandleStore.get()` loads the file in the host after a trial load there.
+  Running the reader inside the container would close the first part.
 - **Fetch deadline gaps** — the total deadline does not bound DNS resolution in
   `validate_url`, and a TCP/TLS connect is bounded only by `FetchConfig.timeout_s`.
 

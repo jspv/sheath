@@ -11,13 +11,14 @@ This is **v1: the general substrate**. Specific problems plug in later as user-s
 
 ## Key features
 
-- **References, not payloads.** Large or structured returns from tools, MCP servers, and URLs spill to typed **handles** (JSON / text / Parquet) *before* they reach the model — ~200 tokens stand in for megabytes.
+- **References, not payloads.** Large or structured returns from tools, MCP servers, and URLs spill to typed **handles** (JSON / text / Parquet / binary) *before* they reach the model — typically ~200 tokens stand in for megabytes.
 - **A computer for the agent.** A sandboxed `run_python` speaks the same handle store (`load(id)` / `save(id, obj)`), so the agent writes and runs code to do the real work; only what it deliberately returns flows back into context.
 - **MAF-native.** Builds a standard MAF agent (`create_harness_agent`) you can run, stream, compose into workflows, or use as a sub-agent — with any MAF chat client (OpenAI by default; Azure, Foundry, or your own).
 - **One-shot and continuous.** Ephemeral, self-cleaning `solve()` for one-shots; a persistent multi-turn `Conversation` (workspace + history) with an optional idle TTL for continuous use.
 - **Tools and MCP, auto-handled.** Plain Python callables and MCP servers (stdio / HTTP / WebSocket) drop into one `tools=[…]` list; spill handling and server lifecycle are managed for you.
 - **Live status.** Built-in, developer (`report_progress`), and MCP-server progress all stream through one `on_status` feed, `--verbose`, or AG-UI events.
-- **AG-UI / CopilotKit.** Stream answer text, tool-call visibility, and status as AG-UI events; frontend tools, shared state, human-in-the-loop, and multi-turn history all work.
+- **An audit log by default.** Each workspace gets a [session transcript](#session-transcript): every model reply, tool call and handle, so an answer can be followed back to its source.
+- **AG-UI / CopilotKit.** Stream answer text, tool-call visibility, and status as AG-UI events; frontend tools (human-in-the-loop ones included), shared state, and multi-turn history all work.
 - **Confined by construction.** One session root holds everything; every model-supplied path passes through a single `safe_path` chokepoint, and the container sandbox tier (real isolation) is the default, and parent-side fetches are filtered against internal address space.
 - **Profiles, pinned and tested.** A profile folder (`sheath.toml` plus Markdown) defines one agent without code, `sheath lock` pins what it turns into, so every run reports any drift, and `sheath test` runs the test cases kept in the folder. The guide is [`docs/customizing.md`](docs/customizing.md).
 
@@ -37,6 +38,9 @@ This is **v1: the general substrate**. Specific problems plug in later as user-s
   - [Sessions: one-shot vs continuous](#sessions-one-shot-vs-continuous)
   - [Exchanging files with the user](#exchanging-files-with-the-user)
   - [MCP servers](#mcp-servers)
+  - [Large results and handles](#large-results-and-handles)
+  - [Incomplete runs and warnings](#incomplete-runs-and-warnings)
+  - [Session transcript](#session-transcript)
   - [Live status updates](#live-status-updates)
   - [Planning, todos and verification](#planning-todos-and-verification)
   - [Customizing sheath's instructions](#customizing-sheaths-instructions)
@@ -54,17 +58,17 @@ This is **v1: the general substrate**. Specific problems plug in later as user-s
 
 ## How it works
 
-The central design move is keeping large data out of context. When a tool, MCP server, or URL returns something big or structured, a **"spill" middleware** intercepts it *before it reaches the model* and writes it to disk as a typed **handle** (JSON, text, or a dataframe stored as Parquet). The model only ever sees a compact summary:
+The central design move is keeping large data out of context. When a tool, MCP server, or URL returns something big or structured, a **"spill" middleware** intercepts it *before it reaches the model* and writes it to disk as a typed **handle** (JSON, text, binary, or a dataframe stored as Parquet). The model only ever sees a compact summary:
 
 ```json
-{ "handle": "h1", "kind": "dataframe", "source": "query_sales(region='EU')",
-  "schema": {"date": "date", "units": "int", "revenue": "float"},
-  "n_rows": 480000, "n_cols": 3, "bytes": 18402211,
-  "path": "handles/h1.parquet",
-  "preview": "date,units,revenue\n2025-01-01,12,840.0\n... (5 of 480000 rows)" }
+{ "id": "h1", "kind": "dataframe", "path": "handles/h1.parquet",
+  "source": "tool:query_sales", "bytes": 18402211,
+  "preview": "date,units,revenue\n2025-01-01,12,840.0\n... (5 of 480000 rows)",
+  "schema": {"date": "datetime64[us]", "units": "int64", "revenue": "float64"},
+  "n_rows": 480000, "n_cols": 3 }
 ```
 
-~200 tokens stand in for 18 MB. To actually work with the data, the agent is given a **computer**: it writes `.py` scripts and runs them in a sandbox that speaks the same handle store (`load(id)` / `save(id, obj)`). Only the small value it deliberately prints/returns flows back into context; derived data becomes new handles. The loop follows a **search → read → analyze** triad: `search` to locate, `read_file` to load the right slice, `run_python` to analyze. A turn's loop ends when the model answers, or after 40 model round-trips or 3 tool errors in a row (MAF's limits). Raise them with `SheathConfig.tool_loop_max_iterations` and `tool_loop_max_consecutive_errors`; MAF reads them only from the chat client, so sheath sets them there, and every agent sharing that client gets them.
+A summary like this is ~200 tokens, standing in for 18 MB; none is longer than 4,000 characters (see [Large results and handles](#large-results-and-handles)). To actually work with the data, the agent is given a **computer**: it writes `.py` scripts and runs them in a sandbox that speaks the same handle store (`load(id)` / `save(id, obj)`). Only the small value it deliberately prints/returns flows back into context; derived data becomes new handles. The loop follows a **search → read → analyze** triad: `search` to locate, `read_file` to load the right slice, `run_python` to analyze. A turn's loop ends when the model answers, or after 40 model round-trips or 3 tool errors in a row (MAF's limits; the run is then reported as [incomplete](#incomplete-runs-and-warnings)). Raise them with `SheathConfig.tool_loop_max_iterations` and `tool_loop_max_consecutive_errors`; MAF reads them only from the chat client, so sheath sets them there, and every agent sharing that client gets them.
 
 ## Getting started
 
@@ -126,7 +130,7 @@ uv run sheath "What is the total EU revenue in 2025, excluding invalid rows?"
 | `--root` | a fresh session dir | Workspace root (the confinement boundary) |
 | `-v`, `--verbose` | off | Print live tool status to stderr as the task runs (see [Live status updates](#live-status-updates)) |
 
-The CLI prints the answer and keeps the run's workspace, printing its path last as `[session: …]`: the directory holding every script, handle, and artifact for inspection. Without `--root`, each run gets a fresh `./.sheath/runs/run-XXXXXXXX` under the current directory; these accumulate, so delete old ones with `rm -rf .sheath/runs`.
+The CLI prints the answer and keeps the run's workspace, printing its path last as `[session: …]`: the directory holding every script, handle, and artifact, and the [session transcript](#session-transcript), for inspection. It exits 1 if the run failed or was [incomplete](#incomplete-runs-and-warnings), and prints warnings to stderr. Without `--root`, each run gets a fresh `./.sheath/runs/run-XXXXXXXX` under the current directory; these accumulate, so delete old ones with `rm -rf .sheath/runs`.
 
 To run with a [profile](#profiles-configure-sheath-without-code) (a folder that pins the model, tools and instructions), use the subcommands:
 
@@ -165,8 +169,9 @@ result = h.solve(
 result.final_text   # the answer
 result.handles      # dict of handle summaries produced during the run
 result.files        # user-meaningful files written under the session root
-result.session_dir  # full audit trail (scripts, handles, transcript)
-result.error        # None, or a string if the run failed (e.g. context overflow)
+result.session_dir  # the workspace: scripts, handles, transcript (solve() deletes it unless keep=True)
+result.error        # None, or a string if the run failed or did not finish
+result.warnings     # problems the run survived, e.g. a tool result over the size limit
 ```
 
 Your tools are wrapped as MAF agent tools automatically, and their returns pass through the same spill middleware — so tool-produced and code-produced data are identical kinds of handle.
@@ -194,7 +199,7 @@ The quickstarts above and the guides below are each worked examples. Three runna
 
 ### Profiles: configure sheath without code
 
-A **profile** is a folder (`sheath.toml` plus Markdown) that defines one agent: model, bundles, behaviors, limits, tools, MCP servers, instruction overrides and sub-agent roles. Keep it in version control and every run gets the same model, instructions and tools. Unknown keys are errors that name the file, the key and the fix; secrets are only ever `{ env = "NAME" }`; paths stay inside the folder.
+A **profile** is a folder (`sheath.toml` plus Markdown) that defines one agent: model, bundles, behaviors, limits, tools, MCP servers, instruction overrides and sub-agent roles. Keep it in version control and every run gets the same model, instructions and tools. Unknown keys are errors that name the file, the key and the fix; paths stay inside the folder. Reference secrets as `{ env = "NAME" }`: an MCP server's `env` and `headers` also accept a literal value, and `sheath validate` prints a notice for one that looks like a credential.
 
 ```bash
 sheath init my-agent              # sheath.toml, instructions.md, AGENTS.md, .gitignore, sheath.schema.json
@@ -223,7 +228,7 @@ verify = true
 python = ["tools.stats:percent_change"]   # the profile's own tools/ package
 ```
 
-From Python, `Sheath.from_profile` builds the same agent, and accepts any `Sheath(...)` keyword for what only a host can supply (`on_publish`, `on_status`, a ready `client`, `subagent_middleware`, extra `agent_kwargs`):
+From Python, `Sheath.from_profile` builds the same agent, and accepts any `Sheath(...)` keyword for what only a host can supply (`on_publish`, `on_status`, a ready `client`, `subagent_middleware`, `transcript_redact`, extra `agent_kwargs`):
 
 ```python
 from sheath import Sheath, load_profile
@@ -319,7 +324,7 @@ If you already hold a fully-built MAF chat client (your own custom-auth Azure / 
 
 The sheath serves both one-shot and continuous (multi-turn) interactions from any frontend.
 
-- **One-shot** (`solve`) is ephemeral — it runs and **cleans up its workspace** when done. Pass `keep=True` to retain the audit trail (`result.session_dir`).
+- **One-shot** (`solve`) is ephemeral — it runs and **cleans up its workspace** when done. Pass `keep=True` to retain the audit trail (`result.session_dir`), [transcript](#session-transcript) included.
 - **Continuous** keeps a persistent workspace (handles + sandbox files) and conversation history across turns, until you close it (or an optional idle TTL expires). Closing deletes the workspace unless `SheathConfig.keep_conversation_workspaces=True` (or `aopen(id, keep=True)` for one conversation; `agui_stream` follows the config): then close, `aclose_sessions()` and idle expiry release the conversation but leave `<root>/<id>` on disk as the audit trail, for you or a reaper to remove. Re-opening a kept id resumes its files and handles.
 
 ```python
@@ -355,7 +360,7 @@ AG-UI hosts get this automatically — `agui_stream` maps each request's `thread
 select the `deliver` bundle. The model writes a file under `outputs/` and calls `publish_file`
 (or `publish()` inside `run_python`, or `publish_handle` for a handle). Sheath validates every
 request in the parent — inside the root, a regular file and not a symlink, not under
-`handles/` or `.scripts/` or a control file, at most `max_publish_bytes` — then calls your
+`handles/`, `.scripts/` or `.sheath/` by any name (another letter case or a hard link), at most `max_publish_bytes` — then calls your
 callback with a `PublishedFile(path, rel_path, name, size, sha256, content_type, description,
 source)`. `path` is a private snapshot outside the workspace, copied from the validated bytes;
 copy it during the callback — it is deleted when the callback returns. Its return
@@ -464,7 +469,125 @@ h = Sheath(tools=[tool_factory(lambda: MCPStdioTool(name="msgraph", command="uv"
 
 `tool_factory` takes a zero-argument callable; it is called once per conversation. Only MCP-shaped objects are cleaned up on teardown: a session recognizes them by duck-typing on `connect`, `close`, and `.functions`, and closes the ones it connected. If your factory returns some other stateful object (a database client, say), the sheath will not close it — manage its lifecycle yourself.
 
-**On result size.** Spilling is lossless — a large page is preserved whole as a handle, so an MCP server's pagination cursor survives and the agent can fetch the next page. The two ends of the spill-over zone are configurable (`spill_threshold_bytes` … `max_spill_bytes`): a well-behaved server that paginates returns bounded pages that flow through cleanly, while an unbounded dump past `max_spill_bytes` raises `SpillLimitExceeded` rather than silently filling disk — nudging the source toward server-side pagination/filtering.
+**On result size.** Spilling is lossless — a large page is preserved whole as a handle, so an MCP server's pagination cursor survives and the agent can fetch the next page. A result over `max_spill_bytes` is refused instead of stored, and the model is told to ask for a smaller page; see [Large results and handles](#large-results-and-handles).
+
+### Large results and handles
+
+A successful result from one of your tools or an MCP server reaches the model as text only up to `spill_threshold_bytes` (8,192). Anything larger becomes a handle, whatever its Python type:
+
+| The tool returns | Stored as |
+|---|---|
+| DataFrame (always a handle, even a small one), Series, pandas index or extension array, 1-D, 2-D or structured NumPy array | `dataframe` (Parquet). An array has no column names, so its columns are `value`, or `"0"`, `"1"`, … |
+| dict, list, tuple, set, dataclass, named tuple, Pydantic model, generator or other iterator, larger-dimensional array, and any nesting of these | `json`. MCP text that holds a JSON object or list is stored as JSON too |
+| str | `text` |
+| bytes, and MCP data that is not an image | `binary` |
+| anything else | what its `to_dict()` gives, else its `.text`, else `str()` |
+
+An image goes to the model as an image, at any size.
+
+**What can change on the way.** When a value was converted, the handle's `note` says how; a small converted result carries it as a last line, `[note: …]`.
+
+- Inside JSON, dates become ISO 8601 text; `Decimal`, `UUID`, paths and complex numbers become text; bytes become base64 text; and dict keys become strings.
+- Pydantic writes its own models, so its exclusions and serializers apply, and fields that only a subclass declares are left out.
+- A frame that Parquet cannot hold (a column of mixed types, duplicate column names, over 100,000 columns) is stored as JSON, and the note says how to rebuild it, usually `pd.DataFrame(**load(id))`.
+- Parquet gives nested values in a column one type: the lists `[1, 2.5]` and `[3]` come back as floats, and of the dicts `{"a": 1}` and `{"b": "x"}` each comes back with both keys, the missing one `None`. No note mentions this.
+- A value that contains itself, or is nested more than 100 levels deep, has a marker in that place.
+
+A value that cannot be converted at all, such as a generator that raises partway, gives the model `Error: <tool> returned a <type> that could not be read.`
+
+**Previews and summaries.** A JSON or text handle's preview holds up to 2,000 characters whole; of a longer value it holds the first and last 1,000, with a count of the bytes left out. A dataframe's holds its first 5 rows, cut at 800 characters. A summary is at most 4,000 characters of JSON: long source and note texts are cut first, then columns are dropped from the end (`schema_omitted` counts them) and the preview is shortened. `inspect_handle` shows more.
+
+**In `run_python`.** `save(id, obj)`, `emit(obj)` and a script's last expression convert the same types, and `load(id)` gives the converted value back; bytes are saved as base64 text. A small DataFrame that is emitted comes back as row records and a larger one as a handle, so no row is lost. When a script prints more than `sandbox.max_output_bytes` (10,000) to `stdout` or `stderr`, the model sees the first and last halves, the whole stream becomes a text handle, and the text ends with `[sheath: full stdout saved as h4]`.
+
+**Limits.** A result over `max_spill_bytes` (100 MiB; for a frame, its size in memory counts too) is not stored. The model gets
+
+```text
+Error: query_sales returned more than the 104857600-byte limit (max_spill_bytes). Ask for a smaller page or add a filter, then call it again.
+```
+
+and the host gets a [warning](#incomplete-runs-and-warnings). A generator is stopped at the limit, but only between items. Saved script output is cut to the same limit, and its handle's note says so; `max_spill_bytes = 0` discards the output that is not shown. Each result is limited, not their sum: nothing caps the disk space a workspace takes over many calls.
+
+**Reading a handle in the host.** `conv.session.store.get("h1")` returns the value, or a path for a `binary` handle. A dataframe may have been written by sandboxed code, so a separate process loads it first, and `get()` loads it only if that worked. A file that crashes that process, needs more than 4 GiB of memory, or takes over 5 seconds (plus 1 second per 50 MB on disk, 60 at most) raises an error, a `ValueError`, instead. Your thread waits meanwhile, so call `get()` from a worker thread in an async host. See [Security and confinement](#security-and-confinement) for what this does not protect against.
+
+**Known issue: a hang at exit.** A program that ends within milliseconds of reading Parquet with pandas can hang while exiting. This is a pyarrow bug, seen on macOS with pyarrow 24 and Python 3.12. sheath's own reads (`load(id)`, `get()`) avoid it; a script or host that calls `pd.read_parquet(path)` itself does not. There, pass `pa.OSFile(path)` in place of the path.
+
+### Incomplete runs and warnings
+
+`Result.error` is set when a run failed, and also when it ended without finishing:
+
+| `Result.error` | Meaning |
+|---|---|
+| `incomplete: the tool-loop limit was reached before the agent finished` | The run used up its model round-trips, or had too many tool errors in a row. Raise `tool_loop_max_iterations` or `tool_loop_max_consecutive_errors`, or split the task |
+| `incomplete: the agent returned an empty answer` | Nothing came after the last tool result |
+
+`final_text` still holds whatever the model wrote. The CLI exits 1 for such a run, `sheath test` reports it as `ERROR` (exit code 2), and the evals print `ERROR`, so their totals are not comparable with those of versions before this check.
+
+**The limit check is best effort.** MAF does not report that it stopped a run, so sheath infers it from the last model request, and prefers a miss to a false alarm. A flagged run may still hold a complete answer, because the model gets one last request without tools. The check is off when the provider stores the conversation (`store=True`), and it covers `solve`, `asolve` and `aask` only: an AG-UI stream still ends with `RUN_FINISHED`, an agent you run directly reports nothing, and a parent agent is not told that a sub-agent was cut off.
+
+`Result.warnings` lists problems the run survived: a tool result over `max_spill_bytes`, in the top agent or a sub-agent, and a transcript that could not be written. Each one is also logged and sent to `on_status` as a `warning: …` message, which is how an AG-UI host sees it. `Result.error` stays `None`, since the model was told and could try again.
+
+### Session transcript
+
+Each workspace holds a log of what its agents did, `.sheath/transcript.jsonl`, **written by default**. It explains how an answer was produced; it cannot be used to resume a conversation. Choose what it records with `SheathConfig.transcript`, or in a [profile](#profiles-configure-sheath-without-code):
+
+```toml
+[agent]
+name = "my-agent"
+transcript = "metadata"     # "full" (the default), "metadata" or "off"
+```
+
+- `full` records the content too. A long text keeps its first and last 5,000 characters.
+- `metadata` leaves out the task, the model's text, arguments, results, answers, error and warning texts, previews, notes and column names. It keeps names, ids, sizes, row counts, timings, token counts and handle sources, with a URL cut to its host. A script chooses the ids and sources of the handles it saves, so those can still carry content.
+- `off` writes no file.
+
+There is one JSON object per line, each with `v` (the format, 1), `ts` (UTC), `event` and `agent` (`null` for the top agent, else the sub-agent's path):
+
+| Event | Records |
+|---|---|
+| `session` | An agent at work: the sheath version and the model |
+| `turn_start` | `task` |
+| `model` | One model reply: `text`, token `usage`, `seconds`; `error` if it failed. `instructions_sha256` and `tools_sha256`, digests of what the request carried, on an agent's first request and whenever either changes |
+| `tool_call` | `id`, `name`, `arguments` |
+| `tool_result` | `id`, `name`, `result` as the model got it, `seconds`, `ok`. `ok` is false when the tool raised (`error` holds the exception, whose text the model may not have seen) or the user rejected the call. A tool that returns its failure as text, as sheath's own do, has `ok` true |
+| `handle` | A handle was created, by a tool, a script, a sub-agent or an upload: its summary, and `created_by` (`"<call id> <tool>"`, or `"host"`) |
+| `turn_end` | `answer` or `error`, `seconds`, `ok` |
+| `result` | `Result.error` and `Result.warnings`, after `solve`, `asolve` and `aask` only: an AG-UI turn or a direct `agent.run` has no `Result` |
+
+A `tool_call` or `tool_result` that names a handle also has `handles`, a list of labels such as `h1 (dataframe, 48,210 rows, from tool:orders)`.
+
+**Following an answer back to its source.** Start at the answer in `turn_end` and read the tool calls before it. The `handles` of a `run_python` call name the data it used; the `handle` event with that id gives `created_by`, the call that made it; repeat until you reach a tool, a URL or an upload. This prints those links for a run:
+
+```python
+import json
+from sheath import Sheath
+
+result = Sheath().solve("Total EU revenue in 2025?", keep=True)   # keep=True keeps the workspace
+with open(result.session_dir / ".sheath" / "transcript.jsonl") as f:
+    for event in map(json.loads, f):
+        if event["event"] == "tool_call":
+            print(event["id"], event["name"], "used", event["handles"])
+        elif event["event"] == "handle":
+            print(event["id"], "from", event["source"], "made by", event["created_by"])
+```
+
+**Where it lives.** The file is readable and writable by its owner only (mode 0600), and is kept or deleted with its workspace: `solve()` deletes both unless `keep=True`, the CLI keeps both, and closing a conversation deletes both unless its workspace is kept. Later turns, and a reopened workspace, add to the same file, which has no size limit. The file tools do not show it to the model, but code in `run_python` can read it, and on the `local` tier change it. If it cannot be written, the run goes on, one entry in `Result.warnings` says so and recording stops. A streaming `agent.run` that you drop before its end is recorded when the session closes.
+
+**Secrets: redaction is best effort, so treat the file as sensitive.** These values are replaced by `[redacted]`:
+
+- the secrets a profile's MCP servers declare (a referenced variable, a literal header, an `env`, `args` or URL value that looks like a credential) and its `[model] api_key`, if at least 4 characters long;
+- `search.api_key` (`TAVILY_API_KEY`, also from `./.env`);
+- environment variables whose names end in `_API_KEY`, `_TOKEN`, `_SECRET` or `_PASSWORD`, if the value has at least 8 characters. Other variables that are only in `./.env`, `OPENAI_API_KEY` for example, are not covered.
+
+Nothing recognizes a secret it was not told about, such as a password in a fetched page or a credential you pass to a client or MCP server in Python, and nothing removes personal data. A known secret can also survive in part where a preview cuts through it, or when it was quoted or escaped more than once. Add your own rule with `transcript_redact`, a function applied to each recorded string after the built-in redaction; if it raises, `[redaction failed]` is written in place of the text:
+
+```python
+import re
+from sheath import Sheath
+
+h = Sheath(transcript_redact=lambda s: re.sub(r"[\w.+-]+@[\w-]+\.[\w.]+", "[email]", s))
+```
+
+It changes the transcript only: handles, scripts and other files in the workspace keep the original data. Use `metadata` or `off` where content must not be logged.
 
 ### Live status updates
 
@@ -582,7 +705,7 @@ async def agent(request: Request):
     return StreamingResponse(sse(), media_type="text/event-stream")
 ```
 
-Point your AG-UI client at this endpoint. The sheath reuses the official `agent-framework-ag-ui` converter, so **frontend/generative-UI tools** (defined in the request), **shared state** (`state_schema`/`predict_state_config`, forwarded as keyword args to `agui_stream`), **human-in-the-loop**, and **multi-turn history** all work — with the sheath's own progress feed overlaid as `sheath.status` `CUSTOM` events (whose value includes an `agent` key when a [sub-agent](#sub-agents-experimental) produced it). A runnable version is in [`examples/agui_server.py`](https://github.com/jspv/sheath/blob/main/examples/agui_server.py).
+Point your AG-UI client at this endpoint. The sheath reuses the official `agent-framework-ag-ui` converter, so **frontend/generative-UI tools** (defined in the request), **shared state** (`state_schema`/`predict_state_config`, forwarded as keyword args to `agui_stream`), **human-in-the-loop** through frontend tools, and **multi-turn history** all work — with the sheath's own progress feed overlaid as `sheath.status` `CUSTOM` events (whose value includes an `agent` key when a [sub-agent](#sub-agents-experimental) produced it). A runnable version is in [`examples/agui_server.py`](https://github.com/jspv/sheath/blob/main/examples/agui_server.py). MAF's per-tool approvals (`approval_mode="always_require"`) do not work here yet: the request is shown, but the user's reply fails with "No pending approval interrupt found" (see the [roadmap](docs/ROADMAP.md#ag-ui-tool-approvals)).
 
 Each request is one conversation turn: turns on the same `threadId` are serialized, and a turn counts as activity for `idle_ttl_s`. Close the event stream on client disconnect (Starlette's `StreamingResponse` does) so the conversation is released for the next turn; a stream a server never closes keeps the conversation busy, and therefore exempt from the idle TTL. While a stream is open, sync `Conversation.add_input` raises — use `aadd_input`, which waits for the turn. The `threadId` selects the workspace, so authenticate and authorize it in your endpoint before calling `agui_stream`.
 
@@ -680,12 +803,12 @@ The agent gets a small, fixed set of root-confined tools (listed below; the web 
 |---|---|
 | `write_file(path, content)` | Write a file (root-jailed) |
 | `edit_file(path, old, new, replace_all=False)` | Replace exact text in a file; `old` must be unique unless `replace_all`. Atomic, keeps line endings and permissions, refuses the same directories as `write_file`; files up to 10 MiB |
-| `read_file(path, start_line=1, limit=2000, line_numbers=False)` | Bounded, paginated text; `start_line` is 1-based, the same numbering as `search` hits; `line_numbers` prefixes each line with its number |
+| `read_file(path, start_line=1, limit=2000, line_numbers=False)` | Bounded, paginated text; `start_line` is 1-based, the same numbering as `search` hits; `line_numbers` prefixes each line with its number. Refuses sheath's own state (`.sheath/`) and [altered handle files](#security-and-confinement) |
 | `list_files(path=".", pattern=None)` | Recursive file listing, optionally filtered by a glob (`**/*.csv`) |
-| `search(pattern, …, context=0, output="hits")` | ripgrep over files/handles, with a Python-regex fallback (run in a bounded child process). Searches exactly what `list_files` lists: hidden and `.gitignore`d paths included (a `.git/` directory too), the root's `.sheath/` never. Hits give a 1-based `line`; `context` (max 10) adds `before`/`after` neighbouring lines; `output="files"` or `"count"` returns matching files or per-file matching-line counts instead |
-| `run_python(code=None, path=None, args=[])` | Run a script in the sandbox → `{stdout, result, error, exit_code, new_handles}`. An emitted result whose JSON exceeds `spill_threshold_bytes` comes back as `{"spilled": true, "note": …, "handle": {…}}` and is stored as a handle |
+| `search(pattern, …, context=0, output="hits")` | ripgrep over files/handles, with a Python-regex fallback (run in a bounded child process). Searches exactly what `list_files` lists: hidden and `.gitignore`d paths included (a `.git/` directory too), the root's `.sheath/` never. Hits give a 1-based `line`; `context` (max 10) adds `before`/`after` neighbouring lines; `output="files"` or `"count"` returns matching files or per-file matching-line counts instead. A file with matches that is an altered handle file, or could not be checked, is listed first as `{file, error}` without them |
+| `run_python(code=None, path=None, args=[])` | Run a script in the sandbox → `{stdout, stderr, result, error, exit_code, new_handles, killed_by, published}`. An emitted result whose JSON exceeds `spill_threshold_bytes` comes back as `{"spilled": true, "note": …, "handle": {…}}` and is stored as a handle, and so is [long output](#large-results-and-handles) |
 | `fetch_url(url)` | Fetch a URL → typed handle; HTML is cleaned to Markdown (trafilatura) |
-| `inspect_handle(id, rows=20, stats=False)` | Deeper on-demand look at a handle: up to 100 preview lines / head rows, read raw and bounded (JSON is not pretty-printed); `stats=True` adds per-column min/max/null_count for dataframes from the parquet footer (min/max are null when any non-empty row group lacks them); a first row group over 16 MiB yields no head rows (`head_omitted`) |
+| `inspect_handle(id, rows=20, stats=False)` | Deeper on-demand look at a handle: up to 100 preview lines / head rows, read raw and bounded (JSON is not pretty-printed); `stats=True` adds per-column min/max/null_count for dataframes from the parquet footer (min/max are null when any non-empty row group lacks them); a first row group over 16 MiB yields no head rows (`head_omitted`), and a file that cannot be read safely yields an `error` |
 | `web_search(query, max_results=5)` | Tavily web search (needs `TAVILY_API_KEY`) |
 | `web_extract(url)` | Tavily clean-content extraction (needs `TAVILY_API_KEY`) |
 | `read_document(source)` | A workspace path or URL → clean markdown handle (tables preserved) via Docling; needs the `docling` extra. A URL download over `FetchConfig.max_bytes` is refused, not truncated; a workspace path is copied privately and capped at `SheathConfig.max_input_bytes` |
@@ -698,17 +821,19 @@ The agent gets a small, fixed set of root-confined tools (listed below; the web 
 Every session has one **root directory**; everything — handles, agent-written scripts, reads/writes, the sandbox `cwd` — lives under it.
 
 - **Layer 1 — Tool path-jail (guaranteed).** All model-supplied paths route through one chokepoint, `safe_path(root, p)`, which resolves symlinks *before* checking and rejects any path outside the root (blocks `..`, absolute paths, symlink escapes). It's the most heavily tested code in the project.
-- **Layer 2 — Executed code.** `run_python` runs in the **container** tier by default: a hardened Podman/Docker container (network off, read-only root filesystem, dropped capabilities, non-root, memory/cpu/pid limits) — see [Sandbox tiers](#sandbox-tiers). If no usable container runtime is present, building the sandbox is a hard error (`SandboxRuntimeUnavailable`) that names the `local` opt-out; it never falls back silently. **The `local` tier is not a security boundary**: the code runs as the host user, with that user's file and network access, in a scrubbed-env subprocess with `resource` rlimits and a wall-clock timeout. Use it only when you have chosen that deliberately. A host that must not be able to opt out sets `SandboxConfig.require_isolation=True`, which refuses the local tier however it was selected — see [Sandbox tiers](#sandbox-tiers).
-- **Workspace trust zones.** The session root is bind-mounted into the sandbox, so the harness never trusts what it finds directly under it. Four directories are owned by the harness and mounted **read-only** into the container: `handles/` (handle files), `inputs/` (uploads), `.scripts/` (inline scripts) and `.sheath/` (the manifest, scratch files and per-run exchange directories). Sandboxed code can neither write inside them nor replace them, and `write_file` and `edit_file` refuse paths that resolve into them. Each run gets one writable exchange directory (`/sheath-run`): `save()`, `emit()` and `publish()` write there, and the harness reads it back by fixed file name with no-follow, regular-file-only, size-capped opens, then **moves** saved payloads into `handles/` itself. Nothing sandboxed code wrote is ever followed: a `publish()` request's path is joined to the root lexically and then walked component by component with `lstat`, refusing any link, and the harness's own `outputs/`, `.sheath/tmp/` and `.sheath/runs/` are required to be real directories (a link planted at `outputs/` is replaced by a real directory, never written through). Before and after every run the harness checks that the four directories, `.sheath/tmp/` and `.sheath/runs/` are still real directories and raises `WorkspaceTamperedError` otherwise.
+- **Layer 2 — Executed code.** `run_python` runs in the **container** tier by default: a hardened Podman/Docker container (network off, read-only root filesystem, dropped capabilities, your own uid rather than the container's root, memory/cpu/pid limits) — see [Sandbox tiers](#sandbox-tiers). If no usable container runtime is present, building the sandbox is a hard error (`SandboxRuntimeUnavailable`) that names the `local` opt-out; it never falls back silently. **The `local` tier is not a security boundary**: the code runs as the host user, with that user's file and network access, in a scrubbed-env subprocess with `resource` rlimits and a wall-clock timeout. Use it only when you have chosen that deliberately. A host that must not be able to opt out sets `SandboxConfig.require_isolation=True`, which refuses the local tier however it was selected — see [Sandbox tiers](#sandbox-tiers).
+- **Workspace trust zones.** The session root is bind-mounted into the sandbox, so the harness never trusts what it finds directly under it. Four directories are owned by the harness and mounted **read-only** into the container: `handles/` (handle files), `inputs/` (uploads), `.scripts/` (inline scripts) and `.sheath/` (the manifest, the [session transcript](#session-transcript), scratch files and per-run exchange directories). Sandboxed code can neither write inside them nor replace them, and `write_file` and `edit_file` refuse paths that resolve into them. Sandboxed code can read all four, the transcript included; `read_file` and `search` leave `.sheath/` out, also through a hard link. Each run gets one writable exchange directory (`/sheath-run`): `save()`, `emit()` and `publish()` write there, and the harness reads it back by fixed file name with no-follow, regular-file-only, size-capped opens, then **moves** saved payloads into `handles/` itself. Nothing sandboxed code wrote is ever followed: a `publish()` request's path is joined to the root lexically and then walked component by component with `lstat`, refusing any link, and the harness's own `outputs/`, `.sheath/tmp/` and `.sheath/runs/` are required to be real directories (a link planted at `outputs/` is replaced by a real directory, never written through). Before and after every run the harness checks that the four directories, `.sheath/tmp/` and `.sheath/runs/` are still real directories and raises `WorkspaceTamperedError` otherwise.
 - **Orphan quarantine.** If a container-tier run times out and the runtime cannot confirm the container was removed, it may still be writing in the root. The session is then quarantined: every later `run_python` call and every file tool (`read_file`, `write_file`, `edit_file`, `list_files`, `search`, `publish_file`, `publish_handle`, `read_document` on a workspace path, `add_input`) first retries `<runtime> rm -f <that exact container>` and, until the runtime confirms it is gone, refuses with `SandboxQuarantinedError` (the publish and document tools return it as an `error`) without touching the root. Only the recorded container names are ever removed. Closing or reaping a quarantined workspace removes what it can but may leave directories the sandboxed code made unreadable (`chmod 000`); the warning names the workspace and the container, and once the container is removed the leftover workspace directory can be deleted.
 - **Bounded search fallback.** Without ripgrep, `search` scans in a separate Python process that is killed after 30 s (like the ripgrep path), so a catastrophic model-supplied regex cannot freeze the host process.
 - **Layer 3 — Egress.** The model chooses the URLs the harness fetches, so egress is filtered. `fetch_url` and `read_document(url)` deny loopback, private, link-local, reserved, multicast and unspecified addresses by default, plus `100.64.0.0/10` (RFC 6598 carrier-grade NAT), which no standard `ipaddress` flag reports as private and so is denied explicitly. The harness follows redirects itself (`follow_redirects=False` is forced on every request), so **every hop is re-validated**, including its scheme against `FetchConfig.allowed_schemes`. Bodies are streamed: reading stops at the byte limit, a model-supplied `max_bytes` is clamped to `FetchConfig.max_bytes_ceiling`, and the whole fetch is bounded by `FetchConfig.total_timeout_s`. `read_document` downloads through the same guard and hands Docling a local path, never a URL, so Docling cannot follow its own redirects outside policy. To reach an internal data source, name it in `FetchConfig.allow_private_hosts` (hostnames or CIDRs).
   - **Cloud metadata endpoints are denied unconditionally and cannot be allowlisted.** `allow_private_hosts` cannot open them, by design: `169.254.169.254`, `169.254.170.2`, `168.63.129.16`, `100.100.100.200`, `192.0.0.192` and `fd00:ec2::254`. Note `168.63.129.16` (Azure's wireserver) is a *public* address that nothing else would block; Azure users should expect it to be refused.
   - Known residual: the total deadline is enforced by a watchdog that shuts down the connections opened during the call; on expiry `guarded_fetch` raises `FetchDeadlineExceeded` (an `httpx.HTTPError`). It does **not** bound DNS resolution inside `validate_url`, and the TCP/TLS connect is bounded only by the client's per-phase timeout (`FetchConfig.timeout_s`).
   - Known residual: the host is resolved for validation and then resolved again by the HTTP client, so a DNS-rebinding race is not closed (IP pinning is on the [roadmap](https://github.com/jspv/sheath/blob/main/docs/ROADMAP.md)). `web_search` / `web_extract` call a fixed Tavily endpoint and are not filtered; an MCP server you install makes its own network calls, which the harness cannot filter.
-- **Handle integrity.** Metadata the model sees for a handle (schema, row count, preview) is derived by the harness from the bytes on disk **when the handle is created**, never reported by the sandboxed code that wrote them — and it is re-derived, not believed, when a manifest is rehydrated onto a root that outlived its process. The handle **record** is immutable: reusing an existing id is refused and reported. In the container tier the handle **bytes** are immutable too, because `handles/` is a read-only mount. As defence in depth (and as the only tamper signal in the `local` tier), a content digest is recorded when the metadata is derived and checked on every read; a mismatch raises `HandleTamperedError`. The digest (sha256, version-tagged) covers the file's length, its first 64 KiB and its last 64 KiB, so it is not a whole-file check. Handle ids chosen by sandboxed code must match `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`. The parent↔sandbox exchange is bounded (1 MiB emit payload, 8 MiB control file, 256 new handles per run; see the configuration table).
-- **Bounded results and reads.** Every built-in tool result has a ceiling: `run_python` keeps the head and tail of `stdout`/`stderr` (`SandboxConfig.max_output_bytes` each) and stores a large emitted result as a handle; `inspect_handle`, `read_file`, `edit_file`, `list_files` and `search` cap what they return. The harness reads sandbox-written and fetched data with bounded memory: files are streamed, only regular files are opened (a FIFO cannot block it), a dataframe handle is never materialized in the host process (previews read one record batch, `inspect_handle(stats=True)` reads footer statistics, and `publish_handle` converts inside the sandbox), and HTTP bodies are streamed up to the byte limit under a total deadline. Document inputs are bounded too: a `read_document` URL download is capped at `FetchConfig.max_bytes` and refused, not truncated, when larger, and a workspace path is copied privately and capped at `SheathConfig.max_input_bytes`. A dataframe whose first row group exceeds 16 MiB gets no head rows or preview (`head_omitted` / "preview omitted"), because Arrow would decode the whole group.
-- **Residual risks.** The harness still parses the parquet footer and first record batch of a file sandboxed code wrote, and an oversized data page is decoded whole. Container-tier disk use is unbounded (`max_file_size_mb` applies to the `local` tier only). DNS rebinding between validation and connect is not closed, and the fetch deadline does not cover DNS resolution (see Layer 3). The `local` tier provides none of the guarantees in this section.
+- **Handle integrity.** Metadata the model sees for a handle (schema, row count, preview) is derived by the harness from the bytes on disk **when the handle is created**, never reported by the sandboxed code that wrote them — and it is re-derived, not believed, when a manifest is rehydrated onto a root that outlived its process. The handle **record** is immutable: reusing an existing id is refused and reported. In the container tier the handle **bytes** are immutable too, because `handles/` is a read-only mount. As defence in depth (and as the only tamper signal in the `local` tier), a content digest is recorded when the metadata is derived and checked whenever the harness reads the handle; a mismatch raises `HandleTamperedError`. The tools that take a path check too: `read_file`, `read_document` and `edit_file` refuse a handle file that changed, and `search` reports it with an `error` in place of its matches. Code in `run_python` reads files without this check. The digest (sha256, version-tagged) covers the file's length, its first 64 KiB and its last 64 KiB: a file up to 128 KiB is covered whole, and a change in the middle of a larger one that keeps its length is not noticed. Handle ids chosen by sandboxed code must match `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`. The parent↔sandbox exchange is bounded (1 MiB emit payload, 8 MiB control file, 256 handle records per run, refused ones included, and about 30 s to check them; see the configuration table).
+- **Bounded results and reads.** Every built-in tool result has a ceiling: `run_python` keeps the head and tail of `stdout`/`stderr` (`SandboxConfig.max_output_bytes` each) and stores the whole of a longer stream, and a large emitted result, as a handle; `inspect_handle`, `read_file`, `edit_file`, `list_files` and `search` cap what they return. The harness reads sandbox-written and fetched data with bounded memory: files are streamed, only regular files are opened (a FIFO cannot block it), sheath's tools never load a whole dataframe handle in the host process (previews read one record batch, `inspect_handle(stats=True)` reads footer statistics, and `publish_handle` converts inside the sandbox; only your own `store.get()` loads one), and HTTP bodies are streamed up to the byte limit under a total deadline. Document inputs are bounded too: a `read_document` URL download is capped at `FetchConfig.max_bytes` and refused, not truncated, when larger, and a workspace path is copied privately and capped at `SheathConfig.max_input_bytes`. A dataframe whose first row group exceeds 16 MiB gets no head rows or preview (`head_omitted` / "preview omitted"), because Arrow would decode the whole group.
+- **Parquet files from the sandbox.** A malformed Parquet file can crash the library that reads it, so the host opens a file sandboxed code wrote only after a separate reader process has. That process has 10 s and 1 GiB per file for a preview or `inspect_handle`, more for [`get()`](#large-results-and-handles). A file that crashes it or exceeds a limit is refused, and the host carries on. The process starts on first use and stops after 30 idle seconds or when the session closes.
+- **Residual risks.** The Parquet reader process contains crashes and memory use but is not a sandbox: it runs as the host user, so a file that exploits a bug in the library to run code would have that user's access; and `store.get()` loads the file in the host itself after the trial load. Container-tier disk use is unbounded (`max_file_size_mb` applies to the `local` tier only). DNS rebinding between validation and connect is not closed, and the fetch deadline does not cover DNS resolution (see Layer 3). The `local` tier provides none of the guarantees in this section.
+- **The transcript** records content by default and redacts secrets on a best-effort basis only; see [Session transcript](#session-transcript).
 - **Model-provider storage.** The built-in OpenAI client stores conversations at OpenAI by default. Because this agent sends fetched web pages, documents and workspace data to the model, `create_agent` sends `store=False`, so conversation history is kept in-process and OpenAI is asked not to retain it for later retrieval. That is a request to the provider, not a guarantee of zero retention: the provider's own logging and your account's data controls still apply, and the content is still sent to the model. Opt back in per agent with `default_options={"store": True}`. Connectors without the option are not sent it: clients from `agent_framework_anthropic` (including your subclasses of them) are exempt automatically, because that connector forwards every option to its SDK, which rejects `store`. For any other connector that lacks it, pass `default_options={"store": None}`, which removes the key; it survives the merge across `Sheath(...)`, `aopen(...)` and `solve`/`asolve`.
 - **Sub-agents.** A sub-agent can do nothing the parent could not: it gets a workspace-confined session of the parent's (same root, `safe_path`, sandbox tier, egress guard and spill), a bundle selection limited to the parent's, and the tools its spec names, and it cannot start tasks of its own unless the host's `SpawnPolicy` is on and the creator handed it `spawn_subagent` (see [Runtime sub-agents](#runtime-sub-agents-and-messaging-experimental)); then it may spawn only within the policy's models, depth and count limits, with bundles and tools no wider than its creator's. Agents share the workspace, so treat messages and files from other agents as data. Residual risk: a sub-agent's report is model text that the parent reads, so it is treated as data, like fetched content; it can be wrong or carry injected instructions.
 - **Tool isolation.** Wrap stateful tools such as MCP servers in `tool_factory` so each conversation gets its own instance (see [MCP servers](#mcp-servers)).
@@ -719,7 +844,7 @@ Every session has one **root directory**; everything — handles, agent-written 
 
 `run_python` executes model-authored code; two backends are chosen by `SheathConfig.sandbox.backend`. **`container` is the default**; `local` is an explicit opt-out.
 
-- **`container`** (default) — runs the code in a hardened OCI container (Podman preferred, Docker supported; auto-detected). Network **off by default**, read-only root filesystem, `--cap-drop ALL`, non-root, and memory/cpu/pid limits. The session root is bind-mounted to `/workspace` with `handles/`, `inputs/`, `.scripts/` and `.sheath/` overlaid read-only, plus one writable per-run exchange directory at `/sheath-run`; a script that writes into `handles/` directly gets a read-only error — use `save(id, obj)`. If no usable runtime is found (a binary on `PATH` is not enough — the check probes liveness with `<runtime> info`), building the sandbox raises `SandboxRuntimeUnavailable`, with a message naming the `local` opt-out.
+- **`container`** (default) — runs the code in a hardened OCI container (Podman preferred, Docker supported; auto-detected). Network **off by default**, read-only root filesystem, `--cap-drop ALL`, and memory/cpu/pid limits. The code runs with the uid and gid of the user who started sheath, so it is non-root only if that user is. The session root is bind-mounted to `/workspace` with `handles/`, `inputs/`, `.scripts/` and `.sheath/` overlaid read-only, plus one writable per-run exchange directory at `/sheath-run`; a script that writes into `handles/` directly gets a read-only error — use `save(id, obj)`. If no usable runtime is found (a binary on `PATH` is not enough — the check probes liveness with `<runtime> info`), building the sandbox raises `SandboxRuntimeUnavailable`, with a message naming the `local` opt-out.
 - **`local`** (explicit opt-out) — a scrubbed-env subprocess with `resource` rlimits, a wall-clock timeout, and the path-jail. When a run ends (normally or by timeout) the harness kills the child's whole process group, so background processes a script starts do not outlive the run. Fast, no dependencies, but **no isolation**: the code runs as the host user and can read or write anything that user can, and use the network. Selecting it emits `NoSandboxIsolationWarning`; filter it with `warnings.filterwarnings("ignore", category=sheath.NoSandboxIsolationWarning)` once you have decided deliberately (CI, tests).
 
 ```python
@@ -764,13 +889,14 @@ Notes: on macOS the runtime runs in a Linux VM, so the session root must sit und
 | Field | Default | Notes |
 |---|---|---|
 | `model` | `"gpt-6.1-sol"` | Used only by the built-in OpenAI client; ignored when you inject a `client` |
-| `spill_threshold_bytes` | `8192` | Lower edge of the spill-over zone: a tool return over this becomes a handle |
-| `max_spill_bytes` | `100 MiB` | Upper edge: a return larger than this is **rejected loudly** (`SpillLimitExceeded`), never silently stored |
+| `spill_threshold_bytes` | `8192` | A tool return whose text is larger than this becomes a handle. See [Large results and handles](#large-results-and-handles) |
+| `max_spill_bytes` | `100 MiB` | A tool return larger than this is not stored: the model gets an error and the host a warning. Also caps each saved `stdout` / `stderr` stream, which is cut to it; `0` saves none |
 | `max_context_window_tokens` | `128_000` | Fed to MAF compaction; the input budget is this minus `max_output_tokens` |
 | `max_output_tokens` | `4096` | |
 | `keep_last_tool_call_groups` | `4` | Compaction: past 50% of the input budget, tool-call groups older than the newest N are collapsed to summaries; past 80%, the oldest groups are dropped, never the first user message (the task) |
 | `tool_loop_max_iterations` | `None` | Model round-trips per turn before the loop stops; `None` keeps the client's setting (MAF default 40). Applied to the chat client |
 | `tool_loop_max_consecutive_errors` | `None` | Tool errors in a row before the loop stops; `None` keeps the client's setting (MAF default 3). Applied to the chat client |
+| `transcript` | `"full"` | What the [session transcript](#session-transcript) records: `"full"`, `"metadata"` or `"off"` |
 | `root_dir` | `None` | `None` → a fresh one-shot dir `./.sheath/runs/run-XXXXXXXX`; continuous conversations use `./.sheath/sessions/<id>` (or `<root_dir>/<id>`) |
 | `idle_ttl_s` | `None` | Continuous-session idle TTL; `None` → never expire |
 | `keep_conversation_workspaces` | `False` | Leave a continuous conversation's workspace on disk when it closes or expires; `aopen(..., keep=)` overrides it per conversation |
@@ -780,19 +906,20 @@ Notes: on macOS the runtime runs in a Linux VM, so the session root must sit und
 | `max_input_tree_bytes` | `1 GiB` | Most bytes `add_input_tree` will stage; counted during the copy |
 | `sandbox` | `SandboxConfig()` | `backend` (`container` by default; `local` = no isolation), `container_runtime`, timeout, limits, network, `pip_packages`, preinstalled libs, `require_isolation` (`False` — refuses a non-container backend however it was selected), `build_on_demand` (`None` → build unless isolation is required), `build_timeout_s` (`900`). **`max_file_size_mb` is enforced by the `local` tier only** — under the default `container` backend it has no effect (memory/cpu/pid limits and the network setting apply instead) |
 | `fetch` | `FetchConfig()` | `max_bytes`, timeout, allowed URL schemes |
-| `sandbox.max_output_bytes` | `8192` | Bytes of `stdout` and of `stderr` kept from a `run_python` call (first and last halves; the gap is reported) |
+| `sandbox.max_output_bytes` | `10000` | Bytes of `stdout` and of `stderr` shown from a `run_python` call (first and last halves; the gap is reported). A longer stream is also saved whole as a handle, up to `max_spill_bytes` |
 | `fetch.total_timeout_s` | `120` | Wall-clock bound on one fetch, all redirect hops included |
 | `fetch.max_bytes_ceiling` | `100 MB` | Upper bound on the per-call `max_bytes` the model may pass to `fetch_url` |
 | `fetch.allow_private_hosts` | `()` | Hostnames or CIDRs exempted from the internal-address denylist, for internal data sources. Cloud metadata endpoints cannot be allowlisted |
 | `fetch.max_redirects` | `5` | Redirect hops followed (each re-validated); more raises an error |
 | `max_emit_bytes` | `1 MiB` | Cap on a sandbox emit payload, checked before parsing |
 | `max_control_bytes` | `8 MiB` | Read cap on the sandbox's new-handles control file |
-| `max_new_handles` | `256` | Handle records adopted per `run_python` call |
+| `max_new_handles` | `256` | Handle records processed per `run_python` call, refused ones included |
 | `subagent_max_concurrent` | `2` | Sub-agents actively working at once per session; the rest queue. An agent waiting on its own sub-agents gives up its slot |
 | `subagent_task_timeout_s` | `600.0` | Bound on each sub-agent task's own working time, from when it gets a slot; time spent waiting on its own sub-agents is excluded. `None` = no bound |
 | `behaviors=` (not a config field) | `None` | `Behaviors(plan=False, todos=False, verify=False)`; on `Sheath(...)`, `aopen`, `solve`, `asolve` and `create_agent`. See [Planning, todos and verification](#planning-todos-and-verification) |
 | `prompt_overrides=` (not a config field) | `None` | `PromptOverrides(fragments=..., tool_descriptions=...)`; same places. See [Customizing sheath's instructions](#customizing-sheaths-instructions) |
 | `spawn=` (not a config field) | `None` | `SpawnPolicy(models, default_model, max_subagents=8, max_depth=3, max_messages=200, max_message_chars=4000)`; none means no spawn or messaging tools |
+| `transcript_redact=` (not a config field) | `None` | A function applied to every string the transcript records; on `Sheath(...)`, `Sheath.from_profile` and `Session.create`. See [Session transcript](#session-transcript) |
 | `search` | `SearchConfig()` | Tavily provider, key, `max_results` |
 | `documents` | `DocumentConfig()` | Docling ingestion: `ocr` (off by default) |
 
@@ -842,14 +969,16 @@ sheath/
   paths.py       safe_path() — the single security chokepoint
   workspace.py   trust zones: protected dirs, per-run exchange dir, bounded no-follow reads
   procio.py      child-process runner with bounded output capture
-  handles.py     Handle + HandleStore (json / text / dataframe persistence)
+  handles.py     Handle + HandleStore (json / text / dataframe / binary persistence)
+  parquet_worker.py  separate process that opens Parquet files sandboxed code wrote
   sandbox.py     SandboxExecutor protocol + LocalSubprocessSandbox
   sandbox_container.py  hardened OCI-container backend (podman/docker)
   container_runtime.py  runtime detection, image build, package layer
   session.py     Session — root dir + store + sandbox for one run
   conversation.py  persistent multi-turn Conversation (workspace + MAF AgentSession)
   manager.py       SessionManager: continuous-session registry + lazy TTL
-  spill.py       large/structured tool & MCP returns → handles (MAF result_parser)
+  spill.py       large tool & MCP returns of any type → handles (MAF result_parser)
+  transcript.py  the session transcript: events, redaction, the middleware that records runs
   status.py      StatusEvent / StatusBus: the live status feed
   mcp_status.py  MCP server logging + progress notifications → status events
   publish.py     publishing workspace files to the host: types and parent-side validation
@@ -859,7 +988,8 @@ sheath/
   testing.py     StubChatClient: a deterministic chat client for tests (no API)
   tools/         the agent's tools (files, search, fetch, code, inspect, web, documents, deliver);
                  registry.py wraps the Session-bound implementations as agent-ready callables
-  runtime/       in-sandbox helpers (load/save/emit/publish), the script runner and the Containerfile
+  runtime/       in-sandbox helpers (load/save/emit/publish), the type converter the host shares,
+                 the script runner and the Containerfile
   prompts.py     named instruction fragments (FRAGMENTS) and PromptOverrides
   behaviors.py   opt-in plan / todos / verify
   profiles.py    load_profile(): a profile folder -> a checked, frozen Profile (offline)
@@ -877,7 +1007,7 @@ tests/             mirror of the package (unit + integration + security tests)
 
 ## Roadmap
 
-**Implemented:** foundation (handles, sandbox, path-jail); the agent loop + tool surface; the `Sheath`/`solve()` API + CLI; web research (Tavily search/extract, Markdown fetch); **document ingestion** (`read_document` via Docling — PDF/spreadsheet → Markdown with tables); **live status updates** (built-in, developer, and MCP tools → an `on_status` feed / `--verbose`); an **AG-UI / CopilotKit** integration (`Sheath.agui_stream`); a **container sandbox tier** (hardened Podman/Docker isolation behind `SandboxExecutor`); a **session lifecycle** model (ephemeral one-shot `solve`; persistent continuous `aopen`/`aask`/`aclose` with optional idle TTL); and **agent profiles** (named instruction fragments with overrides, opt-in plan/todos/verify, a version-controlled profile folder with `sheath init` / `validate` / `run` / `schema` and `Sheath.from_profile`, the **profile lock**: `sheath lock` and a drift check on every run, and **profile tests**: `sheath test`).
+**Implemented:** foundation (handles, sandbox, path-jail); the agent loop + tool surface; the `Sheath`/`solve()` API + CLI; web research (Tavily search/extract, Markdown fetch); **document ingestion** (`read_document` via Docling — PDF/spreadsheet → Markdown with tables); **live status updates** (built-in, developer, and MCP tools → an `on_status` feed / `--verbose`); an **AG-UI / CopilotKit** integration (`Sheath.agui_stream`); a **container sandbox tier** (hardened Podman/Docker isolation behind `SandboxExecutor`); a **session lifecycle** model (ephemeral one-shot `solve`; persistent continuous `aopen`/`aask`/`aclose` with optional idle TTL); **handles for every result type**, incomplete-run detection and the **session transcript**; and **agent profiles** (named instruction fragments with overrides, opt-in plan/todos/verify, a version-controlled profile folder with `sheath init` / `validate` / `run` / `schema` and `Sheath.from_profile`, the **profile lock**: `sheath lock` and a drift check on every run, and **profile tests**: `sheath test`).
 
 The **security-hardening phase** (zero-trust handle metadata, container-by-default, egress guard, per-conversation tools) and the **workspace trust zones** work (read-only harness state in the sandbox, per-run exchange directory, bounded tool results and reads) are delivered; see [`docs/ROADMAP.md`](https://github.com/jspv/sheath/blob/main/docs/ROADMAP.md) for residuals.
 

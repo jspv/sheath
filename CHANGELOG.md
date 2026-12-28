@@ -21,6 +21,65 @@ loop ends.
 
 ## Unreleased
 
+### Large results, incomplete runs and the session transcript
+See [Large results and handles](README.md#large-results-and-handles), [Incomplete runs and
+warnings](README.md#incomplete-runs-and-warnings) and [Session
+transcript](README.md#session-transcript) in the README.
+
+- **Breaking:** `sheath.spill.SpillLimitExceeded` is removed. A tool result over
+  `max_spill_bytes` raises nothing: the model gets an error that names the limit and asks for a
+  smaller page, and the host gets an entry in `Result.warnings`, a log warning and a status event.
+  Delete any import of the exception and read `Result.warnings` instead.
+- **Behavior change:** every workspace now gets a log of the run, `.sheath/transcript.jsonl`,
+  **on by default and with content**: tasks, tool arguments and results, and answers. It is kept
+  or deleted with the workspace. Known secrets are redacted on a best-effort basis only. Set
+  `SheathConfig(transcript="metadata")` to leave content out, or `"off"` for no file.
+- **Behavior change:** a run that stopped at the tool-loop limit, or ended with an empty answer,
+  now has a `Result.error` starting with `incomplete:` (before, `None`). `final_text` is still
+  returned. The CLI exits 1 for it, and the evals print `ERROR`, so their totals are not
+  comparable with older ones. The limit check is best effort and does not cover AG-UI turns or
+  sub-agents.
+- **Behavior change:** a tool result of any Python type becomes a handle when it is over
+  `spill_threshold_bytes`. Before, only DataFrames, text, bytes, dicts and lists did, and the
+  rest went into the conversation whole or cut short. Small results that were plain JSON, text or
+  bytes look the same as before; the other types now reach the model as JSON, with a note, not as
+  their `str()`. Large MCP data that is not an image, and content items made by a tool's own
+  result parser, are stored too.
+- **Behavior change:** `save(id, obj)` in `run_python` keeps the structure of more types, so
+  `load(id)` gives back a list for a tuple or set, a number for a number, and `None` for `None`
+  (before, their `str()`). Bytes are saved as base64 text (before, as text like `b'...'`). Text
+  keeps its line endings.
+- **Behavior change:** `emit()`, or a last expression, with a DataFrame gives row records, or a
+  handle when it is large (before, the text pandas prints, which leaves rows out).
+- **Behavior change:** `sandbox.max_output_bytes` defaults to 10,000 (was 8,192). Output longer
+  than that is also saved whole as a text handle, up to `max_spill_bytes`, so a script that prints
+  a lot now adds to `new_handles` and `Result.handles`.
+- **Behavior change:** previews of JSON and text handles are longer: up to 2,000 characters whole,
+  otherwise the first and last 1,000 (was the first 800). A summary is at most 4,000 characters,
+  so a wide frame's shows fewer columns, with the number left out in `schema_omitted`.
+- **Behavior change:** `read_file` and `read_document` refuse everything under `.sheath/`, by any
+  name. They also refuse a handle's file that changed after it was created, and `search` lists such a file with an `error` in place of its
+  matches. `publish_file` and `publish()` refuse sheath's own directories in another letter case
+  or through a hard link too.
+- **Behavior change:** the host opens a Parquet file that sandboxed code wrote only after a
+  separate process has read it safely, since a malformed one can crash the library that reads it.
+  `HandleStore.get()` of a dataframe takes longer, since the file is loaded twice, and raises a `ValueError` for a
+  file that crashes the reader, needs over 4 GiB of memory or takes too long. `inspect_handle`
+  reports such a file as an `error`.
+- **Behavior change:** `max_new_handles` counts the records a script's run tried to add, refused
+  ones included, and checking them stops after about 30 seconds.
+- **New:** `Result.warnings`, a list of problems the run survived. The CLI prints them to stderr.
+- **New:** `SheathConfig.transcript`, `[agent] transcript` in a profile, and `transcript_redact=`
+  on `Sheath(...)` and `Session.create`, a function applied to every recorded string.
+- **New:** a handle's `note` says how the stored value differs from what was returned. A
+  DataFrame that Parquet cannot hold (mixed types in a column, duplicate column names) is stored
+  as JSON with a note on rebuilding it (before, the call failed).
+- **Fix:** a script killed by a signal without writing to stderr, for example when out of memory,
+  now has an `error` that says so (before, `null`). The message on refused handle records names
+  the reasons.
+- **Fix:** a script that ended just after `load()` of a dataframe could hang until its time limit,
+  through a pyarrow bug. A direct `pd.read_parquet(path)` still can; see the README.
+
 ### Planning, todos, verification and instruction overrides
 - **New:** `Behaviors(plan, todos, verify)`, all off by default, on `Session.create_agent`,
   `Sheath(...)`, `aopen`, `asolve`, `solve` and `SubagentSpec`. `todos` gives the agent the
@@ -47,8 +106,9 @@ loop ends.
   servers, each built per conversation), `[instructions.override]`, `[tool_descriptions]`,
   `instructions/<fragment>.md` / `.append.md`, and sub-agent roles in `agents/<name>.toml`.
   `format = 1` is required; unknown keys are errors; every error names the file, the dotted key
-  and the fix; paths that leave the folder are refused unread; secrets are only
-  `{ env = "NAME" }`. Load-time notices flag the local sandbox, sandbox network access, internal
+  and the fix; paths that leave the folder are refused unread; secrets are written as
+  `{ env = "NAME" }`, which `[model] api_key` requires (an MCP server's `env` and `headers` also
+  accept literals). Load-time notices flag the local sandbox, sandbox network access, internal
   fetch hosts, every MCP server (a stdio one as a program running on the host, outside the
   sandbox), every Python tool reference outside the profile's own `tools/` package (host code
   the model can call), unset or literal-looking secrets (in MCP `env`, `headers` and stdio
