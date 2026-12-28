@@ -121,6 +121,8 @@ transcript](README.md#session-transcript) in the README.
 - **Fix:** with podman, `run_python` often failed when two containers started at once ("container
   uses ID mappings ... doesn't map GID"). The container is now set up before the script
   starts, and that step is tried up to 3 more times. The script itself is started once.
+- **Fix:** with podman, a script that ran past `timeout_s` was stopped 10 seconds late. It is now
+  killed at once.
 - **Fix:** `Sheath(...)` and profiles no longer wait for ever when `./.env` is a named pipe.
   Anything but a regular file is skipped, with a warning to use environment variables.
 - **Fix:** with pyarrow 27, storing a DataFrame with 50 or more lists inside each other failed. It

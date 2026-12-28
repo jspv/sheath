@@ -182,6 +182,14 @@ def test_a_container_podman_could_not_prepare_is_made_again(tmp_path, monkeypatc
     assert podman.names("start") == names[2:]
 
 
+def test_podman_kills_a_container_it_removes_at_once(tmp_path, monkeypatch):
+    # By default it first waits 10 s for the script to stop when asked.
+    podman = _Podman(monkeypatch)
+    _launch(tmp_path)
+    (create,) = [c for c in podman.calls if c[0] == "create"]
+    assert create[create.index("--stop-timeout") + 1] == "0"
+
+
 def test_a_container_that_cannot_be_prepared_is_given_up_on(tmp_path, monkeypatch):
     podman = _Podman(monkeypatch, ["init"] * 9)
     launched = _launch(tmp_path)

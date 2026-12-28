@@ -289,6 +289,7 @@ def test_layer_timeout_removes_named_container(tmp_path):
     name = pip_argv[pip_argv.index("--name") + 1]
     assert name.startswith("sheath-layer-")
     assert ["podman", "rm", "-f", name] in calls
+    assert pip_argv[pip_argv.index("--stop-timeout") + 1] == "0"    # killed at once
 
 
 @pytest.mark.parametrize("how", ["start fails", "no time left", "interrupted"])

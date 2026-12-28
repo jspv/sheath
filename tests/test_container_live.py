@@ -192,18 +192,22 @@ def test_publish_from_container(croot):
     assert res.published[0]["host"] == {"id": 1}
 
 
-def test_timed_out_container_is_not_left_running(croot):
+def test_timed_out_container_is_not_left_running(croot, monkeypatch):
     import subprocess
-
-    from sheath.container_runtime import image_tag
+    import time
 
     sb, _ = _container(croot, timeout_s=4)
+    assert sb.run_code("1 + 1\n").result == 2       # so that the image is there
+    names, remove = [], sb._remove_container
+    monkeypatch.setattr(sb, "_remove_container", lambda name: names.append(name) or remove(name))
+    start = time.monotonic()
     res = sb.run_code("import time\ntime.sleep(60)\n")
     assert res.killed_by == "timeout"
-    running = subprocess.run(
-        [_RUNTIME, "ps", "-q", "--filter", f"ancestor={image_tag(sb.config.preinstalled)}"],
-        capture_output=True, text=True).stdout.split()
-    assert running == [], "a timed-out sandbox container is still running"
+    assert time.monotonic() - start < 4 + 8         # killed at once, not asked to stop first
+    (name,) = names                                 # others may be running containers too
+    left = subprocess.run([_RUNTIME, "ps", "-a", "--format", "{{.Names}}"], check=True,
+                          capture_output=True, text=True).stdout.split()
+    assert name not in left, "a timed-out sandbox container is still there"
 
 
 # --- trust zones: the reproduced escapes, against a real container ---

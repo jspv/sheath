@@ -243,7 +243,7 @@ def ensure_layer(runtime: str, config: SandboxConfig, base: Path | None = None,
     # so the host-owned /layer bind mount is unwritable to the hardening --user. keep-id maps the
     # host uid through so --user owns the mount. (podman-only; docker rootless rejects it.)
     if runtime == "podman":
-        cmd += ["--userns=keep-id"]
+        cmd += ["--userns=keep-id", "--stop-timeout", "0"]     # 0: "rm -f" kills it at once
     cmd += ["--user", f"{os.getuid()}:{os.getgid()}",
             "-v", f"{target}:/layer:rw", tag,
             "pip", "install", "--no-cache-dir", "--target", "/layer", *config.pip_packages]

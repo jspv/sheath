@@ -78,8 +78,9 @@ class ContainerSandbox(_OrchestratedSandbox):
         # hardening --user below. keep-id maps the host uid straight through, so ownership of the
         # mounted workspace lines up with the --user we run as. (podman-only flag; docker rootless
         # uses a different model and rejects it.)
+        # Podman's "rm -f" otherwise gives a script 10 s more to stop; docker's kills at once.
         if self._runtime == "podman":
-            argv += ["--userns=keep-id"]
+            argv += ["--userns=keep-id", "--stop-timeout", "0"]
         argv += [
             "--user", f"{os.getuid()}:{os.getgid()}",
             "-v", f"{ctx.root}:/workspace:rw",
