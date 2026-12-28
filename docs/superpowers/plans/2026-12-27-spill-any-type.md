@@ -45,6 +45,7 @@
 - **A write failure never fails a run.** It adds one `Result.warnings` entry and stops the log.
 
 **Findings that changed the outline**
+- **The host never opens a sandbox-written Parquet file in its own process.** Malformed files can crash the Parquet library, and with it the host; review found four separate ways. A helper process (`sheath/parquet_worker.py`) opens them with a time and memory limit, and the host treats its answer as untrusted.
 - MCP error text is not trimmed. The framework already replaces it with `Error: Function failed.` unless the host sets `include_detailed_errors`; that opt-in stays outside this plan's guarantee.
 - The tool-loop limit can be inferred without private APIs. After 40 round-trips or 3 errors in a row, the framework makes one last model request with `tool_choice="none"`. Confirmed for both limits on `agent-framework-core` 1.29.0.
 - **That signal is inferred, not a documented contract, so detection is best effort and prefers a miss to a false alarm.** With provider-stored conversations, the framework also sends `tool_choice="none"` to deliver leftover tool results after a run has already ended. So detection is off when `AgentSession.service_session_id` is set. Sheath sends `store=False` by default, so this affects only hosts that opt in to storage.
@@ -204,7 +205,8 @@ def test_no_large_result_reaches_context(tmp_path, make):   # generator, unknown
 ### Task 4: `save()` and `emit()` in the sandbox
 
 **Files:**
-- Modify: `sheath/runtime/sheath_sandbox.py`, `sheath/sandbox.py` (pass `note` to `adopt_file`)
+- Create: `sheath/parquet_worker.py`
+- Modify: `sheath/runtime/sheath_sandbox.py`, `sheath/sandbox.py` (pass `note` to `adopt_file`), `sheath/handles.py`, `sheath/tools/inspect.py`
 - Test: `tests/test_sandbox.py`, `tests/test_container_live.py`
 
 **Interfaces:**
