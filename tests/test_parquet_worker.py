@@ -103,6 +103,23 @@ def _expanding(path, n):
                    path)
 
 
+def _repeated_text(path):
+    # One stored value of 1 MB stands for 8000 rows: 8 GB of text.
+    text = pa.DictionaryArray.from_arrays(pa.repeat(pa.scalar(0, pa.int32()), 8_000),
+                                          pa.array(["x" * 1_000_000]))
+    pq.write_table(pa.table({"s": text}), path, store_schema=False)
+
+
+def _repeated_numbers(path):
+    # One-byte numbers, but a null makes pandas use eight bytes for each: 5.6 GB.
+    column = pa.concat_arrays([pa.nulls(1, pa.int8()), pa.repeat(pa.scalar(1, pa.int8()),
+                                                                 7_000_000)])
+    with pq.ParquetWriter(path, pa.schema([("n", pa.int8())])) as writer:
+        for _ in range(100):
+            writer.write_table(pa.table({"n": column}))
+
+
+_written: dict[str, bytes] = {}  # some take seconds to make
 _ALL = {"adopt", "reopen", "inspect", "stats", "get"}
 # name: (writer, the uses that must be refused; the others may work or be refused)
 _HOSTILE = {
@@ -117,6 +134,8 @@ _HOSTILE = {
     "wrong-type": (_wrong_type, {"stats"}),
     "expanding": (lambda p: _expanding(p, 10_000_000), {"get"}),
     "expanding-more": (lambda p: _expanding(p, 100_000_000), {"get"}),
+    "repeated-text": (_repeated_text, {"get"}),
+    "repeated-numbers": (_repeated_numbers, {"get"}),
     "endless-structs": (lambda p: p.write_bytes(_parquet(b"\x1c" * 100_000)), _ALL),
     "missing-items": (lambda p: p.write_bytes(_parquet(b"\x19\xfc" + _varint(2**40))), _ALL),
     "empty": (lambda p: p.write_bytes(b""), _ALL),
@@ -178,7 +197,10 @@ def _run(tmp_path, code, *args, timeout=60, **kwargs):
 @pytest.mark.parametrize("name", _HOSTILE)
 def test_hostile_file_never_harms_the_host(tmp_path, name, use):
     write, must_refuse = _HOSTILE[name]
-    write(tmp_path / "p")
+    if name not in _written:
+        write(tmp_path / "p")
+        _written[name] = (tmp_path / "p").read_bytes()
+    (tmp_path / "p").write_bytes(_written[name])
     pq.write_table(pa.table({"a": [1, 2]}), tmp_path / "ok")
     out = json.loads(_run(tmp_path, _USE, use))
     assert out["refused"] or use not in must_refuse, out
@@ -297,6 +319,126 @@ def test_two_hundred_handles_take_only_seconds(tmp_path):
     assert len(res.new_handles) == 200 and res.error is None
     assert time.monotonic() - start < 10
     session.store.close()
+
+
+# --- loading a whole file ---------------------------------------------------------------------
+
+def test_large_frame_round_trips(tmp_path):
+    # 400 MB of numbers in memory, and what pandas needs to load them is more than the worker
+    # may use. In a process of its own, so that the memory is given back.
+    out = _run(tmp_path, """
+        import numpy as np, pandas as pd
+        from sheath.handles import HandleStore
+        store = HandleStore(".")
+        df = pd.DataFrame(np.arange(50_000_000.0).reshape(-1, 10)).rename(columns=str)
+        assert df.memory_usage().sum() >= 400_000_000
+        h = store.put(df, source="s")
+        assert h.kind == "dataframe"
+        print(store.get(h.id).equals(df))
+    """)
+    assert out == "True\n"
+
+
+@pytest.mark.parametrize("frame", [
+    pd.DataFrame({f"c{i}": range(5000) for i in range(400)}),                       # wide
+    pd.DataFrame({"a": [1, None] * 5000, "b": [True, None] * 5000, "c": [b"x"] * 10_000}),
+    pd.DataFrame({"l": [[1, 2]] * 3000, "d": [{"k": [1], "m": {"n": "x"}}] * 3000}),
+    pd.DataFrame({"a.b": [1], "a": [{"b": 2}]}),                          # the same path twice
+    pd.DataFrame({"a": [1, 2]}, index=pd.MultiIndex.from_tuples([(1, "x"), (2, "y")])),
+    pd.DataFrame(index=range(3)), pd.DataFrame({"a": []}), pd.DataFrame(),
+    pd.DataFrame({"c": pd.Categorical(["x", "y"] * 50_000)}),
+], ids=["wide", "nulls", "nested", "paths", "index", "no-columns", "no-rows", "nothing",
+        "categories"])
+def test_ordinary_frames_pass_the_check(tmp_path, worker, frame):
+    frame.to_parquet(tmp_path / "p")
+    worker.check(tmp_path / "p")
+
+
+@pytest.mark.parametrize("column, size", [
+    (range(100_000), 800_000),
+    (pa.array([1] * 100_000, pa.int8()), 100_000),
+    (pa.array([1] * 99_999 + [None], pa.int8()), 800_000),                    # as float64
+    (pd.array([1] * 99_999 + [None], "Int8"), 200_000),                       # with a mask
+    ([True] * 100_000, 100_000),
+    ([None] * 100_000, 800_000),
+    (pd.Categorical(["x" * 1000, "y"] * 50_000), 100_000),
+])
+def test_loaded_size_is_what_pandas_needs(tmp_path, monkeypatch, column, size):
+    # Within a factor of two, for a file read in several batches.
+    if isinstance(column, pa.Array):
+        table = pa.table({"a": column})
+    else:
+        table = pa.Table.from_pandas(pd.DataFrame({"a": column}))
+    pq.write_table(table, tmp_path / "p", row_group_size=30_000)
+    monkeypatch.setattr(parquet_worker, "MAX_LOADED_BYTES", size * 2)
+    parquet_worker._check_load(tmp_path / "p")
+    monkeypatch.setattr(parquet_worker, "MAX_LOADED_BYTES", size // 2)
+    with pytest.raises(ValueError, match="more than .* MiB"):
+        parquet_worker._check_load(tmp_path / "p")
+
+
+@pytest.mark.parametrize("cell", [{"k": 1}, ["some text"], [{"k": [1, 2]}], [1, 2, 3]],
+                         ids=["dict", "texts", "dicts", "numbers"])
+def test_nested_values_count_as_python_objects(tmp_path, monkeypatch, cell):
+    pd.DataFrame({"a": [cell] * 50_000}).to_parquet(tmp_path / "p")
+    parquet_worker._check_load(tmp_path / "p")
+    monkeypatch.setattr(parquet_worker, "MAX_OBJECT_BYTES", 50_000 * 100)
+    with pytest.raises(ValueError, match="Python objects"):
+        parquet_worker._check_load(tmp_path / "p")
+
+
+def test_only_a_whole_read_may_take_a_minute(tmp_path, ok, worker, monkeypatch):
+    seconds = []
+    receive = parquet_worker._receive
+
+    def spy(proc, limit):
+        seconds.append(limit)
+        return receive(proc, limit)
+
+    monkeypatch.setattr(parquet_worker, "_receive", spy)
+    worker.describe(ok)
+    worker.inspect(ok, 1, True)
+    worker.check(ok)
+    assert seconds[1:] == [10, 10, 60]                               # the first is the start
+
+
+def test_get_of_a_frame_that_is_too_large_suggests_run_python(tmp_path):
+    _expanding(tmp_path / "p", 10_000_000)
+    store = HandleStore(tmp_path / "r")
+    store.adopt_file(id="x", kind="dataframe", src=tmp_path / "p", source="s")
+    with pytest.raises(ParquetRefusedError, match="'x'.*Python objects.*run_python"):
+        store.get("x")
+    store.close()
+
+
+# --- opening a store again --------------------------------------------------------------------
+
+def test_reopening_has_a_time_budget(tmp_path, monkeypatch, caplog):
+    from sheath import handles
+
+    store = HandleStore(tmp_path)
+    for i in range(5):
+        store.put(pd.DataFrame({"a": [i]}), source="s")
+    text = store.put("hello", source="s")
+    clock = [0.0]
+    describe = ParquetWorker.describe
+
+    def slow(self, path):
+        clock[0] += 12
+        return describe(self, path)
+
+    with monkeypatch.context() as m:
+        m.setattr(handles.time, "monotonic", lambda: clock[0])
+        m.setattr(ParquetWorker, "describe", slow)
+        again = HandleStore(tmp_path)
+    assert list(again.manifest()) == ["h1", "h2", "h3", text.id]      # 12, 24, 36 s, then no more
+    (record,) = caplog.records
+    assert "2 dataframe handle(s)" in record.message and "30 s" in record.message
+    with pytest.raises(KeyError):
+        again.get("h4")
+    assert again.put("more", source="s").id == "h7"
+    later = HandleStore(tmp_path)
+    assert len(later.manifest()) == 7 and later.get("h5")["a"].tolist() == [4]
 
 
 # --- the process ------------------------------------------------------------------------------

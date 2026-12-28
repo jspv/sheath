@@ -11,6 +11,7 @@ import re
 import stat
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -41,6 +42,7 @@ _SUMMARY_STRING_CHARS = 500  # serialized; source and note are cut first in a lo
 _TRIMMABLE = ("source", "note", "description", "content_type", "path", "input_id")
 _MAX_SOURCE_CHARS = 200
 _DIGEST_BYTES = 64 * 1024
+_MAX_RELOAD_S = 30.0  # describing the dataframes of a reopened store, plus the last of them
 _MAX_LEGACY_MANIFEST_BYTES = 8 * 1024 * 1024   # migration reads the old, sandbox-writable file
 # Uploaded-input previews: raw first lines, for text-like extensions only. Never parsed.
 _TEXT_PREVIEW_EXTS = {".csv", ".tsv", ".txt", ".json", ".md"}
@@ -781,21 +783,33 @@ class HandleStore:
             migrating = records is not None
         if records is None:
             return
-        unavailable: ParquetWorkerUnavailableError | None = None
+        # The files of these may be fine, so their records are kept for the next time.
+        later: dict[str, Any] = {}
+        problem = None
+        spent = 0.0
         for hid, record in records.items():
+            is_frame = isinstance(record, dict) and record.get("kind") == "dataframe"
+            if is_frame and problem is None and spent > _MAX_RELOAD_S:
+                problem = f"reading the others took more than {_MAX_RELOAD_S:g} s"
+            if is_frame and problem is not None:
+                later[hid] = record
+                continue
+            started = time.monotonic()
             try:
-                if unavailable and isinstance(record, dict) and record.get("kind") == "dataframe":
-                    raise unavailable
                 self._register_record(record)
             except ParquetWorkerUnavailableError as e:
-                # The files may be fine, so keep their records for the next time.
-                if unavailable is None:
-                    _log.warning("dataframe handles are not available in this session: %s", e)
-                unavailable = e
-                self._unread[hid] = record
-                self._advance_counter(hid)
+                problem = str(e)
+                later[hid] = record
             except Exception:  # noqa: BLE001 - a describer may raise anything on a corrupt file
                 continue
+            finally:
+                spent += time.monotonic() - started if is_frame else 0
+        if later:
+            self._unread = later
+            for hid in later:
+                self._advance_counter(hid)
+            _log.warning("%d dataframe handle(s) are not available in this session (%s); they "
+                         "stay in the manifest", len(later), problem)
         if migrating:
             self._save_manifest()
             self._legacy_manifest_file.unlink(missing_ok=True)
@@ -816,16 +830,17 @@ class HandleStore:
         return path
 
     def get(self, handle_id: str) -> Any:
-        """The stored value. A dataframe is first read whole by a separate process with limits
-        on time and memory, and ``ParquetRefusedError`` (a ``ValueError``) is raised if that
-        fails: sandboxed code may have written the file."""
+        """The stored value. A dataframe is first read by a separate process, since sandboxed
+        code may have written the file. ``ParquetRefusedError`` (a ``ValueError``) is raised if
+        that fails, or if the frame would take more than 4 GiB (1 GiB of Python objects)."""
         path = self.verify(handle_id)
         handle = self._handles[handle_id]
         if handle.kind == "dataframe":
             try:
                 self._parquet.check(path)
             except ParquetRefusedError as e:
-                raise type(e)(f"cannot read handle {handle_id!r}: {e}") from None
+                raise type(e)(f"cannot read handle {handle_id!r}: {e}; "
+                              "use run_python to work with it") from None
             return parquet_worker.load(path)
         if handle.kind == "json":
             return json.loads(path.read_text(encoding="utf-8"))

@@ -31,7 +31,12 @@ from pathlib import Path
 from typing import Any
 
 MAX_SECONDS = 10.0
+MAX_LOAD_SECONDS = 60.0     # to read a whole file before the host loads it
 MAX_MEMORY_BYTES = 1024 * 1024 * 1024
+# What a frame may take in the host's memory, and how much of that may be Python objects (lists,
+# dicts, dates, ...), of which a tiny file can hold very many.
+MAX_LOADED_BYTES = 4 * 1024 * 1024 * 1024
+MAX_OBJECT_BYTES = 1024 * 1024 * 1024
 MAX_ROWS = 100
 PREVIEW_ROWS = 5
 PREVIEW_CHARS = 800
@@ -46,6 +51,13 @@ MAX_GROUP_BYTES = 16 * 1024 * 1024
 # many turned into Python objects, which take far more memory.
 MAX_DECODED_ITEMS = 16_000_000
 MAX_SHOWN_ITEMS = 1_000_000
+
+# While a whole file is read: columns are read together up to this many of them and this many
+# bytes of their pages, and rows up to this many bytes at a time, as far as the footer tells.
+_SCAN_COLUMNS = 4000  # an open column takes about 70 KB
+_PAGE_BYTES = 64 * 1024 * 1024
+_BATCH_BYTES = 32 * 1024 * 1024
+_BATCH_ROWS = 65536
 
 _START_SECONDS = 30.0       # importing pandas and pyarrow, on a slow disk
 _IDLE_SECONDS = 30.0        # an unused process is stopped after this
@@ -206,8 +218,176 @@ def _footer_stats(pf: Any) -> dict[str, dict[str, Any]]:
     return out
 
 
+class _LoadedSize:
+    """Adds up what a frame will take in memory, from batches of its columns."""
+
+    def __init__(self, dtypes: dict[str, Any]) -> None:
+        self.dtypes = dtypes
+        self.data = self.objects = 0
+        self.columns: dict[int, list] = {}  # [rows, has nulls, bytes, counted, last dictionary]
+
+    def add(self, index: int, name: str, array: Any) -> None:
+        import numpy as np
+        import pyarrow as pa
+
+        while isinstance(array, pa.ExtensionArray):
+            array = array.storage
+        kind = array.type
+        column = self.columns.setdefault(index, [0, False, 0, 0, None])
+        column[0] += len(array)
+        column[1] |= array.null_count > 0
+        if isinstance(array, pa.DictionaryArray):
+            column[2] += array.indices.nbytes
+            places = [b and b.address for b in array.dictionary.buffers()]
+            if column[4] is None or places != column[4][0]:  # not the last batch's again
+                column[2] += array.dictionary.nbytes
+                column[4] = (places, array.dictionary)       # kept, so no other can move there
+        elif _becomes_objects(kind):
+            self.objects += _object_bytes(array)
+        else:
+            column[2] += array.nbytes
+        rows, nulls, size, counted, _ = column
+        if pa.types.is_null(kind):
+            size = 8 * rows
+        elif nulls and (pa.types.is_integer(kind) or pa.types.is_boolean(kind)):
+            # Eight bytes each in a NumPy column, else one more for pandas' own mask.
+            numpy = isinstance(self.dtypes.get(name, np.dtype("O")), np.dtype)
+            size = 8 * rows if numpy else size + rows
+        elif pa.types.is_boolean(kind):
+            size = rows
+        self.data += size - counted
+        column[3] = size
+        if self.objects > MAX_OBJECT_BYTES:
+            raise ValueError(f"it holds more than {MAX_OBJECT_BYTES >> 20} MiB of lists, dicts "
+                             "or other Python objects")
+        if self.data + self.objects > MAX_LOADED_BYTES:
+            raise ValueError(f"it holds more than {MAX_LOADED_BYTES >> 20} MiB of data")
+
+
+def _becomes_objects(kind: Any) -> bool:
+    """Whether pandas keeps a column of this Arrow type as Python objects."""
+    import pyarrow as pa
+
+    t = pa.types
+    if t.is_string(kind) or t.is_large_string(kind):
+        return pa.table({"s": pa.array([], kind)}).to_pandas()["s"].dtype == object
+    return (t.is_nested(kind) or t.is_date(kind) or t.is_time(kind) or t.is_decimal(kind)
+            or t.is_binary(kind) or t.is_large_binary(kind) or t.is_fixed_size_binary(kind))
+
+
+def _object_bytes(array: Any) -> int:
+    """About how much memory the values take as Python objects."""
+    import pyarrow as pa
+
+    if isinstance(array, pa.ExtensionArray):
+        return _object_bytes(array.storage)
+    if isinstance(array, pa.DictionaryArray):
+        return 8 * len(array) + _object_bytes(array.dictionary)
+    if isinstance(array, pa.MapArray):   # a list of tuples
+        return 200 * len(array) + _object_bytes(array.keys) + _object_bytes(array.items)
+    if pa.types.is_struct(array.type):   # a dict
+        return 200 * len(array) + sum(map(_object_bytes, array.flatten()))
+    if pa.types.is_nested(array.type) and hasattr(array, "flatten"):   # a NumPy array
+        items = array.flatten()
+        plain = pa.types.is_primitive(items.type) and not items.null_count
+        return 120 * len(array) + (items.nbytes if plain else _object_bytes(items))
+    return 64 * len(array) + array.nbytes
+
+
+def _leaves(kind: Any) -> int:
+    """How many Parquet columns hold an Arrow column of this type."""
+    import pyarrow as pa
+
+    if isinstance(kind, pa.BaseExtensionType):
+        return _leaves(kind.storage_type)
+    if not pa.types.is_nested(kind):
+        return 1
+    return sum(_leaves(kind.field(i).type) for i in range(kind.num_fields))
+
+
+def _read_plan(pf: Any) -> list[tuple[list[int], int]]:
+    """Which columns to read together, and how many rows at a time, so that a wide or long
+    ordinary file needs little memory at once. Goes by the largest row group."""
+    fields = list(pf.schema_arrow)
+    md = pf.metadata
+    groups = [md.row_group(i) for i in range(md.num_row_groups)]
+    if not groups or not fields:
+        return []
+    group = max(groups, key=lambda g: g.total_byte_size)
+    leaves = [_leaves(f.type) for f in fields]
+    names = {f.name for f in fields}
+    # A column is asked for by its path, in which "." separates a struct from its fields.
+    separable = (sum(leaves) == group.num_columns and len(names) == len(fields)
+                 and not any("." in name for name in names))
+    plan: list[tuple[list[int], int]] = []
+    together: list[int] = []
+    pages = values = first = 0
+
+    def finish() -> None:
+        per_row = max(1, (pages + 8 * values) // max(1, group.num_rows))
+        plan.append((together, max(1, min(_BATCH_ROWS, _BATCH_BYTES // per_row))))
+
+    for i, count in enumerate(leaves):
+        chunks = [group.column(j) for j in range(first, min(first + count, group.num_columns))]
+        first += count
+        size = sum(max(0, c.total_uncompressed_size) for c in chunks)
+        if separable and together and (pages + size > _PAGE_BYTES
+                                       or len(together) == _SCAN_COLUMNS):
+            finish()
+            together, pages, values = [], 0, 0
+        together.append(i)
+        pages += size
+        values += sum(max(0, c.num_values) for c in chunks)
+    finish()
+    return plan
+
+
+def _first(array: Any) -> Any:
+    """The first few values, without keeping the rest of them in memory."""
+    import pyarrow as pa
+
+    return pa.concat_arrays([array.slice(0, PREVIEW_ROWS), array.slice(0, 0)])
+
+
+def _check_load(path: Path | str) -> None:
+    """Do what ``load()`` does, but with little memory: decode every value, a batch at a time,
+    and turn only the first rows into a DataFrame. Raises ``ValueError`` if the whole frame
+    would take too much."""
+    import pyarrow as pa
+    import pyarrow.dataset as ds
+    import pyarrow.parquet as pq
+
+    pf = pq.ParquetFile(path)
+    schema = pf.schema_arrow
+    empty = schema.empty_table()
+    size = _LoadedSize({str(c): t for c, t in empty.to_pandas().dtypes.items()})
+    plan = _read_plan(pf)
+    del pf  # its copy of the footer is large for a wide file
+    head: dict[int, Any] = {}
+    # pandas reads through a dataset, which looks at parts of a file that ParquetFile doesn't.
+    # These options change how much is read ahead, not what is decoded.
+    options = ds.ParquetFragmentScanOptions(use_buffered_stream=True, buffer_size=1024 * 1024,
+                                            pre_buffer=False)
+    dataset = ds.dataset(path, format=ds.ParquetFileFormat())
+    for columns, rows in plan:
+        names = [schema.field(i).name for i in columns] if len(plan) > 1 else None
+        scanner = dataset.scanner(columns=names, batch_size=rows, batch_readahead=0,
+                                  fragment_readahead=0, fragment_scan_options=options)
+        for batch in scanner.to_batches():
+            if batch.num_columns != len(columns):
+                raise ValueError("its columns do not match its schema")
+            for i, array in zip(columns, batch.columns):
+                size.add(i, schema.field(i).name, array)
+            if columns[0] not in head:
+                head |= zip(columns, map(_first, batch.columns))
+    scanner = batch = None
+    table = pa.table([head[i] for i in range(len(schema))], schema=schema) if head else empty
+    table.to_pandas()
+    json.loads((schema.metadata or {}).get(b"PANDAS_ATTRS", b"{}"))  # pandas does this too
+
+
 def load(path: Path | str) -> Any:
-    """The whole file as a DataFrame. The host does this only once a worker has survived it."""
+    """The whole file as a DataFrame. The host does this only once a worker has read it."""
     import pandas as pd
 
     return pd.read_parquet(path)
@@ -221,7 +401,7 @@ def _answer(request: dict[str, Any]) -> dict[str, Any]:
         return describe(path)
     if request["op"] == "inspect":
         return _inspect(path, request["rows"], request["stats"])
-    load(path)
+    _check_load(path)
     return {}
 
 
@@ -230,7 +410,9 @@ def _limit_resources() -> None:
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     try:
         used = int(Path("/proc/self/statm").read_text().split()[0]) * resource.getpagesize()
-        limit = used + MAX_MEMORY_BYTES
+        # Twice the real limit, which the parent watches: this one also counts memory that is
+        # reserved but not used, and pyarrow aborts when it runs out.
+        limit = used + 2 * MAX_MEMORY_BYTES
         resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
     except (OSError, ValueError):
         pass  # macOS: the parent watches the memory instead
@@ -249,6 +431,7 @@ def _serve() -> None:
     try:
         import pandas  # noqa: F401
         import pyarrow
+        import pyarrow.dataset  # noqa: F401
         import pyarrow.parquet  # noqa: F401
     except Exception as e:  # noqa: BLE001 - a broken install can raise anything
         reply(json.dumps({"error": f"{type(e).__name__}: {e}"[:_MAX_REASON_CHARS]}))
@@ -260,7 +443,7 @@ def _serve() -> None:
         for line in sys.stdin:
             request = json.loads(line)
             # If the parent is gone it can't stop this process, so the kernel does.
-            signal.alarm(int(MAX_SECONDS) + 5)
+            signal.alarm(int(request["seconds"]) + 5)
             try:
                 message = json.dumps(_answer(request) | {"id": request["id"]})
             except MemoryError:
@@ -365,8 +548,8 @@ class ParquetWorker:
         return out
 
     def check(self, path: Path) -> None:
-        """Read the whole file, as ``load()`` is about to."""
-        self._ask({"op": "load", "path": str(path)})
+        """Read the whole file, as ``load()`` is about to, and see that it is not too large."""
+        self._ask({"op": "load", "path": str(path)}, MAX_LOAD_SECONDS)
 
     def close(self) -> None:
         self._closes += 1  # so that the request is not tried again
@@ -381,7 +564,8 @@ class ParquetWorker:
             self._idle = None
         _reap(self._running, self._owner)
 
-    def _ask(self, request: dict[str, Any]) -> dict[str, Any]:
+    def _ask(self, request: dict[str, Any], seconds: float | None = None) -> dict[str, Any]:
+        seconds = MAX_SECONDS if seconds is None else seconds
         with self._lock:
             if self._idle is not None:
                 self._idle.cancel()
@@ -395,7 +579,7 @@ class ParquetWorker:
                 reused = bool(self._running)
                 proc = self._process()
                 try:
-                    reply = _exchange(proc, request)
+                    reply = _exchange(proc, request, seconds)
                     break
                 except (_Broken, OSError) as e:
                     self._stop()
@@ -456,10 +640,12 @@ def _stop_idle(ref: weakref.ref, proc: subprocess.Popen) -> None:
             worker._lock.release()
 
 
-def _exchange(proc: subprocess.Popen, request: dict[str, Any]) -> dict[str, Any]:
+def _exchange(proc: subprocess.Popen, request: dict[str, Any],
+              seconds: float) -> dict[str, Any]:
     token = secrets.token_hex(8)  # so that no reply can be prepared for a later request
-    proc.stdin.write((json.dumps(request | {"id": token}) + "\n").encode())
-    reply = _receive(proc, MAX_SECONDS)
+    line = json.dumps(request | {"id": token, "seconds": seconds}) + "\n"
+    proc.stdin.write(line.encode())
+    reply = _receive(proc, seconds)
     if reply.get("id") != token:
         raise _Broken("the Parquet reader gave a malformed answer")
     if reply.get("error") == "memory":
