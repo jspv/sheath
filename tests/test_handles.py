@@ -1,7 +1,10 @@
+import json
+
 import pandas as pd
 import pytest
 
-from sheath.handles import HandleStore
+from sheath.handles import HandleStore, HandleTamperedError
+from sheath.runtime._normalize import Normalized, TooLarge, Unconvertible, normalize
 
 
 def test_put_and_get_json_roundtrip(tmp_path):
@@ -205,11 +208,11 @@ def test_describe_text_and_json_bound_the_preview(tmp_path):
     store = HandleStore(tmp_path / "r")
     text_path = store.root / "handles" / "x.txt"
     text_path.write_text("z" * 10_000, encoding="utf-8")
-    assert len(store._describe_textual(text_path)["preview"]) == 800
+    assert len(store._describe_textual(text_path)["preview"]) < 2100
 
     json_path = store.root / "handles" / "x.json"
     json_path.write_text('["' + "z" * 10_000 + '"]', encoding="utf-8")
-    assert len(store._describe_textual(json_path)["preview"]) == 800
+    assert len(store._describe_textual(json_path)["preview"]) < 2100
 
 
 def _write_parquet(store, rel="handles/h9.parquet", rows=3):
@@ -289,7 +292,7 @@ def test_adopt_bounds_preview_of_huge_file(tmp_path):
     p = store.root / "handles" / "big.txt"
     p.write_text("z" * 5_000_000, encoding="utf-8")
     handle = store.adopt(id="h9", kind="text", path="handles/big.txt", source="run_python")
-    assert len(handle.preview) == 800          # context cannot be flooded
+    assert len(handle.preview) < 2100          # context cannot be flooded
     assert handle.bytes == 5_000_000
 
 
@@ -351,8 +354,8 @@ def test_describe_textual_does_not_read_the_whole_file(tmp_path, monkeypatch):
     monkeypatch.setattr(PathlibPath, "open", spy)
     described = store._describe_textual(path)
 
-    assert reads == [800]              # a bounded read, never read() or read(-1)
-    assert len(described["preview"]) == 800
+    assert reads == [2001, 4000]       # bounded reads, never read() or read(-1)
+    assert len(described["preview"]) < 2100
     assert described["bytes"] == 5_000_000
 
 
@@ -492,7 +495,7 @@ def test_digest_is_not_shown_to_the_model(tmp_path):
 
 
 def test_dataframe_preview_caption_counts_the_rows_actually_shown(tmp_path):
-    """The preview is the first record batch (up to _PREVIEW_ROWS rows, spanning row groups).
+    """The preview is the first record batch (up to PREVIEW_ROWS rows, spanning row groups).
     The caption must describe the preview that is there, not a fixed number."""
     store = HandleStore(tmp_path / "r")
     path = store.root / "handles" / "tiny_groups.parquet"
@@ -845,12 +848,12 @@ def test_verify_returns_the_path_and_checks_the_digest(tmp_path):
 def test_oversized_first_row_group_is_never_decoded(tmp_path, monkeypatch):
     import pandas as pd
     import pyarrow.parquet as pq
-    import sheath.handles as handles_mod
+    from sheath import parquet_worker
 
     def boom(self, *a, **k):
         raise AssertionError("iter_batches must not run on an oversized first row group")
 
-    monkeypatch.setattr(handles_mod, "_MAX_PREVIEW_GROUP_BYTES", 100)
+    monkeypatch.setattr(parquet_worker, "MAX_GROUP_BYTES", 100)
     monkeypatch.setattr(pq.ParquetFile, "iter_batches", boom)   # before put: put describes too
     store = HandleStore(tmp_path)
     handle = store.put(pd.DataFrame({"a": range(1000), "b": ["x" * 50] * 1000}), source="t")
@@ -866,24 +869,6 @@ def test_first_row_group_under_the_limit_still_previews(tmp_path):
     handle = store.put(pd.DataFrame({"a": range(50)}), source="t")
     assert "preview omitted" not in handle.preview
     assert handle.preview.startswith("a\n0\n1\n2\n3\n4\n")
-
-
-def test_first_group_too_large_helper(tmp_path):
-    import pandas as pd
-    import pyarrow.parquet as pq
-    from sheath.handles import first_group_too_large
-    path = tmp_path / "f.parquet"
-    pd.DataFrame({"a": range(10)}).to_parquet(path)
-    pf = pq.ParquetFile(path)
-    assert first_group_too_large(pf) is None
-    size = pf.metadata.row_group(0).total_byte_size
-    import sheath.handles as m
-    old = m._MAX_PREVIEW_GROUP_BYTES
-    m._MAX_PREVIEW_GROUP_BYTES = size - 1
-    try:
-        assert first_group_too_large(pf) == size
-    finally:
-        m._MAX_PREVIEW_GROUP_BYTES = old
 
 
 def test_legacy_manifest_read_is_capped(tmp_path, monkeypatch):
@@ -907,3 +892,643 @@ def test_legacy_manifest_read_is_capped(tmp_path, monkeypatch):
     store = HandleStore(tmp_path)
     assert "h1" not in store.manifest()          # oversized legacy manifest is not read
     assert "_manifest.json" not in reads          # and never slurped unbounded
+
+
+# --- head-and-tail previews, notes, summary cap, put_normalized ---------------------------
+
+
+def _size(summary):
+    return len(json.dumps(summary))
+
+
+def _wide_frame(n_cols=200):
+    return pd.DataFrame({f"{i:03d}{'c' * 125}": [1] for i in range(n_cols)})
+
+
+def _mixed_frame():
+    return pd.DataFrame({"a": [1, "two"]})
+
+
+def _stored_files(store):
+    return sorted(p.name for p in store.dir.iterdir())
+
+
+def _omitted(preview):
+    head, rest = preview.split("\n… ", 1)
+    count, tail = rest.split(" bytes omitted; full content in ", 1)
+    return head, int(count), tail.split(" …\n", 1)[1]
+
+
+def test_text_preview_whole_at_2000(tmp_path):
+    text = "abcde" * 400
+    assert HandleStore(tmp_path).put(text, source="t").preview == text
+
+
+def test_text_preview_head_and_tail(tmp_path):
+    h = HandleStore(tmp_path).put("A" * 1000 + "B" * 5000 + "C" * 1000, source="t")
+    assert h.preview == (
+        "A" * 1000 + "\n… 5000 bytes omitted; full content in h1 …\n" + "C" * 1000
+    )
+
+
+@pytest.mark.parametrize("text", [
+    "é" * 10_000,
+    "a" + "é" * 10_000,           # the tail window starts inside a character
+    "😀" * 3000 + "a",
+    "x\r\n" * 3000,               # newlines are not translated, so bytes still add up
+])
+def test_preview_tail_multibyte(tmp_path, text):
+    store = HandleStore(tmp_path)
+    h = store.put(text, source="t")
+    head, omitted, tail = _omitted(h.preview)
+    assert "�" not in h.preview
+    assert head == text[:1000]
+    assert text.endswith(tail) and len(tail) >= 999
+    assert omitted == h.bytes - len(head.encode()) - len(tail.encode())
+
+
+def test_wide_frame_summary_is_capped(tmp_path):
+    summary = HandleStore(tmp_path).put(_wide_frame(), source="t").summary()
+    assert _size(summary) <= 4000
+    assert summary["n_cols"] == 200 and summary["n_rows"] == 1
+    assert summary["schema"]
+    assert summary["schema_omitted"] == 200 - len(summary["schema"])
+
+
+def test_summary_counts_columns_the_describer_left_out(tmp_path):
+    h = HandleStore(tmp_path).put(pd.DataFrame({f"c{i}": [1] for i in range(300)}),
+                                  source="t")
+    summary = h.summary(20_000)
+    assert len(summary["schema"]) == 200 and summary["schema_omitted"] == 100
+
+
+def test_small_summary_keeps_its_shape(tmp_path):
+    summary = HandleStore(tmp_path).put(pd.DataFrame({"a": [1]}), source="t").summary()
+    assert set(summary) == {"id", "kind", "path", "source", "bytes", "preview", "schema",
+                            "n_rows", "n_cols"}
+
+
+@pytest.mark.parametrize("char", ["漢", "😀"])
+def test_cjk_summary_is_capped(tmp_path, char):
+    h = HandleStore(tmp_path).put(char * 5000, source="t")
+    summary = h.summary()
+    assert 3900 < _size(summary) <= 4000          # trimmed no further than needed
+    head, omitted, tail = _omitted(summary["preview"])
+    assert head and tail and set(head + tail) == {char}
+    assert omitted == h.bytes - len(head.encode()) - len(tail.encode())
+    assert _omitted(h.preview)[0] == char * 1000  # the handle itself is untouched
+
+
+def test_whole_preview_that_is_trimmed_says_so(tmp_path):
+    h = HandleStore(tmp_path).put("漢" * 1500, source="t")
+    head, omitted, tail = _omitted(h.summary()["preview"])
+    assert omitted == h.bytes - len(head.encode()) - len(tail.encode()) > 0
+
+
+@pytest.mark.parametrize("field", ["source", "note"])
+def test_summary_is_capped_whatever_is_long(tmp_path, field):
+    store = HandleStore(tmp_path)
+    kw = {"source": "t", "note": None} | {field: "漢" * 10_000}
+    for obj in ("hello", _wide_frame(), b"raw"):
+        summary = store.put(obj, **kw).summary()
+        assert _size(summary) <= 4000
+        assert {"id", "kind", "path", field} <= set(summary)
+    assert store.put(_mixed_frame().astype(str), **kw).summary()["n_rows"] == 2
+
+
+def test_summary_is_capped_when_everything_is_long(tmp_path):
+    (tmp_path / "inputs").mkdir()
+    (tmp_path / "inputs" / "a.csv").write_text("漢" * 800, encoding="utf-8")
+    store = HandleStore(tmp_path)
+    h = store.put_input(path="inputs/a.csv", source="s" * 9000, input_id="i" * 9000,
+                        content_type="c" * 9000, description="d" * 9000)
+    assert _size(h.summary()) <= 4000 and h.summary()["id"] == h.id
+
+
+def test_long_strings_survive_rehydration_untrimmed(tmp_path):
+    (tmp_path / "inputs").mkdir()
+    (tmp_path / "inputs" / "a.csv").write_text("x", encoding="utf-8")
+    store = HandleStore(tmp_path)
+    up = store.put_input(path="inputs/a.csv", source="s" * 9000, input_id="i" * 9000)
+    again = HandleStore(tmp_path).manifest_handles()[up.id]
+    assert again.source == "s" * 9000 and again.input_id == "i" * 9000
+
+
+def test_non_string_source_in_a_manifest_is_not_believed(tmp_path):
+    store = HandleStore(tmp_path)
+    h = store.put("x", source="t")
+    record = {"id": h.id, "kind": "text", "path": h.path, "source": ["y" * 100] * 100}
+    assert store.register(record).source == "unknown"
+
+
+def test_put_and_adopt_file_take_a_note(tmp_path):
+    store = HandleStore(tmp_path)
+    assert store.put("x", source="t", note="partial").summary()["note"] == "partial"
+    assert "note" not in store.put("x", source="t").summary()
+    for note, expected in (("n" * 500, "n" * 200), ({"a": 1}, None), ("", None)):
+        src = tmp_path / "payload"
+        src.write_text("x", encoding="utf-8")
+        h = store.adopt_file(id=store._new_id() + "a", kind="text", src=src, source="s",
+                             note=note)
+        assert h.note == expected
+
+
+def test_note_is_dropped_on_rehydration(tmp_path):
+    h = HandleStore(tmp_path).put("x", source="t", note="partial")
+    assert HandleStore(tmp_path).manifest_handles()[h.id].note is None
+
+
+def test_put_normalized_stores_each_kind(tmp_path):
+    store = HandleStore(tmp_path)
+    for value, kind in ((pd.DataFrame({"a": [1]}), "dataframe"), ({"a": 1}, "json"),
+                        ("hi", "text"), (b"hi", "binary"), (7, "json")):
+        h = store.put_normalized(Normalized(kind, value, "n"), "t")
+        assert (h.kind, h.note) == (kind, "n")
+    h = store.put_normalized(Normalized("binary", b"%PDF"), "t", ext=".pdf")
+    assert h.path.endswith(".pdf")
+
+
+def test_unwritable_frame_falls_back(tmp_path):
+    store = HandleStore(tmp_path)
+    h = store.put_normalized(Normalized("dataframe", _mixed_frame(), "from a Series"), "t")
+    assert h.kind == "json" and h.id == "h1"
+    # The recipe comes first, where cutting a long note can't reach it.
+    assert h.note == ("frame stored as JSON; rebuild it with pd.DataFrame(**load(id)); "
+                      "from a Series")
+    assert store.get(h.id)["data"] == [[1], ["two"]]
+    assert _stored_files(store) == ["h1.json"]
+
+
+def test_frame_that_cannot_be_described_falls_back(tmp_path, monkeypatch):
+    store = HandleStore(tmp_path)
+
+    def boom(path):
+        raise ValueError("no")
+
+    monkeypatch.setattr("sheath.parquet_worker.describe", boom)
+    h = store.put_normalized(Normalized("dataframe", pd.DataFrame({"a": [1]})), "t")
+    assert h.kind == "json" and _stored_files(store) == ["h1.json"]
+    assert list(store.manifest()) == ["h1"]
+
+
+@pytest.mark.parametrize("kind,value", [
+    ("text", "x" * 100), ("json", ["x" * 100]), ("binary", b"x" * 100),
+    ("dataframe", pd.DataFrame({"a": range(100)})), ("dataframe", _mixed_frame()),
+])
+def test_put_normalized_enforces_max_bytes_on_the_file(tmp_path, kind, value):
+    store = HandleStore(tmp_path)
+    with pytest.raises(TooLarge):
+        store.put_normalized(Normalized(kind, value), "t", max_bytes=10)
+    assert _stored_files(store) == [] and store.manifest() == {}
+    assert HandleStore(tmp_path).manifest() == {}
+
+
+def test_put_normalized_allows_exactly_max_bytes(tmp_path):
+    h = HandleStore(tmp_path).put_normalized(Normalized("text", "abc"), "t", max_bytes=3)
+    assert h.bytes == 3
+
+
+def test_put_normalized_propagates_unconvertible(tmp_path, monkeypatch):
+    store = HandleStore(tmp_path)
+
+    def refuse(df, *, max_bytes=None):
+        raise Unconvertible("nope")
+
+    monkeypatch.setattr("sheath.handles.frame_as_json", refuse)
+    with pytest.raises(Unconvertible):
+        store.put_normalized(Normalized("dataframe", _mixed_frame()), "t")
+    with pytest.raises(Unconvertible):
+        store.put_normalized(Normalized("text", "bad \ud800"), "t")
+    assert _stored_files(store) == [] and store.manifest() == {}
+
+
+def _cjk_frame():
+    return pd.DataFrame({f"列{i}": ["漢" * 40] * 5 for i in range(10)})
+
+
+def test_cjk_frame_keeps_columns_and_preview(tmp_path):
+    summary = HandleStore(tmp_path).put(_cjk_frame(), source="t").summary()
+    assert _size(summary) <= 4000
+    assert len(summary["schema"]) == 10 and "schema_omitted" not in summary
+    assert "漢" in summary["preview"] and summary["preview"].endswith("…")
+
+
+@pytest.mark.parametrize("field", ["source", "note"])
+def test_long_string_is_shortened_before_schema_and_preview(tmp_path, field):
+    store = HandleStore(tmp_path)
+    kw = {"source": "t", "note": None} | {field: "u" * 5000}
+    h = store.put(pd.DataFrame({f"c{i}": ["v" * 20] * 5 for i in range(10)}), **kw)
+    summary = h.summary()
+    assert summary[field] == "u" * 492 + "…"
+    assert len(summary["schema"]) == 10 and summary["preview"] == h.preview
+    text = store.put("a" * 5000, **kw).summary()
+    assert text[field] == "u" * 492 + "…"
+    assert text["preview"] == "a" * 1000 + "\n… 3000 bytes omitted; full content in h2 …\n" + "a" * 1000
+
+
+def test_long_strings_are_left_alone_under_the_limit(tmp_path):
+    h = HandleStore(tmp_path).put("x", source="u" * 600)
+    assert h.summary()["source"] == "u" * 600
+
+
+def test_schema_keeps_half_the_budget_while_the_preview_shrinks(tmp_path):
+    frame = pd.DataFrame({f"{i:03d}{'列' * 5}": [1] for i in range(200)})
+    summary = HandleStore(tmp_path).put(frame, source="t").summary()
+    assert _size(summary) <= 4000 and summary["preview"]
+    kept = len(json.dumps(summary["schema"]))
+    assert 1800 < kept <= 2000
+    assert summary["schema_omitted"] == 200 - len(summary["schema"])
+
+
+@pytest.mark.parametrize("char", ["u", "漢"])
+def test_everything_long_at_once_stays_within_the_limit(tmp_path, char):
+    store = HandleStore(tmp_path)
+    frame = pd.DataFrame({f"{i:03d}{char * 125}": [char * 500] * 5 for i in range(200)})
+    for obj in (frame, char * 9000):
+        h = store.put(obj, source=char * 5000, note=char * 5000)
+        for limit in (4000, 1000, 400):
+            summary = h.summary(limit)
+            assert _size(summary) <= limit
+            assert {"id", "kind", "path", "source", "note", "preview"} <= set(summary)
+    if char == "u":
+        summary = store.summary("h1")
+        assert summary["schema"] and summary["preview"]
+
+
+# --- a failed manifest write leaves no half-made handle -----------------------------------
+
+
+def _fail_saves(store, monkeypatch):
+    def boom():
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(store, "_save_manifest", boom)
+
+
+@pytest.mark.parametrize("value", ["hello", {"a": 1}, b"raw", pd.DataFrame({"a": [1]}),
+                                   _mixed_frame()])
+def test_failed_save_in_put_leaves_nothing(tmp_path, monkeypatch, value):
+    store = HandleStore(tmp_path)
+    normalized = normalize(value)
+    _fail_saves(store, monkeypatch)
+    with pytest.raises(OSError):
+        store.put_normalized(normalized, "t")
+    with pytest.raises(OSError):
+        store.put(value.astype(str) if isinstance(value, pd.DataFrame) else value, "t")
+    assert _stored_files(store) == [] and store.manifest() == {}
+
+
+def test_failed_save_over_an_existing_id_restores_the_record(tmp_path, monkeypatch):
+    store = HandleStore(tmp_path)
+    old = store.put("old", source="first", id="h1")
+    _fail_saves(store, monkeypatch)
+    with pytest.raises(OSError):
+        store.put("new", source="second", id="h1")
+    assert store.manifest_handles() == {"h1": old}
+    assert _stored_files(store) == ["h1.txt"]          # existed before: not deleted
+    with pytest.raises(HandleTamperedError):           # but its bytes were replaced
+        store.get("h1")
+    with pytest.raises(OSError):                       # another kind: a new file, removed
+        store.put({"a": 1}, source="third", id="h1")
+    assert store.manifest_handles() == {"h1": old} and _stored_files(store) == ["h1.txt"]
+
+
+def test_failed_describe_never_deletes_a_file_it_did_not_create(tmp_path, monkeypatch):
+    store = HandleStore(tmp_path)
+    store.put("old", source="first", id="h1")
+
+    def boom(path):
+        raise ValueError("no")
+
+    monkeypatch.setattr(store, "_describe_textual", boom)
+    with pytest.raises(ValueError):
+        store.put("new", source="second", id="h1")
+    assert _stored_files(store) == ["h1.txt"]
+
+
+def test_failed_save_in_adopt_keeps_the_file(tmp_path, monkeypatch):
+    store = HandleStore(tmp_path)
+    (store.dir / "mine.txt").write_text("x", encoding="utf-8")
+    _fail_saves(store, monkeypatch)
+    with pytest.raises(OSError):
+        store.adopt(id="mine", kind="text", path="handles/mine.txt", source="s")
+    assert _stored_files(store) == ["mine.txt"] and store.manifest() == {}
+
+
+def test_failed_save_in_adopt_file_removes_the_moved_payload(tmp_path, monkeypatch):
+    store = HandleStore(tmp_path)
+    src = tmp_path / "payload"
+    src.write_text("x", encoding="utf-8")
+    _fail_saves(store, monkeypatch)
+    with pytest.raises(OSError):
+        store.adopt_file(id="a", kind="text", src=src, source="s")
+    assert _stored_files(store) == [] and store.manifest() == {}
+
+
+def test_failed_save_in_register_restores_the_earlier_record(tmp_path, monkeypatch):
+    store = HandleStore(tmp_path)
+    old = store.put("x", source="first")
+    (store.dir / "other.txt").write_text("y", encoding="utf-8")
+    _fail_saves(store, monkeypatch)
+    for hid in (old.id, "fresh"):
+        with pytest.raises(OSError):
+            store.register({"id": hid, "kind": "text", "path": "handles/other.txt",
+                            "source": "second"})
+    assert store.manifest_handles() == {old.id: old}
+    assert _stored_files(store) == ["h1.txt", "other.txt"]
+
+
+def test_failed_save_in_put_input_keeps_the_upload(tmp_path, monkeypatch):
+    (tmp_path / "inputs").mkdir()
+    for name in ("a.csv", "b.csv"):
+        (tmp_path / "inputs" / name).write_text(name, encoding="utf-8")
+    store = HandleStore(tmp_path)
+    old = store.put_input(path="inputs/a.csv", source="first", input_id="a")
+    _fail_saves(store, monkeypatch)
+    with pytest.raises(OSError):
+        store.put_input(path="inputs/b.csv", source="second", input_id="a", replace=True)
+    with pytest.raises(OSError):
+        store.put_input(path="inputs/b.csv", source="second", input_id="b")
+    assert store.manifest_handles() == {old.id: old}
+    assert sorted(p.name for p in (tmp_path / "inputs").iterdir()) == ["a.csv", "b.csv"]
+
+
+def test_long_cjk_source_and_note_keep_column_and_preview(tmp_path):
+    h = HandleStore(tmp_path).put(pd.DataFrame({"a": ["v" * 900]}), source="漢" * 600,
+                                  note="漢" * 600)
+    summary = h.summary()
+    assert _size(summary) <= 4000
+    assert summary["schema"] and summary["preview"] == h.preview
+    for field in ("source", "note"):
+        assert 490 < len(json.dumps(summary[field])) <= 500 and summary[field].endswith("…")
+
+
+@pytest.mark.parametrize("text", ["a\r\nb", "a\rb\n", "\r\n", "é\r\n漢\r"])
+def test_text_reads_back_exactly(tmp_path, text):
+    store = HandleStore(tmp_path)
+    h = store.put(text, source="t")
+    assert store.get(h.id) == text
+    assert store.get(store.put_normalized(Normalized("text", text), "t").id) == text
+
+
+@pytest.mark.parametrize("hid", ["a\n", "a\n\n", "\na", "a\r", "a" * 65, "é", ""])
+def test_adopt_file_checks_the_whole_id(tmp_path, hid):
+    store = HandleStore(tmp_path)
+    (tmp_path / "p.txt").write_text("x")
+    with pytest.raises(ValueError, match="invalid handle id"):
+        store.adopt_file(id=hid, kind="text", src=tmp_path / "p.txt", source="s")
+    assert _stored_files(store) == []
+
+
+# --- frames pyarrow can't follow -------------------------------------------------------------
+# pyarrow walks nested values with no limit, so one of these overflows the C stack and kills the
+# process. Each case therefore runs in a process of its own.
+
+_CRASH_SETUP = """
+import collections, json, os, sys
+import numpy as np, pandas as pd
+from sheath.handles import HandleStore
+from sheath.runtime._normalize import normalize
+
+def one(v):
+    a = np.empty(1, dtype=object)
+    a[0] = v
+    return a
+
+def deep(wrap, n=20_000):
+    v = 1
+    for _ in range(n):
+        v = wrap(v)
+    return v
+
+def cyclic():
+    v = []
+    v.append(v)
+    return v
+
+def shared():
+    v = [1]
+    for _ in range(60):
+        v = [v, v]
+    return v
+
+def cyclic_array():
+    v = one(None)
+    v[0] = v
+    return v
+
+class Hidden(list):
+    def __iter__(self):
+        return iter(())
+
+def hidden():
+    v = Hidden()
+    v.append(v)
+    return v
+
+P = collections.namedtuple("P", "x")
+"""
+
+_CRASH_VALUES = {
+    "cyclic": "cyclic()",
+    "list": "deep(lambda v: [v])",
+    "tuple": "deep(lambda v: (v,))",
+    "dict": "deep(lambda v: {'a': v})",
+    "array": "cyclic_array()",
+    "deep-array": "deep(one, 3_000)",  # NumPy itself crashes on freeing a much deeper one
+    "values-view": "deep(lambda v: {'a': v}.values())",
+    "namedtuple": "deep(P)",
+    "mixed": "deep(lambda v: [{'a': (one(v),)}], 5_000)",
+    "hidden": "hidden()",
+}
+
+
+def _run_apart(tmp_path, body):
+    import subprocess
+    import sys
+
+    proc = subprocess.run([sys.executable, "-c", _CRASH_SETUP + body], cwd=tmp_path,
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, (proc.returncode, proc.stderr[-1500:])
+    return proc.stdout
+
+
+_STORE_BOTH_WAYS = """
+store = HandleStore(os.getcwd())
+for h in (store.put(df, source="t", note="mine"),
+          store.put_normalized(normalize(df), "t", max_bytes=10**8)):
+    assert h.kind == "json", h.kind
+    assert h.note.startswith("frame stored as JSON; rebuild"), h.note
+    assert "may be incomplete" in h.note or "stored as" in h.note, h.note
+    json.dumps(store.get(h.id))
+assert [h.id for h in store.manifest_handles().values()] == ["h1", "h2"]
+assert sorted(os.listdir("handles")) == ["h1.json", "h2.json"]
+assert store.manifest_handles()["h1"].note.endswith("; mine")
+"""
+
+
+@pytest.mark.parametrize("value", _CRASH_VALUES)
+def test_cell_pyarrow_cannot_follow_is_stored_as_json(tmp_path, value):
+    _run_apart(tmp_path, f"df = pd.DataFrame({{'n': [1], 'a': one({_CRASH_VALUES[value]})}})"
+               + _STORE_BOTH_WAYS)
+
+
+@pytest.mark.parametrize("value", [
+    "pd.DataFrame({'c': one(cyclic())})",
+    "pd.Series(one(deep(lambda v: [v])))",
+    "[pd.DataFrame({'c': one(cyclic())})]",
+])
+def test_cell_holding_a_frame_or_series_does_not_crash(tmp_path, value):
+    # pyarrow refuses these without looking inside, so they take the ordinary way to JSON.
+    _run_apart(tmp_path, f"df = pd.DataFrame({{'a': one({value})}})" + """
+store = HandleStore(os.getcwd())
+for h in (store.put(df, source="t"), store.put_normalized(normalize(df), "t")):
+    assert h.kind == "json" and "may be incomplete" in h.note, h.note
+""")
+
+
+@pytest.mark.parametrize("frame", [
+    "pd.DataFrame({'a': [1]}, index=pd.Index(one(cyclic()), dtype=object))",
+    "pd.DataFrame({'a': [1]}, index=pd.Index(one(deep(lambda v: [v])), dtype=object))",
+    "pd.DataFrame([[1]], columns=pd.Index(one(deep(lambda v: (v,), 5_000)), dtype=object,"
+    " tupleize_cols=False))",
+    "pd.DataFrame({'a': [1]}, index=pd.Index([5], name=deep(lambda v: (v,), 5_000)))",
+    "pd.DataFrame([[1]], columns=pd.Index(['a'], name=deep(lambda v: (v,), 5_000)))",
+    "pd.DataFrame({'a': [1]}, index=pd.MultiIndex.from_arrays("
+    "[pd.Index(one(deep(lambda v: (v,), 5_000)), dtype=object, tupleize_cols=False), [1]]))",
+    "pd.DataFrame({'a': pd.Categorical.from_codes([0], pd.Index("
+    "one(deep(lambda v: (v,), 5_000)), dtype=object, tupleize_cols=False))})",
+])
+def test_label_pyarrow_cannot_follow_is_stored_as_json(tmp_path, frame):
+    _run_apart(tmp_path, f"df = {frame}" + _STORE_BOTH_WAYS)
+
+
+def test_cell_with_endlessly_shared_lists_is_refused(tmp_path):
+    # Not a crash: pyarrow would write 2**60 values.
+    _run_apart(tmp_path, """
+df = pd.DataFrame({'a': one(shared())})
+store = HandleStore(os.getcwd())
+for put in (lambda: store.put(df, source="t"),
+            lambda: store.put_normalized(normalize(df), "t", max_bytes=10**6)):
+    try:
+        put()
+    except ValueError as e:
+        assert "larger than" in str(e), e
+    else:
+        raise SystemExit("stored")
+assert os.listdir("handles") == []
+""")
+
+
+def test_tool_result_pyarrow_cannot_follow_does_not_crash(tmp_path):
+    _run_apart(tmp_path, """
+from sheath import Session, SheathConfig
+from sheath.spill import make_spill_parser
+session = Session.create(SheathConfig(root_dir=os.getcwd()))
+(content,) = make_spill_parser(session, "tool")(pd.DataFrame({'a': one(cyclic())}))
+summary = json.loads(content.text)
+assert summary["kind"] == "json" and "circular" in summary["note"], summary
+""")
+
+
+def test_ordinary_nested_frames_are_still_parquet(tmp_path):
+    store = HandleStore(tmp_path)
+    for df in (pd.DataFrame({"a": [[1, 2], [3]], "b": [{"k": [1]}, {"k": []}]}),
+               pd.DataFrame({"a": [[0.5] * 10] * 1000}),
+               pd.DataFrame({("a", 1): [1]}, index=pd.Index(["x"], dtype=object)),
+               pd.DataFrame({"c": pd.Categorical(["x", "y"])})):
+        assert store.put(df, source="t").kind == "dataframe"
+
+
+@pytest.mark.parametrize("limit", ["PARQUET_MAX_FOOTER_BYTES", "PARQUET_MAX_COLUMNS"])
+def test_frame_too_wide_for_a_parquet_handle_is_stored_as_json(tmp_path, monkeypatch, limit):
+    from sheath.runtime import _normalize
+
+    monkeypatch.setattr(_normalize, limit, 50)
+    store = HandleStore(tmp_path)
+    df = pd.DataFrame([[1] * 60], columns=[f"c{i}" for i in range(60)])
+    for h in (store.put(df, source="t", note="mine"), store.put_normalized(normalize(df), "t")):
+        assert h.kind == "json" and h.note.startswith("frame stored as JSON; rebuild it")
+        pd.testing.assert_frame_equal(pd.DataFrame(**store.get(h.id)), df)
+    assert _stored_files(store) == ["h1.json", "h2.json"]
+
+
+def test_put_stores_a_frame_parquet_rejects_as_json(tmp_path):
+    store = HandleStore(tmp_path)
+    h = store.put(_mixed_frame(), source="t", id="mixed", note="mine")
+    assert h.id == "mixed" and h.kind == "json"
+    assert h.note == "frame stored as JSON; rebuild it with pd.DataFrame(**load(id)); mine"
+    assert _stored_files(store) == ["mixed.json"]
+
+
+def test_missing_payload_message_shows_no_host_path(tmp_path):
+    with pytest.raises(ValueError) as e:
+        HandleStore(tmp_path).adopt_file(id="x", kind="text", src=tmp_path / "gone", source="s")
+    assert str(e.value) == "handle payload is missing"
+
+
+# -- on_create ---------------------------------------------------------------------------------
+
+def test_on_create_is_not_called_for_a_creation_that_fails(tmp_path, monkeypatch):
+    store, seen = HandleStore(tmp_path), []
+    store.on_create = seen.append
+    (tmp_path / "handles" / "x.txt").write_text("x")
+    src = tmp_path / ".sheath" / "tmp" / "p"
+    (tmp_path / "inputs" / "a").write_text("x")
+    with monkeypatch.context() as m:
+        _fail_saves(store, m)
+        for create in (
+                lambda: store.put("a", source="s"),
+                lambda: store.put(pd.DataFrame({"a": [1]}), source="s"),
+                lambda: store.put_normalized(normalize({"a": 1}), "s"),
+                lambda: store.adopt(id="x", kind="text", path="handles/x.txt", source="s"),
+                lambda: src.write_text("x") and store.adopt_file(id="y", kind="text", src=src,
+                                                                 source="s"),
+                lambda: src.write_text("x") and store.adopt_output(src, "s"),
+                lambda: store.put_input(path="inputs/a", source="s", input_id="i")):
+            with pytest.raises(OSError):
+                create()
+    with pytest.raises(TooLarge):
+        store.put_normalized(normalize("x" * 100), "s", max_bytes=10)
+    assert seen == []
+    ok = store.put("a", source="s")
+    assert seen == [ok]
+
+
+def test_on_create_runs_once_without_the_lock_and_cannot_fail_the_store(tmp_path):
+    import threading
+
+    store, seen = HandleStore(tmp_path), []
+
+    def hook(handle):
+        # Another thread can use the store meanwhile, so a slow hook blocks nobody.
+        t = threading.Thread(target=lambda: seen.append(store.summary(handle.id)["id"]))
+        t.start()
+        t.join(10)
+        raise RuntimeError("no")
+
+    store.on_create = hook
+    a = store.put_normalized(normalize(pd.DataFrame([[1, 2]], columns=["a", "a"])), "s")
+    b = store.put("a", source="s")
+    assert seen == [a.id, b.id] and set(store.manifest()) == {a.id, b.id}
+
+
+def test_on_create_ignores_registered_records(tmp_path):
+    store, seen = HandleStore(tmp_path), []
+    store.on_create = seen.append
+    (tmp_path / "handles" / "x.txt").write_text("x")
+    store.register({"id": "x", "kind": "text", "path": "handles/x.txt"})
+    assert seen == [store.put("a", source="s")]
+
+
+def test_on_create_may_create_a_handle(tmp_path):
+    store, seen = HandleStore(tmp_path), []
+
+    def hook(handle):
+        seen.append(handle.id)
+        if len(seen) < 3:
+            store.put("more", source="hook")
+
+    store.on_create = hook
+    store.put("a", source="s")
+    assert seen == ["h1", "h2", "h3"]

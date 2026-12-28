@@ -69,6 +69,7 @@ __all__ = [
     "declared_servers",
     "default_tool_descriptions",
     "probe_models",
+    "profile_secrets",
     "redact_declared",
     "static_agents",
 ]
@@ -82,8 +83,10 @@ PROBE_PROMPT = "Reply with OK."        # the one message probe_models sends each
 # the probe needs only the response's model id, not its text.
 PROBE_MAX_TOKENS = 16
 
-# SheathConfig fields that are not limits: per-run or not locked, or a table of their own.
-_NOT_LIMITS = ("model", "root_dir", "cleanup", "sandbox", "fetch", "search", "documents")
+# SheathConfig fields that are not limits: per-run or not locked, a table of their own, or
+# recorded as agent.*.
+_NOT_LIMITS = ("model", "root_dir", "cleanup", "sandbox", "fetch", "search", "documents",
+               "transcript")
 _MODEL_KEYS = ("provider", "base_url", "azure_endpoint", "api_version", "client_factory",
                "store")
 _URL_KEYS = ("base_url", "azure_endpoint")
@@ -221,6 +224,7 @@ def capture_config(profile: Profile) -> dict[str, Any]:
     out.update(_flat("search", cfg.search, exclude=("api_key",)))
     out.update(_flat("documents", cfg.documents))
     out["agent.bundles"] = _value(profile.bundles)
+    out["agent.transcript"] = cfg.transcript
     out.update(_flat("behaviors", profile.behaviors))
     if profile.spawn is not None:
         out.update(_flat("spawn", profile.spawn))
@@ -291,8 +295,36 @@ def redact_declared(text: str, servers: Iterable[McpSpec]) -> str:
     declare replaced: a URL by its redacted form, then each credential in it (user info, a
     credential parameter's value, raw and decoded), each ``args`` item the loader flags, each
     literal header value, a literal ``env`` value that looks like a credential, and the value
-    each ``{ env }`` reference holds in this environment. Longest first, so no part of one is
-    left behind."""
+    each ``{ env }`` reference holds in this environment (or ``./.env``). Longest first, so no
+    part of one is left behind."""
+    pairs, secrets = _declared(servers)
+    for raw in sorted(pairs, key=len, reverse=True):
+        text = text.replace(raw, pairs[raw])
+    for secret in sorted((x for x in secrets if x and x != "***"), key=len, reverse=True):
+        text = text.replace(secret, "***")
+    return text
+
+
+def _secret_reader() -> Callable[[str], str | None]:
+    """Reads a variable as a server's own values are read, from the environment, then ``./.env``.
+    A file that cannot be read gave the server no secret either: ``None``."""
+    from .profile_build import _EnvReader
+
+    read = _EnvReader()
+
+    def get(name: str) -> str | None:
+        try:
+            return read(name)
+        except (OSError, ValueError):
+            return None
+
+    return get
+
+
+def _declared(servers: Iterable[McpSpec]) -> tuple[dict[str, str], set[str]]:
+    """What ``redact_declared`` replaces: whole URLs and ``args`` items, each with its redacted
+    form, and the other secrets."""
+    read = _secret_reader()
     pairs: dict[str, str] = {}
     secrets: set[str] = set()
     for server in servers:
@@ -307,16 +339,28 @@ def redact_declared(text: str, servers: Iterable[McpSpec]) -> str:
         for table in (server.headers, server.env):
             for name, value in table.items():
                 if isinstance(value, EnvRef):
-                    found = os.environ.get(value.name)
+                    found = read(value.name)
                     if found:
                         secrets.add(found)
                 elif table is server.headers or _looks_like_credential(name, value):
                     secrets.add(value)
-    for raw in sorted(pairs, key=len, reverse=True):
-        text = text.replace(raw, pairs[raw])
-    for secret in sorted((x for x in secrets if x and x != "***"), key=len, reverse=True):
-        text = text.replace(secret, "***")
-    return text
+    return pairs, secrets
+
+
+def profile_secrets(profile: Profile) -> set[str]:
+    """The secrets ``profile`` declares, on their own, for a transcript, where one may turn up
+    without the text it was declared in: those of its MCP servers (see ``redact_declared``) and
+    the model's API key. One under 4 characters is left out: taking it out of every text would
+    make the transcript unreadable."""
+    pairs, secrets = _declared(declared_servers(profile))
+    for raw, red in pairs.items():   # "--token=x" and "--token=***": x
+        parts = re.fullmatch("(.+?)".join(map(re.escape, red.split("***"))), raw, re.DOTALL)
+        secrets.update(parts.groups() if parts else [raw])
+    secrets |= {s.split(None, 1)[1] for s in secrets
+                if re.match(r"(?i)(bearer|basic|token)\s+\S", s)}
+    if profile.model.api_key is not None:
+        secrets.add(_secret_reader()(profile.model.api_key.name) or "")
+    return {s for s in secrets if len(s) >= 4}
 
 
 def _url_secrets(url: str) -> set[str]:

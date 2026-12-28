@@ -1,3 +1,5 @@
+import pytest
+
 from sheath.config import FetchConfig, SheathConfig, SandboxConfig
 
 
@@ -53,3 +55,11 @@ def test_sandbox_backend_env_override(monkeypatch):
     monkeypatch.setenv("SHEATH_SANDBOX_BACKEND", "local")
     assert SandboxConfig().backend == "local"
     assert SandboxConfig(backend="container").backend == "container"   # explicit arg wins
+
+
+def test_transcript_mode_is_checked_when_the_config_is_built():
+    assert SheathConfig().transcript == "full"
+    assert SheathConfig(transcript="off").transcript == "off"
+    for bad in ("loud", "FULL", "", None, True, ["full"]):
+        with pytest.raises(ValueError, match="SheathConfig.transcript"):
+            SheathConfig(transcript=bad)

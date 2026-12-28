@@ -1,5 +1,10 @@
 import asyncio
 
+import pytest
+from agent_framework import (AgentMiddleware, AgentResponse, ChatMiddleware, ChatResponse,
+                             FunctionMiddleware, Message, MiddlewareTermination, tool)
+from agent_framework._types import Content
+
 from sheath import SheathConfig
 from sheath.conversation import Conversation
 from sheath.testing import StubChatClient, text, tool_call
@@ -315,3 +320,396 @@ def test_aclose_wait_is_bounded(tmp_path, monkeypatch):
         await turn
 
     asyncio.run(run())
+
+
+def greedy() -> str:
+    """Return far too much."""
+    return "x" * 5000
+
+
+_SMALL = {"spill_threshold_bytes": 64, "max_spill_bytes": 1000}
+
+
+def test_a_rejected_result_is_a_warning_of_its_own_turn_only(tmp_path):
+    client = StubChatClient([tool_call("greedy"), text("one"), text("two")])
+
+    async def run():
+        conv = await Conversation.acreate(
+            id="w", config=SheathConfig(root_dir=tmp_path / "w", **_SMALL), client=client,
+            tools=[greedy], bundles=())
+        first, second = await conv.aask("go"), await conv.aask("again")
+        await conv.aclose()
+        return first, second
+
+    first, second = asyncio.run(run())
+    assert len(first.warnings) == 1 and "greedy" in first.warnings[0]
+    assert first.error is None and first.final_text == "one"
+    assert second.warnings == []
+
+
+def test_a_subagents_rejected_result_is_in_the_parents_warnings(tmp_path):
+    """Two warnings, one from before the sub-agent starts: starting it clears nothing."""
+    from sheath import Sheath, SubagentSpec
+
+    sub = StubChatClient([tool_call("greedy"), text("report")])
+    parent = StubChatClient([
+        tool_call("greedy", call_id="c1"),
+        tool_call("background_agents_start_task",
+                  {"agent_name": "a", "input": "go", "description": "d"}, call_id="c2"),
+        tool_call("background_agents_wait_for_first_completion", {"task_ids": [1]},
+                  call_id="c3"),
+        text("done")])
+    result = Sheath(SheathConfig(root_dir=tmp_path / "s", **_SMALL), client=parent,
+                    tools=[greedy], bundles=("files",),
+                    subagents={"a": SubagentSpec(description="d", client=sub,
+                                                 tools=(greedy,))}).solve("go")
+    assert result.error is None and result.final_text == "done"
+    assert len(result.warnings) == 2
+
+
+def test_an_agui_turn_starts_with_no_warnings(tmp_path, monkeypatch):
+    monkeypatch.setattr("sheath.agui.agui_event_stream", _fake_stream(["e"]))
+
+    async def run():
+        conv = await _conv(tmp_path)()
+        conv.session.warn_result("t", "from an earlier turn")
+        [_ async for _ in conv.astream_agui({})]
+        left = list(conv.session.result_warnings)
+        await conv.aclose()
+        return left
+
+    assert asyncio.run(run()) == []
+
+
+# --- incomplete runs ---------------------------------------------------------------------------
+
+LIMIT = "incomplete: the tool-loop limit was reached before the agent finished"
+EMPTY = "incomplete: the agent returned an empty answer"
+
+
+def count(n: int) -> str:
+    """Count item n."""
+    return f"counted {n}"
+
+
+def broken() -> str:
+    """Always fail."""
+    raise RuntimeError("no luck")
+
+
+def _count(n=1):
+    return tool_call("count", {"n": n}, call_id=f"c{n}")
+
+
+def _ask(tmp_path, script, *, turns=1, limit=None, client=None, prepare=None, tools=(count, broken),
+         name="t", **kw):
+    """The results of ``turns`` turns on one conversation, over the framework's own loop."""
+    async def run():
+        conv = await Conversation.acreate(
+            id=name, config=SheathConfig(root_dir=tmp_path / name, tool_loop_max_iterations=limit),
+            client=client or StubChatClient(script), tools=list(tools), bundles=("files",), **kw)
+        if prepare is not None:
+            prepare(conv)
+        try:
+            return [await conv.aask("go") for _ in range(turns)]
+        finally:
+            await conv.aclose()
+
+    return asyncio.run(asyncio.wait_for(run(), 30))
+
+
+class _Storing(StubChatClient):
+    """A client whose provider stores the conversation, as a host opts in to with store=True.
+    It records each request's ``tool_choice``."""
+    STORES_BY_DEFAULT = True
+
+    def __init__(self, script):
+        super().__init__(script)
+        self.conversation_id = "conv_1"
+        self.tool_choices = []
+
+    def _inner_get_response(self, *, messages, stream, options, **kwargs):
+        self.tool_choices.append(options.get("tool_choice"))
+        inner = super()._inner_get_response(messages=messages, stream=stream, options=options,
+                                            **kwargs)
+
+        async def response():
+            return ChatResponse(messages=(await inner).messages, conversation_id=self.conversation_id)
+        return response()
+
+
+def test_iteration_limit_is_an_error(tmp_path):
+    [result] = _ask(tmp_path, [_count(1), _count(2), text("partial")], limit=2)
+    assert result.error == LIMIT
+    assert result.final_text == "partial"
+
+
+def test_error_limit_is_an_error(tmp_path):
+    [result] = _ask(tmp_path, [tool_call("broken")] * 3 + [text("gave up")])
+    assert result.error == LIMIT
+    assert result.final_text == "gave up"
+
+
+def test_a_limited_run_with_no_answer_reports_the_limit(tmp_path):
+    [result] = _ask(tmp_path, [_count(1), text("")], limit=1)
+    assert result.error == LIMIT
+
+
+@pytest.mark.parametrize("script", [
+    [text("")], [text(" \n\t")], [_count(), text("")],
+    [[text("I will count first."), _count()], text("")],
+    [[Content("text_reasoning", text="hmm")]], [_count(), []],
+    [[Content("error", message="provider failed", error_code="500")]],
+    [_count(), [Content("error", message="provider failed")]],
+], ids=["empty", "blank", "after-a-tool", "narration-only", "reasoning-only", "no-content",
+        "error-only", "error-after-a-tool"])
+def test_empty_answer_is_an_error(tmp_path, script):
+    [result] = _ask(tmp_path, script)
+    assert result.error == EMPTY
+
+
+def test_an_answer_beside_an_error_is_an_answer(tmp_path):
+    [result] = _ask(tmp_path, [[text("done"), Content("error", message="late")]])
+    assert result.error is None and result.final_text == "done"
+
+
+def test_normal_and_next_turn_are_clean(tmp_path):
+    first, second = _ask(tmp_path, [_count(1), text("partial"), text("done")], limit=1, turns=2)
+    assert first.error == LIMIT
+    assert second.error is None and second.final_text == "done"
+
+
+def test_host_tool_choice_none_is_not_a_limit(tmp_path):
+    [result] = _ask(tmp_path, [text("done")],
+                    agent_kwargs={"default_options": {"tool_choice": "none"}})
+    assert result.error is None
+
+
+def test_a_tool_called_with_tools_off_is_not_a_limit(tmp_path):
+    """The host's "none" stays on every request, also the one after the tool's result."""
+    client = _Storing([_count(), text("done")])
+    client.conversation_id = None
+    [result] = _ask(tmp_path, [], client=client,
+                    agent_kwargs={"default_options": {"tool_choice": "none"}})
+    assert client.tool_choices == ["none", "none"]
+    assert result.error is None
+
+
+def test_a_turn_with_no_model_request_does_not_repeat_the_last_ones_limit(tmp_path):
+    class Canned(AgentMiddleware):
+        turns = 0
+
+        async def process(self, context, call_next):
+            self.turns += 1
+            if self.turns == 1:
+                await call_next()
+            else:
+                context.result = AgentResponse(
+                    messages=[Message(role="assistant", contents=["canned"])])
+
+    first, second = _ask(tmp_path, [_count(), text("partial")], limit=1, turns=2,
+                         agent_kwargs={"middleware": [Canned()]})
+    assert first.error == LIMIT
+    assert second.error is None and second.final_text == "canned"
+
+
+def test_answer_on_the_last_allowed_round_is_complete(tmp_path):
+    [result] = _ask(tmp_path, [_count(), text("done")], limit=2)
+    assert result.error is None and result.final_text == "done"
+
+
+class _StopAtTool(FunctionMiddleware):
+    """A host's middleware that ends the run once a tool has run."""
+
+    async def process(self, context, call_next):
+        await call_next()
+        raise MiddlewareTermination(result=context.result)
+
+
+def test_provider_stored_conversation_is_not_inferred(tmp_path):
+    def stored(conv):
+        conv.agent_session.service_session_id = "conv_1"
+
+    client = _Storing([_count(1), text("partial")])
+    [result] = _ask(tmp_path, [], client=client, limit=1, prepare=stored,
+                    agent_kwargs={"default_options": {"store": True}})
+    assert client.tool_choices == ["auto", "none"]
+    assert result.error is None and result.final_text == "partial"
+
+
+def test_settling_a_provider_stored_conversation_is_not_a_limit(tmp_path):
+    """The framework's own false signal: a host's middleware ends the run after a tool, and one
+    more ``tool_choice="none"`` request hands the provider the tool's result."""
+    client = _Storing([_count(), text("settled")])
+    [result] = _ask(tmp_path, [], client=client, agent_kwargs={
+        "middleware": [_StopAtTool()], "default_options": {"store": True}})
+    assert client.tool_choices == ["auto", "none"]            # the signal is there; it is not the limit's
+    assert result.error is None
+
+
+def test_a_hosts_own_final_pass_without_tools_is_not_a_limit(tmp_path):
+    """A host may run the agent again with tools off, to have it sum up."""
+    class SumUp(AgentMiddleware):
+        async def process(self, context, call_next):
+            await call_next()
+            context.options = {**(context.options or {}), "tool_choice": "none"}
+            context.messages = [Message(role="user", contents=["Sum up."])]
+            await call_next()
+
+    [result] = _ask(tmp_path, [_count(), text("draft"), text("summary")],
+                    agent_kwargs={"middleware": [SumUp()]})
+    assert result.error is None and result.final_text == "summary"
+
+
+def test_a_hosts_middleware_turning_tools_off_is_not_a_limit(tmp_path):
+    class Off(ChatMiddleware):
+        calls = 0
+
+        async def process(self, context, call_next):
+            self.calls += 1
+            if self.calls == 2:
+                context.options["tool_choice"] = "none"
+            await call_next()
+
+    [result] = _ask(tmp_path, [_count(), text("done")], agent_kwargs={"middleware": [Off()]})
+    assert result.error is None
+
+
+def test_a_forced_first_tool_is_not_a_limit(tmp_path):
+    [result] = _ask(tmp_path, [_count(), text("done")],
+                    agent_kwargs={"default_options": {"tool_choice": "required"}})
+    assert result.error is None
+    [result] = _ask(tmp_path, [_count(), text("partial")], limit=1, name="limited",
+                    agent_kwargs={"default_options": {"tool_choice": "required"}})
+    assert result.error == LIMIT
+
+
+def test_a_rerun_that_finishes_after_a_limited_pass_is_complete(tmp_path):
+    """The verify gate runs the agent again: only its last pass gives the answer."""
+    from sheath.behaviors import Behaviors
+
+    script = [tool_call("todos_add", {"todos": [{"title": "a"}]}), text("early"),
+              tool_call("todos_complete", {"items": [{"id": 1, "reason": "ok"}]}), text("late")]
+    gated = {"behaviors": Behaviors(todos=True, verify=True)}
+    [result] = _ask(tmp_path, script, **gated)
+    assert result.error is None and result.final_text == "late"
+    # At one round-trip a pass, both passes are cut off; the last one's limit is reported.
+    [result] = _ask(tmp_path, script, limit=1, name="limited", **gated)
+    assert result.error == LIMIT and result.final_text == "late"
+    # A first pass cut off, then a pass that needs no tool: complete.
+    client = StubChatClient([script[0], text("early"), text("late")])
+    [result] = _ask(tmp_path, [], client=client, limit=1, name="recovered",
+                    agent_kwargs={"loop_max_iterations": 2}, **gated)
+    assert client._turn == 3
+    assert result.error is None and result.final_text == "late"
+
+
+def test_a_subagents_limit_is_not_the_parents(tmp_path):
+    from sheath import SubagentSpec
+
+    sub = StubChatClient([tool_call("broken")] * 3 + [text("report")])
+    parent = [tool_call("background_agents_start_task",
+                        {"agent_name": "a", "input": "go", "description": "d"}, call_id="p1"),
+              tool_call("background_agents_wait_for_first_completion", {"task_ids": [1]},
+                        call_id="p2"),
+              text("done")]
+    [result] = _ask(tmp_path, parent, subagents={"a": SubagentSpec(description="d", client=sub,
+                                                                   tools=(broken,))})
+    assert sub._turn == 4                         # it did reach its limit
+    assert result.error is None and result.final_text == "done"
+
+
+def test_concurrent_conversations_on_one_client_keep_their_own_records(tmp_path):
+    """One client, two agents: one is cut off while the other finishes."""
+    class Shared(StubChatClient):
+        def _inner_get_response(self, *, messages, stream, options, **kwargs):
+            limited = any("LIMITED" in (m.text or "") for m in messages)
+            answered = any(c.type == "function_result" for m in messages for c in m.contents)
+            off = options.get("tool_choice") == "none"
+            content = text("answer") if off or (answered and not limited) else _count()
+
+            async def response():
+                await asyncio.sleep(0.01)
+                return ChatResponse(messages=Message(role="assistant", contents=[content]))
+            return response()
+
+    async def run():
+        client = Shared([])
+        convs = [await Conversation.acreate(
+            id=n, config=SheathConfig(root_dir=tmp_path / n, tool_loop_max_iterations=3),
+            client=client, tools=[count], bundles=()) for n in ("a", "b")]
+        try:
+            return await asyncio.gather(convs[0].aask("LIMITED"), convs[1].aask("go"))
+        finally:
+            for conv in convs:
+                await conv.aclose()
+
+    limited, fine = asyncio.run(run())
+    assert limited.error == LIMIT
+    assert fine.error is None
+
+
+def test_an_exceptions_own_text_wins(tmp_path):
+    def boom(messages):
+        raise RuntimeError("model down")
+
+    [result] = _ask(tmp_path, [_count(1), boom], limit=1)     # the final "none" request fails
+    assert result.error is not None and "model down" in result.error
+    assert "incomplete" not in result.error
+
+
+@pytest.mark.parametrize("content", [
+    Content("data", uri="data:image/png;base64,AAAA", media_type="image/png"),
+    Content("hosted_file", file_id="f1"),
+], ids=["image", "file"])
+def test_an_answer_that_is_not_text_is_not_empty(tmp_path, content):
+    [result] = _ask(tmp_path, [_count(), [content]])
+    assert result.error is None
+
+
+def test_a_pending_approval_is_not_an_empty_answer(tmp_path):
+    @tool(approval_mode="always_require")
+    def pay(amount: int) -> str:
+        """Pay."""
+        return "paid"
+
+    [result] = _ask(tmp_path, [tool_call("pay", {"amount": 1})], tools=[pay])
+    assert result.error is None
+
+
+def test_a_run_a_host_ends_at_a_tool_is_not_an_empty_answer(tmp_path):
+    [result] = _ask(tmp_path, [_count()], agent_kwargs={"middleware": [_StopAtTool()]})
+    assert result.error is None
+
+
+def test_a_structured_value_is_not_an_empty_answer(tmp_path):
+    class Structured(StubChatClient):
+        def _inner_get_response(self, **kwargs):
+            async def response():
+                return ChatResponse(messages=Message(role="assistant", contents=[]),
+                                    value={"n": 1})
+            return response()
+
+    [result] = _ask(tmp_path, [], client=Structured([]))
+    assert result.error is None
+
+
+def test_a_failing_check_reports_no_limit(tmp_path):
+    """Best effort: a check that breaks never turns a run into a failed one."""
+    class Odd:
+        @property
+        def service_session_id(self):
+            raise RuntimeError("moved")
+
+    def prepare(conv):
+        run = conv.agent.run
+        real = conv.agent_session
+        conv.agent_session = Odd()
+        conv.agent.run = lambda question, session: run(question, session=real)
+
+        async def release(session):
+            pass
+        conv.session.release_subagents = release
+
+    [result] = _ask(tmp_path, [_count(1), text("partial")], limit=1, prepare=prepare)
+    assert result.error is None and result.final_text == "partial"

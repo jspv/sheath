@@ -128,13 +128,14 @@ def test_long_result_arrives_as_handle(tmp_path):
     assert handles[summary["id"]]["source"] == "subagent:a"
 
 
-def test_result_over_spill_cap_fails_task(tmp_path):
+def test_result_over_spill_cap_is_a_readable_report(tmp_path):
     got: dict = {}
     subs = {"a": spec([text("x" * 500)])}
     script = [start("a", 1), wait([1], 1), results(1, 1), record(got)]
-    _, response, _ = run_parent(tmp_path, script, subs,
-                                cfg={"spill_threshold_bytes": 64, "max_spill_bytes": 100})
-    assert "spill cap" in got["r1"]
+    sess, response, _ = run_parent(tmp_path, script, subs,
+                                   cfg={"spill_threshold_bytes": 64, "max_spill_bytes": 100})
+    assert "Error: a returned more than the 100-byte limit (max_spill_bytes)." in got["r1"]
+    assert len(sess.result_warnings) == 1
     assert response.text == "done"
 
 

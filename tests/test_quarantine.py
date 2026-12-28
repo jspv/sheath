@@ -219,3 +219,44 @@ def test_local_sandbox_quarantine_check_is_a_noop(tmp_path):
     sess.sandbox.check_quarantine()
     with sess.file_io():
         pass
+
+
+@pytest.mark.parametrize("removal", ["fails", "raises"])
+def test_orphaned_run_saves_nothing(tmp_path, monkeypatch, removal):
+    import sys
+
+    import sheath.container_runtime as cr
+    import sheath.sandbox_container as sc
+    from sheath.handles import HandleStore
+    from sheath.procio import run_bounded
+    from sheath.sandbox_container import ContainerSandbox
+
+    fake, spools = _FakeRuntime(), []
+    flood = "import time; print('x' * 50_000, flush=True); time.sleep(30)"
+
+    def bounded(argv, **kw):                      # the runtime CLI: long output, then a timeout
+        fake.bounded(argv)
+        run = run_bounded([sys.executable, "-c", flood], **kw)
+        spools.append(run.stdout_spool)
+        assert run.timed_out and run.stdout_spool.is_file()
+        return run
+
+    def remove(self, name):
+        raise RuntimeError("runtime output was not text")
+
+    monkeypatch.setattr(cr, "ensure_image", lambda *a, **k: None)
+    monkeypatch.setattr(sc, "run_bounded", bounded)
+    monkeypatch.setattr(sc.subprocess, "run", fake.run)
+    store = HandleStore(tmp_path)
+    sb = ContainerSandbox(root=tmp_path, store=store, runtime="podman",
+                          config=SandboxConfig(backend="container", timeout_s=1))
+    if removal == "raises":
+        monkeypatch.setattr(ContainerSandbox, "_remove_container", remove)
+        with pytest.raises(RuntimeError, match="not text"):
+            sb.run_code("1")
+    else:
+        res = sb.run_code("1")
+        assert "could not be stopped" in res.error and res.new_handles == []
+        assert res.stdout.startswith("xxx") and "saved" not in res.stdout
+    assert store.manifest() == {} and list((tmp_path / "handles").iterdir()) == []
+    assert not spools[0].exists() and list((tmp_path / ".sheath" / "tmp").iterdir()) == []

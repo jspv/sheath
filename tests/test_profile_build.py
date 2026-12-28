@@ -580,3 +580,31 @@ def test_from_profile_none_keywords_keep_the_profile_values(tmp_path):
     assert none._behaviors == given._behaviors
     assert none._spawn == given._spawn
     assert none._prompt_overrides == given._prompt_overrides
+
+
+# --- the transcript setting ---------------------------------------------------------------------
+
+def test_transcript_setting_reaches_the_config_and_the_lock(tmp_path):
+    from sheath.lock_capture import capture_config
+
+    folder = _profile(tmp_path, base=BASE.replace('name = "t"', 'name = "t"\ntranscript = "metadata"'))
+    profile = load_profile(folder)
+    assert Sheath.from_profile(folder).config.transcript == "metadata"
+    config = capture_config(profile)
+    assert config["agent.transcript"] == "metadata" and "limits.transcript" not in config
+    assert load_profile(_profile(tmp_path)).config.transcript == "full"
+
+
+def test_transcript_setting_is_checked(tmp_path):
+    with pytest.raises(ProfileError) as err:
+        load_profile(_profile(tmp_path, base=BASE.replace('name = "t"',
+                                                          'name = "t"\ntranscript = "loud"')))
+    file, key, message = _problem(err)
+    assert (file, key) == ("sheath.toml", "agent.transcript") and '"loud"' in message
+
+
+def test_transcript_under_limits_is_pointed_to_agent(tmp_path):
+    with pytest.raises(ProfileError) as err:
+        load_profile(_profile(tmp_path, '[limits]\ntranscript = "off"\n'))
+    [problem] = err.value.problems
+    assert problem.key == "limits.transcript" and "in [agent]" in problem.fix

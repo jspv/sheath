@@ -4,30 +4,52 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import mimetypes
 import os
 import re
 import stat
 import tempfile
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from . import workspace
+from . import parquet_worker, workspace
+from .parquet_worker import (
+    ParquetReaderFailedError,
+    ParquetRefusedError,
+    ParquetWorker,
+    ParquetWorkerUnavailableError,
+)
 from .paths import PathEscapesRootError, safe_path
+from .runtime._normalize import (
+    Normalized,
+    TooLarge,
+    Unconvertible,
+    frame_as_json,
+    parquet_can_hold,
+    parquet_fits,
+)
 
-_PREVIEW_CHARS = 800
-_PREVIEW_ROWS = 5
-_MAX_SCHEMA_COLS = 200
-_MAX_COL_NAME_CHARS = 128
+_PREVIEW_CHARS = 800  # uploaded-input previews
+# json and text previews: whole up to this many characters, else the head and the tail.
+_TEXT_WHOLE_CHARS = 2000
+_TEXT_END_CHARS = 1000
+_TAIL_READ_BYTES = 4 * _TEXT_END_CHARS  # a UTF-8 character is at most 4 bytes
+_SUMMARY_CHARS = 4000
+_MAX_NOTE_CHARS = 200
+_SUMMARY_STRING_CHARS = 500  # serialized; source and note are cut first in a long summary
+# Summary fields that may be cut short once the schema and preview have been. ``id``, ``kind``
+# and the counts are never touched.
+_TRIMMABLE = ("source", "note", "description", "content_type", "path", "input_id")
 _MAX_SOURCE_CHARS = 200
 _DIGEST_BYTES = 64 * 1024
+_MAX_RELOAD_S = 30.0  # describing the dataframes of a reopened store, plus the last of them
 _MAX_LEGACY_MANIFEST_BYTES = 8 * 1024 * 1024   # migration reads the old, sandbox-writable file
-# Arrow decodes a whole column chunk of the first row group to yield even one small batch, so
-# a preview is skipped when the footer says that group is larger than this.
-_MAX_PREVIEW_GROUP_BYTES = 16 * 1024 * 1024
 # Uploaded-input previews: raw first lines, for text-like extensions only. Never parsed.
 _TEXT_PREVIEW_EXTS = {".csv", ".tsv", ".txt", ".json", ".md"}
 _PREVIEW_LINES = 5
@@ -35,11 +57,13 @@ _PREVIEW_READ_BYTES = 4096
 
 # Ids that sandboxed code may name a handle with. One path segment, no leading dot, so the
 # id can be used directly as a filename stem under handles/.
-HANDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+# Use fullmatch(): "$" would also match before a final newline.
+HANDLE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _KIND_EXT = {"dataframe": ".parquet", "json": ".json", "text": ".txt"}
 
 
 _DIGEST_TAG = "v2:"
+_log = logging.getLogger(__name__)
 
 
 def _digest_file(path: Path) -> str:
@@ -70,29 +94,43 @@ def _digest_file(path: Path) -> str:
     (a false pass). Handle digests are re-derived on rehydrate, so this only affects a
     digest held across a code upgrade within one process.
     """
-    h = hashlib.sha256()
     with path.open("rb") as f:
-        size = os.fstat(f.fileno()).st_size
-        h.update(f"{size}:".encode())
-        if size <= 2 * _DIGEST_BYTES:
-            h.update(f.read())
-        else:
-            h.update(f.read(_DIGEST_BYTES))
-            f.seek(size - _DIGEST_BYTES)
-            h.update(f.read(_DIGEST_BYTES))
+        return _digest_fd(f.fileno())
+
+
+def _digest_fd(fd: int) -> str:
+    """``_digest_file`` of an already open file. Its read position is not moved."""
+    h = hashlib.sha256()
+    size = os.fstat(fd).st_size
+    h.update(f"{size}:".encode())
+    if size <= 2 * _DIGEST_BYTES:
+        h.update(_pread(fd, 2 * _DIGEST_BYTES + 1, 0))   # + 1: a file that grew differs
+    else:
+        h.update(_pread(fd, _DIGEST_BYTES, 0))
+        h.update(_pread(fd, _DIGEST_BYTES, size - _DIGEST_BYTES))
     return _DIGEST_TAG + h.hexdigest()
 
 
-def first_group_too_large(pf: Any) -> int | None:
-    """The footer's byte size of row group 0 if it exceeds ``_MAX_PREVIEW_GROUP_BYTES``,
-    else ``None``. Callers must not decode a preview from a file for which this returns a size.
+def _pread(fd: int, length: int, offset: int) -> bytes:
+    """Up to ``length`` bytes at ``offset``, fewer only at the end of the file."""
+    data = bytearray()
+    while len(data) < length:
+        chunk = os.pread(fd, length - len(data), offset + len(data))
+        if not chunk:
+            break
+        data += chunk
+    return bytes(data)
 
-    The size is sandbox-authored footer metadata: a lying footer can defeat this guard.
-    """
-    if not pf.num_row_groups:
-        return None
-    size = int(pf.metadata.row_group(0).total_byte_size)
-    return size if size > _MAX_PREVIEW_GROUP_BYTES else None
+
+def file_signature(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    """Which file this is and when it last changed. Unlike the modification time, the change
+    time cannot be set back by the process that changed the file."""
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _joined(*notes: str | None) -> str | None:
+    """One note from several, the most important first: a long note is cut at the end."""
+    return "; ".join(note for note in notes if note) or None
 
 
 class HandleTamperedError(RuntimeError):
@@ -113,6 +151,10 @@ class HandleTamperedError(RuntimeError):
         self.handle_id = handle_id
 
 
+class HandleUncheckedError(RuntimeError):
+    """Raised when a file named by path cannot be opened to see whether it is a handle's."""
+
+
 class HandleIdReuseError(ValueError):
     """Raised when adopting an id that already exists. Handles are immutable.
 
@@ -123,6 +165,35 @@ class HandleIdReuseError(ValueError):
     def __init__(self, handle_id: str) -> None:
         super().__init__(f"handle id {handle_id!r} already exists; handles are immutable")
         self.handle_id = handle_id
+
+
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8", errors="surrogatepass"))
+
+
+def _head_tail(handle_id: str, head: str, tail: str, size: int) -> str:
+    """The two ends of a ``size``-byte file around a count of the bytes not shown."""
+    omitted = max(0, size - _utf8_len(head) - _utf8_len(tail))
+    return f"{head}\n… {omitted} bytes omitted; full content in {handle_id} …\n{tail}"
+
+
+def _clip(text: str, length: int) -> str:
+    """``text`` if it has at most ``length`` characters, else cut to that with a final "…"."""
+    return text if len(text) <= length else text[:length - 1] + "…"
+
+
+def _fit(out: dict[str, Any], n: int, max_chars: int,
+         build: Callable[[int], dict[str, Any]]) -> None:
+    """Update ``out`` with ``build(k)`` for the largest ``k`` in ``0..n`` that keeps its JSON
+    within ``max_chars`` (``build(0)`` if none does). The size must not shrink as ``k`` grows."""
+    lo, hi = 0, n
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(json.dumps(out | build(mid))) <= max_chars:
+            lo = mid
+        else:
+            hi = mid - 1
+    out.update(build(lo))
 
 
 @dataclass
@@ -143,16 +214,164 @@ class Handle:
     # Handle built by hand, or a record predating digests) -- get() then has nothing to
     # compare against and reads anyway.
     digest: str | None = None
+    note: str | None = None           # how the stored data differs from what was returned
+    # The two ends of a json/text file too long to preview whole, kept so that a shorter
+    # preview can still count the omitted bytes exactly. Never shown as a field.
+    ends: tuple[str, str] | None = None
 
-    def summary(self) -> dict[str, Any]:
-        """Context-facing view: drop None fields to keep it compact.
+    def record(self) -> dict[str, Any]:
+        """Every field worth persisting, untrimmed. None fields are dropped.
 
         The digest is dropped too: it is an internal integrity field, 64 hex characters of
         pure noise in model context, and it is re-derived from the file on rehydration
         rather than read back from the manifest.
         """
         return {k: v for k, v in asdict(self).items()
-                if v is not None and k != "digest"}
+                if v is not None and k not in ("digest", "ends")}
+
+    def summary(self, max_chars: int = _SUMMARY_CHARS) -> dict[str, Any]:
+        """Context-facing view, at most ``max_chars`` long as serialized by ``json.dumps``.
+
+        A view over the limit is cut in this order, only as far as it needs: ``source`` and
+        ``note`` to 500 characters of JSON each; schema columns from the end, sparing those that fit in
+        half the limit; the preview; then the remaining columns and any other long string.
+        ``id``, ``kind``, ``n_rows`` and ``n_cols`` are always kept, so a limit smaller than
+        those need cannot be met.
+        """
+        out = self.record()
+        columns = list((self.schema or {}).items())
+        total = len(columns) if self.n_cols is None else self.n_cols
+        if self.schema is not None and total > len(columns):
+            out["schema_omitted"] = total - len(columns)
+
+        def fits() -> bool:
+            return len(json.dumps(out)) <= max_chars
+
+        def drop_columns(floor: int) -> None:
+            """Drop columns from the end, as needed, but keep at least the first ``floor``."""
+            shown = len(out.get("schema") or {})
+            if not fits() and shown > floor:
+                _fit(out, shown - floor, max_chars,
+                     lambda k: {"schema": dict(columns[:floor + k]),
+                                "schema_omitted": total - floor - k})
+
+        if fits():
+            return out
+        for key in ("source", "note"):
+            if isinstance(out.get(key), str):
+                text, part = out[key], {key: out[key]}
+                limit = len(json.dumps({key: ""})) - len('""') + _SUMMARY_STRING_CHARS
+                if len(json.dumps(part)) > limit:
+                    _fit(part, len(text) - 1, limit, lambda k: {key: _clip(text, k + 1)})
+                    out.update(part)
+        spared = 0
+        while (spared < len(columns)
+               and len(json.dumps(dict(columns[:spared + 1]))) <= max_chars // 2):
+            spared += 1
+        drop_columns(spared)
+        if not fits():
+            self._trim_preview(out, max_chars)
+        drop_columns(0)
+        for key in sorted((k for k in _TRIMMABLE if isinstance(out.get(k), str)),
+                          key=lambda k: len(json.dumps(out[k])), reverse=True):
+            if fits():
+                break
+            text = out[key]
+            _fit(out, max(0, len(text) - 1), max_chars,
+                 lambda k: {key: _clip(text, k + 1)})
+        return out
+
+    def _trim_preview(self, out: dict[str, Any], max_chars: int) -> None:
+        """Shorten ``out["preview"]``. A json or text preview keeps both ends of the file and
+        states the bytes left out; any other keeps its start and ends with "…"."""
+        preview = self.preview
+        if self.kind not in ("json", "text") or self.input_id is not None:
+            _fit(out, max(0, len(preview) - 1), max_chars,
+                 lambda k: {"preview": _clip(preview, k + 1)})
+            return
+        head, tail = self.ends or (preview, preview)
+        longest = len(head) if self.ends else len(preview) // 2
+        stem = Path(self.path).stem
+
+        def build(k: int) -> dict[str, Any]:
+            return {"preview": _head_tail(stem, head[:k], tail[-k:] if k else "", self.bytes)}
+
+        _fit(out, longest, max_chars, build)
+        if len(json.dumps(out)) > max_chars:  # no room even for the marker
+            out["preview"] = ""
+
+
+class HandleFileCheck:
+    """Refuses altered handle files to tools that read files by path rather than by id.
+
+    A file is a handle's if it has the handle's path, or is the same file on disk as what is
+    at that path now: another spelling, letter case, symlinked directory or hard link. Every
+    handle is looked at once, when this is made, so checking many files stays cheap. Make it
+    before a scan: a handle file that changed since is refused even if its bytes are back.
+    """
+
+    def __init__(self, root: Path, handles: list[Handle]) -> None:
+        self._root = root
+        self._by_path: dict[str, list[Handle]] = {}
+        self._by_file: dict[tuple[int, int], list[Handle]] = {}
+        self._before: dict[str, tuple[int, int, int, int, int]] = {}
+        for handle in handles:
+            if handle.digest is None:   # nothing to compare against, as in get()
+                continue
+            self._by_path.setdefault(handle.path, []).append(handle)
+            try:
+                st = os.stat(root / handle.path)
+            except OSError:
+                continue
+            self._before[handle.id] = file_signature(st)
+            self._by_file.setdefault((st.st_dev, st.st_ino), []).append(handle)
+
+    def check(self, rel: str, fd: int | None = None) -> tuple[int, int, int, int, int] | None:
+        """Raise ``HandleTamperedError`` if the file at ``rel`` (relative to the root) is a
+        handle's and no longer holds its bytes. Pass the descriptor the file will be read
+        from as ``fd``, so that the file checked is the file read.
+
+        Returns the signature of a handle file that passed, to compare if it is opened
+        again, and ``None`` for any other file. Without ``fd``, raises
+        ``HandleUncheckedError`` if there is no regular file at ``rel`` that can be read: a
+        caller that has already read it must not use what it read.
+        """
+        if fd is None:
+            try:   # joined first: safe_path takes a blank name on its own for no name
+                own = os.open(safe_path(self._root, self._root / rel),
+                              os.O_RDONLY | os.O_NONBLOCK)
+                try:
+                    if not stat.S_ISREG(os.fstat(own).st_mode):
+                        raise HandleUncheckedError(f"{rel!r} is not a regular file")
+                    return self.check(rel, own)
+                finally:
+                    os.close(own)
+            except (OSError, ValueError) as e:
+                if isinstance(e, FileNotFoundError):
+                    for handle in self._by_path.get(rel, ()):
+                        if handle.id in self._before:   # it was there when this was made
+                            raise HandleTamperedError(handle.id, handle.path) from None
+                raise HandleUncheckedError(f"{rel!r} could not be opened: {e}") from e
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        matches = self._by_path.get(rel, []) + self._by_file.get((st.st_dev, st.st_ino), [])
+        if not matches:
+            return None
+        digest = _digest_fd(fd)
+        for handle in matches:
+            if digest != handle.digest or self._changed(handle):
+                raise HandleTamperedError(handle.id, handle.path)
+        return file_signature(st)
+
+    def _changed(self, handle: Handle) -> bool:
+        before = self._before.get(handle.id)
+        if before is None:
+            return False
+        try:
+            return file_signature(os.stat(self._root / handle.path)) != before
+        except OSError:
+            return True
 
 
 class HandleStore:
@@ -163,6 +382,7 @@ class HandleStore:
                    "text": "_describe_textual", "binary": "_describe_binary"}
 
     def __init__(self, root: Path | str) -> None:
+        parquet_worker.load_packages()  # before there is a folder that scripts can write to
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         # Creates handles/ and .sheath/ as real directories, or refuses the root if either
@@ -172,13 +392,58 @@ class HandleStore:
         self._state = workspace.state_dir(self.root)
         self._handles: dict[str, Handle] = {}
         self._counter = 0
+        # Opens every Parquet file this process did not write.
+        self._parquet = ParquetWorker(self.root)
+        self._unread: dict[str, Any] = {}  # manifest records that could not be looked at yet
         # Tool calls in one turn run on worker threads in parallel; every mutation of the
-        # id counter, the handle map and the manifest happens under this lock.
+        # id counter, the handle map and the manifest happens under this lock. Large results are
+        # stored under it on the host's event loop, so it is never held while the reader process
+        # works: that can take seconds. (Restoring the manifest is no exception: nobody else has
+        # the store yet.)
         self._lock = threading.RLock()
+        # Ids whose file is being described without the lock, by casefold(), as two ids that
+        # differ only in case can name one file. An id is free, then here, then either in
+        # ``_handles`` or free again; each step is one hold of the lock, and it is never in both.
+        # While it is here no other creation can use it, and nobody is shown the handle. The
+        # value is the claim of the call that put it here, which alone may take it out.
+        self._checking: dict[str, object] = {}
+        # Called with every handle created, new or replacing an id, but not with the ones
+        # restored from the manifest. It runs once the creation is saved and the lock released,
+        # in the thread that made the handle, and an exception it raises is only logged.
+        self.on_create: Callable[[Handle], None] | None = None
+        self._creations = 0                  # nested _creating() blocks; under the lock
+        self._created: list[Handle] = []     # saved in them, not announced yet
         self._load_manifest()
+
+    def close(self) -> None:
+        """Stop the process that reads Parquet files. The store stays usable: the next such
+        file starts a new one."""
+        self._parquet.close()
+
+    @contextmanager
+    def _creating(self) -> Iterator[None]:
+        """Hold the lock while a handle is created, then tell ``on_create`` of each one saved.
+        Blocks may nest (one creation path uses another): only the outermost tells."""
+        done: list[Handle] = []
+        with self._lock:
+            self._creations += 1
+            try:
+                yield
+            finally:
+                self._creations -= 1
+                if not self._creations:
+                    done, self._created = self._created, []
+        for handle in done:
+            if self.on_create is not None:
+                try:
+                    self.on_create(handle)
+                except Exception:  # noqa: BLE001 - an observer must not fail the creation
+                    _log.warning("on_create raised for handle %r", handle.id, exc_info=True)
 
     def _new_id(self) -> str:
         self._counter += 1
+        while f"h{self._counter}" in self._checking:
+            self._counter += 1
         return f"h{self._counter}"
 
     def _atomic(self, dst: Path, write: Callable[[Path], None]) -> None:
@@ -212,135 +477,203 @@ class HandleStore:
         raise TypeError(f"unsupported handle object type: {type(obj)!r}")
 
     def put(self, obj: Any, source: str, *, id: str | None = None,
-            kind: str | None = None, ext: str | None = None) -> Handle:
+            kind: str | None = None, ext: str | None = None,
+            note: str | None = None) -> Handle:
+        """Store ``obj``. A frame that cannot be kept as Parquet is stored as JSON instead, with
+        a note saying how to rebuild it. Raises ``HandleIdReuseError`` if ``id`` belongs to a
+        file that another thread is adopting."""
+        import pandas as pd
+
+        if isinstance(obj, pd.DataFrame) and kind in (None, "dataframe"):
+            return self._put_frame(obj, source, id=id, note=note)
+        return self._put(obj, source, id=id, kind=kind, ext=ext, note=note)
+
+    def _put_frame(self, df: Any, source: str, *, id: str | None = None,
+                   note: str | None = None, max_bytes: int | None = None) -> Handle:
+        with self._creating():
+            counter = self._counter
+            try:
+                return self._put(df, source, id=id, kind="dataframe", note=note,
+                                 max_bytes=max_bytes)
+            except (TooLarge, OSError, MemoryError, HandleIdReuseError):
+                raise
+            except Exception:  # noqa: BLE001 - pandas and pyarrow raise many types
+                self._counter = counter  # nothing was stored under that id
+            n = frame_as_json(df, max_bytes=max_bytes)
+            return self._put(n.value, source, id=id, kind=n.kind, note=_joined(n.note, note),
+                             max_bytes=max_bytes)
+
+    def _put(self, obj: Any, source: str, *, id: str | None = None, kind: str | None = None,
+             ext: str | None = None, note: str | None = None,
+             max_bytes: int | None = None) -> Handle:
         kind = kind or self._detect_kind(obj)
-        with self._lock:
+        with self._creating():
+            if id and id.casefold() in self._checking:
+                raise HandleIdReuseError(id)
             hid = id or self._new_id()
             if id is not None:
                 self._advance_counter(hid)  # keep auto-ids from colliding with an explicit id
+            before = set(os.listdir(self.dir))
             if kind == "dataframe":
-                handle = self._write_dataframe(hid, obj, source)
+                handle = self._write_dataframe(hid, obj, source, max_bytes)
             elif kind == "json":
-                handle = self._write_json(hid, obj, source)
+                handle = self._write_json(hid, obj, source, max_bytes)
             elif kind == "text":
-                handle = self._write_text(hid, obj, source)
+                handle = self._write_text(hid, obj, source, max_bytes)
             elif kind == "binary":
-                handle = self._write_binary(hid, obj, source, ext)
+                handle = self._write_binary(hid, obj, source, ext, max_bytes)
             else:
                 raise ValueError(f"unknown handle kind: {kind!r}")
-            self._handles[hid] = handle
-            self._save_manifest()
+            handle.note = note
+            self._commit(handle, previous=self._handles.get(hid),
+                         created=Path(handle.path).name not in before)
             return handle
 
-    def _write_binary(self, hid: str, data: bytes, source: str, ext: str | None) -> Handle:
+    def _commit(self, handle: Handle, *, previous: Handle | None,
+                created: bool = False) -> None:
+        """Record ``handle`` and save the manifest. If the save fails, undo both: the
+        record ``handle`` replaced comes back, and its file is removed only if ``created``
+        says this call made it. Call with the lock held."""
+        self._handles[handle.id] = handle
+        try:
+            self._save_manifest()
+        except BaseException:
+            if previous is None:
+                del self._handles[handle.id]
+            else:
+                self._handles[handle.id] = previous
+            if created:
+                (self.root / handle.path).unlink(missing_ok=True)
+            raise
+        if self._creations:
+            self._created.append(handle)
+
+    def put_normalized(self, n: Normalized, source: str, *, ext: str | None = None,
+                       max_bytes: int | None = None) -> Handle:
+        """Store ``normalize()`` output. A frame that cannot be written as Parquet is stored
+        as JSON instead, with a note saying how to rebuild it.
+
+        Raises ``TooLarge`` if the stored file would exceed ``max_bytes``, and
+        ``Unconvertible`` if the value cannot be written at all; neither leaves anything
+        behind.
+        """
+        with self._creating():
+            if n.kind == "dataframe":
+                return self._put_frame(n.value, source, note=n.note, max_bytes=max_bytes)
+            try:
+                return self._put(n.value, source, kind=n.kind, note=n.note, ext=ext,
+                                 max_bytes=max_bytes)
+            except UnicodeError:
+                raise Unconvertible("the text is not valid Unicode") from None
+
+    def _store(self, kind: str, rel: str, write: Callable[[Path], Any],
+               max_bytes: int | None) -> dict[str, Any]:
+        """Write a payload to ``rel`` and describe it. No new file is left behind if it is
+        larger than ``max_bytes`` or cannot be written or described."""
+        path = self.root / rel
+        existed = os.path.lexists(path)
+
+        def checked(tmp: Path) -> None:
+            write(tmp)
+            if max_bytes is not None and tmp.stat().st_size > max_bytes:
+                raise TooLarge(max_bytes)
+
+        self._atomic(path, checked)
+        try:
+            return self._describe(kind, path, written_here=True)
+        except BaseException:
+            if not existed:
+                path.unlink(missing_ok=True)
+            raise
+
+    def _write_binary(self, hid: str, data: bytes, source: str, ext: str | None,
+                      max_bytes: int | None) -> Handle:
         # Store raw bytes intact so the file (xls/pdf/image/...) stays readable by pandas,
         # Docling, etc. The extension is preserved so libraries can infer the format.
         rel = f"handles/{hid}{ext or '.bin'}"
-        path = self.root / rel
-        self._atomic(path, lambda tmp: tmp.write_bytes(bytes(data)))
-        return Handle(id=hid, kind="binary", path=rel, source=source,
-                      **self._describe("binary", path))
+        described = self._store("binary", rel, lambda tmp: tmp.write_bytes(bytes(data)),
+                                max_bytes)
+        return Handle(id=hid, kind="binary", path=rel, source=source, **described)
 
-    def _write_dataframe(self, hid: str, df: Any, source: str) -> Handle:
+    def _write_dataframe(self, hid: str, df: Any, source: str,
+                         max_bytes: int | None) -> Handle:
+        if not parquet_can_hold(df):
+            raise ValueError("the frame is nested too deeply for Parquet")
         rel = f"handles/{hid}.parquet"
-        path = self.root / rel
-        self._atomic(path, lambda tmp: df.to_parquet(tmp))
-        return Handle(id=hid, kind="dataframe", path=rel, source=source,
-                      **self._describe("dataframe", path))
 
-    def _write_json(self, hid: str, obj: Any, source: str) -> Handle:
+        def write(tmp: Path) -> None:
+            df.to_parquet(tmp)
+            if not parquet_fits(tmp):
+                raise ValueError("the frame is too wide for a Parquet handle")
+
+        described = self._store("dataframe", rel, write, max_bytes)
+        return Handle(id=hid, kind="dataframe", path=rel, source=source, **described)
+
+    def _write_json(self, hid: str, obj: Any, source: str, max_bytes: int | None) -> Handle:
         # ``default=str`` keeps non-JSON-native types (datetime, Decimal, ...) from
         # crashing serialization, but they round-trip back as strings via get().
         rel = f"handles/{hid}.json"
-        path = self.root / rel
-        self._atomic(path, lambda tmp: tmp.write_text(json.dumps(obj, default=str),
-                                                     encoding="utf-8"))
-        return Handle(id=hid, kind="json", path=rel, source=source,
-                      **self._describe("json", path))
+        described = self._store(
+            "json", rel,
+            lambda tmp: tmp.write_text(json.dumps(obj, default=str), encoding="utf-8"),
+            max_bytes)
+        return Handle(id=hid, kind="json", path=rel, source=source, **described)
 
-    def _write_text(self, hid: str, obj: str, source: str) -> Handle:
+    def _write_text(self, hid: str, obj: str, source: str, max_bytes: int | None) -> Handle:
         rel = f"handles/{hid}.txt"
-        path = self.root / rel
-        self._atomic(path, lambda tmp: tmp.write_text(obj, encoding="utf-8"))
-        return Handle(id=hid, kind="text", path=rel, source=source,
-                      **self._describe("text", path))
+        described = self._store(
+            "text", rel, lambda tmp: tmp.write_text(obj, encoding="utf-8"), max_bytes)
+        return Handle(id=hid, kind="text", path=rel, source=source, **described)
 
-    def _describe(self, kind: str, path: Path) -> dict[str, Any]:
+    def _describe(self, kind: str, path: Path, *,
+                  written_here: bool = False) -> dict[str, Any]:
         """Derive every described field for ``kind`` from the bytes at ``path``.
 
         The single place metadata is produced: ``put``, ``adopt`` and manifest rehydration
         all route through here, so a handle's summary always describes the file, whoever
-        wrote it. The integrity digest is taken here too, alongside the describer, so it is
-        recorded at exactly the moment the metadata it protects is derived.
+        wrote it. The integrity digest is taken here too, just before the metadata it
+        protects is derived, so a change in between makes later reads fail. ``written_here``
+        says that this process has just produced the bytes, so it can parse them itself.
         """
         describer = self._DESCRIBERS.get(kind)
         if describer is None:
             raise ValueError(f"unknown handle kind: {kind!r}")
-        described = getattr(self, describer)(path)
-        described["digest"] = _digest_file(path)
-        return described
+        digest = _digest_file(path)  # first, so that a file which can't be opened raises OSError
+        if kind == "dataframe" and written_here:
+            described = parquet_worker.describe(path) | {"bytes": path.stat().st_size}
+        else:
+            described = getattr(self, describer)(path)
+        return described | {"digest": digest}
 
     def _describe_dataframe(self, path: Path) -> dict[str, Any]:
-        """Describe a parquet file without materializing it.
-
-        Schema and row count come from the footer; the preview decodes only the first
-        record batch of ``_PREVIEW_ROWS`` rows, never a whole row group (a row group in a
-        file sandboxed code wrote can be arbitrarily large). The preview text and the
-        schema listing are capped, because cell values and column names are untrusted and
-        this summary goes into model context.
-
-        Bounded: the preview text, the schema listing, and (via the footer-size guard
-        ``first_group_too_large``) the memory spent on the preview -- a first row group over
-        ``_MAX_PREVIEW_GROUP_BYTES`` is not decoded at all. Not bounded: footer parsing
-        itself, and the footer's own claims -- sizes are sandbox-authored, so a footer that
-        understates its row group defeats the guard (a disclosed residual).
-        """
-        import pyarrow.parquet as pq
-
-        pf = pq.ParquetFile(path)
-        n_rows = int(pf.metadata.num_rows)
-        schema_df = pf.schema_arrow.empty_table().to_pandas()
-        too_large = first_group_too_large(pf)
-        batch = (None if too_large is not None
-                 else next(pf.iter_batches(batch_size=_PREVIEW_ROWS), None))
-        shown = 0
-        preview = ""
-        if batch is not None:
-            head = batch.to_pandas()
-            shown = len(head)
-            preview = head.to_csv(index=False)
-        elif too_large is not None:
-            preview = (f"<preview omitted: first row group is {too_large} bytes; "
-                       f"inspect it in run_python>")
-        if len(preview) > _PREVIEW_CHARS:
-            preview = preview[:_PREVIEW_CHARS] + "\n"
-        # Caption the rows actually shown, not _PREVIEW_ROWS.
-        if n_rows > shown:
-            preview += f"... ({shown} of {n_rows} rows)"
-        dtypes = list(schema_df.dtypes.items())
-        return {
-            "bytes": path.stat().st_size,
-            "preview": preview,
-            "schema": {str(c)[:_MAX_COL_NAME_CHARS]: str(t)
-                       for c, t in dtypes[:_MAX_SCHEMA_COLS]},
-            "n_rows": n_rows,
-            "n_cols": int(len(dtypes)),
-        }
+        """Describe a Parquet file without opening it here: sandboxed code may have written it,
+        and pyarrow can crash on such a file (see ``parquet_worker``). Raises ``ValueError``
+        if it cannot be read safely."""
+        return self._parquet.describe(path) | {"bytes": path.stat().st_size}
 
     def _describe_textual(self, path: Path) -> dict[str, Any]:
         """Describe a json or text handle. One body serves both kinds: their summaries are
         identical, and two copies of this would drift the first time one format needed
         different preview handling.
 
-        Reads only the preview window, never the whole file: ``adopt`` routes
+        Reads only the two ends of the file, never the whole of it: ``adopt`` routes
         sandbox-authored files through here, and the container tier does not cap how large
         a file the child may write. ``f.read(n)`` on a text stream returns n *characters*
-        with multibyte sequences handled, and ``st_size`` is the file's byte length -- which
-        for the UTF-8 files ``put`` writes equals the encoded length of the text.
+        with multibyte sequences handled; ``newline=""`` stops newline translation, so the
+        characters shown account exactly for their bytes in the file.
         """
-        with path.open(encoding="utf-8") as f:
-            preview = f.read(_PREVIEW_CHARS)
-        return {"bytes": path.stat().st_size, "preview": preview}
+        with path.open(encoding="utf-8", newline="") as f:
+            start = f.read(_TEXT_WHOLE_CHARS + 1)
+        size = path.stat().st_size
+        if len(start) <= _TEXT_WHOLE_CHARS:
+            return {"bytes": size, "preview": start}
+        head = start[:_TEXT_END_CHARS]
+        with path.open("rb") as f:
+            f.seek(max(0, size - _TAIL_READ_BYTES))
+            # "ignore" drops the partial character the window may start in.
+            tail = f.read(_TAIL_READ_BYTES).decode("utf-8", errors="ignore")[-_TEXT_END_CHARS:]
+        return {"bytes": size, "preview": _head_tail(path.stem, head, tail, size),
+                "ends": (head, tail)}
 
     def _describe_binary(self, path: Path) -> dict[str, Any]:
         size = path.stat().st_size
@@ -352,8 +685,8 @@ class HandleStore:
         if hid.startswith("h") and hid[1:].isdigit():
             self._counter = max(self._counter, int(hid[1:]))
 
-    def _register_record(self, record: dict[str, Any]) -> Handle:
-        """Register a handle whose file already exists (manifest rehydration, or ``register``).
+    def _from_record(self, record: dict[str, Any]) -> Handle:
+        """The handle for a file that already exists (manifest rehydration, or ``register``).
 
         **The record is untrusted.** The manifest lives at ``<root>/.sheath/manifest.json``,
         which the container tier mounts read-only, but the local tier gives sandboxed code
@@ -367,7 +700,8 @@ class HandleStore:
 
         ``path`` goes through ``safe_path``, and the target must be a regular file -- a
         record pointing outside the root, at a missing file, or at a directory/FIFO/device
-        is rejected here rather than hung on or read later.
+        is rejected here rather than hung on or read later. ``OSError`` means the file could
+        not be opened, which says nothing of its content.
         """
         try:
             hid, kind, path, source = (record["id"], record["kind"], record["path"],
@@ -383,6 +717,8 @@ class HandleStore:
         # safe_path already resolved symlinks, so compare the unresolved path to catch them.
         if not resolved.is_file() or (self.root / path).is_symlink():
             raise ValueError(f"handle record path is not a regular file: {record!r}")
+        if not isinstance(source, str):
+            source = "unknown"
         # ``input_id`` is the one record field that cannot be derived from the bytes: it
         # names *which* host upload this file is, and losing it on rehydration would break
         # add_input's idempotency across restarts. It is carried, not believed -- Session
@@ -400,18 +736,40 @@ class HandleStore:
             else:
                 handle = Handle(id=hid, kind=kind, path=path, source=source,
                                 **self._describe(kind, resolved))
-        except (OSError, TypeError) as e:  # unreadable file, or an unusable id/kind type
+        except TypeError as e:  # an unusable id/kind type
             raise ValueError(f"invalid handle record {record!r}: {e}") from e
-        self._handles[handle.id] = handle
-        self._advance_counter(handle.id)
         return handle
 
     def register(self, record: dict[str, Any]) -> Handle:
         """Register a handle whose file already exists; persists the manifest."""
+        try:
+            handle = self._from_record(record)
+        except OSError as e:
+            raise ValueError(f"invalid handle record {record!r}: {e}") from e
         with self._lock:
-            handle = self._register_record(record)
-            self._save_manifest()
-            return handle
+            if handle.id.casefold() in self._checking:
+                raise HandleIdReuseError(handle.id)
+            self._advance_counter(handle.id)
+            self._commit(handle, previous=self._handles.get(handle.id))
+        return handle
+
+    def _commit_checked(self, handle: Handle, *, created: bool) -> Handle:
+        """Turn the claim on ``handle.id`` into the handle, in one step."""
+        with self._creating():
+            self._advance_counter(handle.id)
+            self._commit(handle, previous=None, created=created)
+            del self._checking[handle.id.casefold()]
+        return handle
+
+    def _drop_claim(self, hid: str, claim: object, created: Path | None = None) -> None:
+        """After a failure: free ``hid`` and remove the file ``created`` for it, in one step. Does
+        nothing if the call that made ``claim`` never got the id."""
+        with self._lock:
+            if self._checking.get(hid.casefold()) is not claim:
+                return
+            del self._checking[hid.casefold()]
+            if created is not None and hid not in self._handles:
+                created.unlink(missing_ok=True)
 
     def adopt(self, *, id: str, kind: str, path: str, source: str) -> Handle:
         """Register a file written by sandboxed code, deriving its metadata here.
@@ -422,25 +780,29 @@ class HandleStore:
         falsely. Handles are immutable: adopting an id that already exists is refused, so
         the record for a handle the child did not create cannot be repointed.
         """
-        with self._lock:
-            if id in self._handles:
-                raise HandleIdReuseError(id)
-            describer = self._DESCRIBERS.get(kind)
-            if describer is None:
-                raise ValueError(f"unknown handle kind: {kind!r}")
-            resolved = safe_path(self.root, path)  # raises PathEscapesRootError -> ValueError subclass
-            # A directory, symlink, FIFO or device would hang or mislead the describer. safe_path
-            # already resolved symlinks, so compare against the unresolved path to catch them.
-            if not resolved.is_file() or (self.root / path).is_symlink():
-                raise ValueError(f"handle record path is not a regular file: {path!r}")
+        claim = object()
+        try:
+            with self._lock:
+                if id in self._handles or id.casefold() in self._checking:
+                    raise HandleIdReuseError(id)
+                if kind not in self._DESCRIBERS:
+                    raise ValueError(f"unknown handle kind: {kind!r}")
+                resolved = safe_path(self.root, path)  # PathEscapesRootError is a ValueError
+                # A directory, symlink, FIFO or device would hang or mislead the describer.
+                # safe_path already resolved symlinks, so compare against the unresolved path to
+                # catch them.
+                if not resolved.is_file() or (self.root / path).is_symlink():
+                    raise ValueError(f"handle record path is not a regular file: {path!r}")
+                self._checking[id.casefold()] = claim
             described = self._describe(kind, resolved)
-            handle = Handle(id=id, kind=kind, path=path, source=source, **described)
-            self._handles[id] = handle
-            self._advance_counter(id)
-            self._save_manifest()
-            return handle
+            return self._commit_checked(
+                Handle(id=id, kind=kind, path=path, source=source, **described), created=False)
+        except BaseException:
+            self._drop_claim(id, claim)
+            raise
 
-    def adopt_file(self, *, id: str, kind: str, src: Path, source: str) -> Handle:
+    def adopt_file(self, *, id: str, kind: str, src: Path, source: str,
+                   note: str | None = None) -> Handle:
         """Move a payload sandboxed code wrote in its run directory into ``handles/`` and
         register it, deriving every described field here.
 
@@ -450,35 +812,72 @@ class HandleStore:
         copied, so a multi-gigabyte save costs nothing. Call only when no sandboxed code is
         running. A payload that cannot be described is deleted and the call raises.
         """
-        with self._lock:
-            if not isinstance(id, str) or not HANDLE_ID_RE.match(id):
-                raise ValueError(f"invalid handle id {id!r}: use letters, digits, '_', '-', "
-                                 f"'.', starting with a letter or digit, at most 64 chars")
-            ext = _KIND_EXT.get(kind) if isinstance(kind, str) else None
-            if ext is None:
-                raise ValueError(f"unknown handle kind: {kind!r}")
-            rel = f"handles/{id}{ext}"
-            dst = self.root / rel
-            if id in self._handles or os.path.lexists(dst):
-                raise HandleIdReuseError(id)
-            try:
-                st = os.lstat(src)
-            except OSError as e:
-                raise ValueError(f"handle payload is missing: {e}") from e
-            if not stat.S_ISREG(st.st_mode):
-                raise ValueError("handle payload is not a regular file")
-            os.rename(src, dst)
+        if not isinstance(id, str) or not HANDLE_ID_RE.fullmatch(id):
+            raise ValueError(f"invalid handle id {id!r}: use letters, digits, '_', '-', "
+                             f"'.', starting with a letter or digit, at most 64 chars")
+        ext = _KIND_EXT.get(kind) if isinstance(kind, str) else None
+        if ext is None:
+            raise ValueError(f"unknown handle kind: {kind!r}")
+        rel = f"handles/{id}{ext}"
+        dst = self.root / rel
+        claim = object()
+        try:
+            with self._lock:
+                if (id in self._handles or id.casefold() in self._checking
+                        or os.path.lexists(dst)):
+                    raise HandleIdReuseError(id)
+                try:
+                    st = os.lstat(src)
+                except OSError as e:
+                    raise ValueError("handle payload is missing") from e
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError("handle payload is not a regular file")
+                self._checking[id.casefold()] = claim  # from here on, what is at dst is ours
+                os.rename(src, dst)
             try:
                 os.chmod(dst, 0o644)
                 described = self._describe(kind, dst)
+            except ParquetWorkerUnavailableError as e:
+                raise ValueError(f"the file could not be checked and was not kept: {e}") from e
             except Exception as e:  # noqa: BLE001 - a describer may raise anything on hostile bytes
-                dst.unlink(missing_ok=True)
                 raise ValueError(f"unreadable {kind} handle payload: {e}") from e
             handle = Handle(id=id, kind=kind, path=rel,
                             source=str(source)[:_MAX_SOURCE_CHARS], **described)
-            self._handles[id] = handle
-            self._advance_counter(id)
-            self._save_manifest()
+            if isinstance(note, str) and note:  # sandbox-authored: a capped string or nothing
+                handle.note = note[:_MAX_NOTE_CHARS]
+            return self._commit_checked(handle, created=True)
+        except BaseException:
+            self._drop_claim(id, claim, created=dst)
+            raise
+
+    def adopt_output(self, src: Path, source: str, *, cut: bool = False) -> Handle:
+        """Move a text file this process wrote (a script's full output) into ``handles/`` and
+        register it under the next automatic id. ``cut`` says it holds only the start of the
+        output. If this raises, the file may be gone, but no handle or id was used."""
+        with self._creating():
+            if not stat.S_ISREG(os.lstat(src).st_mode):
+                raise ValueError("the output is not a regular file")
+            counter = self._counter
+            try:
+                hid = self._new_id()
+                while os.path.lexists(self.dir / f"{hid}.txt"):   # a file without a record
+                    hid = self._new_id()
+                rel = f"handles/{hid}.txt"
+                dst = self.root / rel
+                os.rename(src, dst)
+                try:
+                    os.chmod(dst, 0o644)
+                    handle = Handle(id=hid, kind="text", path=rel, source=source,
+                                    **self._describe("text", dst))
+                    if cut:
+                        handle.note = f"only the first {handle.bytes} bytes of the output"
+                    self._commit(handle, previous=None)
+                except BaseException:
+                    dst.unlink(missing_ok=True)
+                    raise
+            except BaseException:
+                self._counter = counter
+                raise
             return handle
 
     def put_input(self, *, path: str, source: str, input_id: str,
@@ -493,11 +892,11 @@ class HandleStore:
 
         ``size`` and ``preview`` are accepted for call compatibility but **ignored**: like
         every other handle, an input's described fields are derived here from the bytes on
-        disk, by the one describer that ``_register_record`` also uses on rehydration. That
+        disk, by the one describer that ``_from_record`` also uses on rehydration. That
         parity is what lets a reopened store reproduce the record exactly instead of
         believing the (child-writable) manifest.
         """
-        with self._lock:
+        with self._creating():
             existing = self.inputs().get(input_id)
             if existing is not None and not replace:
                 return existing
@@ -509,8 +908,7 @@ class HandleStore:
             handle = Handle(id=hid, kind="binary", path=path, source=source, input_id=input_id,
                             description=description,
                             **self._describe_input(resolved, content_type))
-            self._handles[handle.id] = handle
-            self._save_manifest()
+            self._commit(handle, previous=self._handles.get(hid))
             return handle
 
     def _describe_input(self, path: Path, content_type: str | None) -> dict[str, Any]:
@@ -549,13 +947,14 @@ class HandleStore:
         return self.dir / "_manifest.json"
 
     def _save_manifest(self) -> None:
-        """Persist {id: summary} atomically so a new HandleStore on this root can rehydrate.
+        """Persist {id: record} atomically so a new HandleStore on this root can rehydrate.
 
         Lives under ``.sheath/``, which sandboxed code cannot write in the container tier.
         Rewrites the whole manifest on every mutation -- fine at handle frequency.
         """
         with self._lock:
-            payload = json.dumps(self.manifest())
+            payload = json.dumps(
+                self._unread | {hid: h.record() for hid, h in self._handles.items()})
             self._atomic(self._manifest_file,
                          lambda tmp: tmp.write_text(payload, encoding="utf-8"))
 
@@ -594,14 +993,49 @@ class HandleStore:
             migrating = records is not None
         if records is None:
             return
-        for record in records.values():
+        # The files of these may be fine, so their records are kept for the next time.
+        later: dict[str, Any] = {}
+        problem = None   # why no more dataframes are read
+        reason = None    # of the first one left out
+        spent = 0.0
+        for hid, record in records.items():
+            is_frame = isinstance(record, dict) and record.get("kind") == "dataframe"
+            if is_frame and problem is None and spent > _MAX_RELOAD_S:
+                problem = f"reading the others took more than {_MAX_RELOAD_S:g} s"
+            if is_frame and problem is not None:
+                later[hid] = record
+                reason = reason or problem
+                continue
+            started = time.monotonic()
             try:
-                self._register_record(record)
+                handle = self._from_record(record)
+                self._handles[handle.id] = handle
+                self._advance_counter(handle.id)
+            except ParquetWorkerUnavailableError as e:
+                problem = str(e)
+                later[hid] = record
+                reason = reason or problem
+            except (ParquetReaderFailedError, OSError) as e:
+                later[hid] = record
+                reason = reason or str(e)
             except Exception:  # noqa: BLE001 - a describer may raise anything on a corrupt file
                 continue
+            finally:
+                spent += time.monotonic() - started if is_frame else 0
+        if later:
+            self._unread = later
+            for hid in later:
+                self._advance_counter(hid)
+            _log.warning("%d handle(s) are not available in this session (%s); they "
+                         "stay in the manifest", len(later), reason)
         if migrating:
             self._save_manifest()
             self._legacy_manifest_file.unlink(missing_ok=True)
+
+    def inspect_dataframe(self, handle_id: str, rows: int, stats: bool) -> dict[str, Any]:
+        """The first rows and column statistics of a dataframe handle; see
+        ``ParquetWorker.inspect``."""
+        return self._parquet.inspect(self.verify(handle_id), rows, stats)
 
     def verify(self, handle_id: str) -> Path:
         """Digest-check a handle and return its absolute path, without loading it."""
@@ -613,17 +1047,46 @@ class HandleStore:
         self._verify_digest(handle, path)
         return path
 
+    def file_check(self) -> HandleFileCheck:
+        """A check of the files of the handles held now; see ``HandleFileCheck``."""
+        with self._lock:
+            handles = list(self._handles.values())
+        return HandleFileCheck(self.root, handles)
+
+    def verify_file(self, rel: str, *, fd: int | None = None) -> None:
+        """Digest-check the file at ``rel``, a path relative to the root, if it belongs to a
+        handle; do nothing for any other file. Raises ``HandleTamperedError``. With ``fd``,
+        the open file is checked, so the caller reads what was checked. A file that is missing
+        or cannot be read passes: whoever reads it next reports why."""
+        try:
+            self.file_check().check(rel, fd)
+        except HandleUncheckedError:
+            pass
+
     def get(self, handle_id: str) -> Any:
+        """The stored value. A dataframe is first loaded by a separate process, since sandboxed
+        code may have written the file. ``ParquetRefusedError`` (a ``ValueError``) is raised if
+        that fails, needs more than 4 GiB of memory, or takes more than a few seconds."""
         path = self.verify(handle_id)
         handle = self._handles[handle_id]
         if handle.kind == "dataframe":
-            import pandas as pd
-            return pd.read_parquet(path)
+            try:
+                with path.open("rb") as file:
+                    self._parquet.check(path, file)
+                    self.verify(handle_id)
+                    return parquet_worker.load(file)
+            except (MemoryError, HandleTamperedError):
+                raise
+            except Exception as e:  # noqa: BLE001 - pandas and pyarrow raise many types
+                error = type(e) if isinstance(e, ParquetRefusedError) else ParquetRefusedError
+                raise error(f"cannot read handle {handle_id!r}: {str(e)[:_MAX_NOTE_CHARS]}; "
+                            "use run_python to work with it") from None
         if handle.kind == "json":
             return json.loads(path.read_text(encoding="utf-8"))
         if handle.kind == "binary":
             return str(path)  # binary content is opened by a library; hand back the path
-        return path.read_text(encoding="utf-8")
+        with path.open(encoding="utf-8", newline="") as f:  # keep line endings as they are
+            return f.read()
 
     def _verify_digest(self, handle: Handle, path: Path) -> None:
         """Fail closed if a handle's bytes changed since its metadata was derived.
@@ -642,6 +1105,11 @@ class HandleStore:
             return
         if _digest_file(path) != handle.digest:
             raise HandleTamperedError(handle.id, handle.path)
+
+    def find(self, handle_id: str) -> Handle | None:
+        """The handle with this id, or ``None``. Unlike ``manifest_handles``, it never waits for
+        another thread that is storing something."""
+        return self._handles.get(handle_id)
 
     def summary(self, handle_id: str) -> dict[str, Any]:
         with self._lock:

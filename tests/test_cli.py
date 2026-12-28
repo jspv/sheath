@@ -98,3 +98,25 @@ def test_bare_form_keeps_the_session_dir(tmp_path, capsys):
     assert code == 0
     session = out.split("[session: ", 1)[1].split("]", 1)[0]
     assert Path(session).exists()
+
+
+def test_result_warnings_go_to_stderr(tmp_path, capsys):
+    from sheath.api import Result
+    from sheath.cli import _print_result
+
+    code = _print_result(Result("answer", {}, [], tmp_path, warnings=["t: too big", "u: too big"]))
+    captured = capsys.readouterr()
+    assert code == 0
+    assert captured.err == "[warning: t: too big]\n[warning: u: too big]\n"
+    assert "[warning:" not in captured.out
+
+
+def test_cli_exits_1_when_incomplete(tmp_path, capsys):
+    """A run cut off at the default 40 round-trips: its partial answer is still printed."""
+    client = StubChatClient([tool_call("list_files", {"path": "."})] * 40 + [text("partial")])
+    code = run_cli(["go", "--root", str(tmp_path / "r")], client=client)
+    out = capsys.readouterr().out
+    assert code == 1
+    assert out.startswith("partial\n")
+    assert ("[run did not complete: incomplete: the tool-loop limit was reached before the "
+            "agent finished]") in out

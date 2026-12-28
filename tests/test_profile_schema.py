@@ -367,3 +367,13 @@ def test_case_schema_is_valid_and_documented():
         "answer_contains", "answer_not_contains", "answer_matches", "tool_called",
         "tool_not_called", "file_exists", "handle_kind"}
     assert all(sub.get("description") for sub in schema["properties"].values())
+
+
+def test_transcript_is_an_agent_setting():
+    schema = profile_schema()
+    agent, limits = (schema["properties"][t]["properties"] for t in ("agent", "limits"))
+    assert agent["transcript"]["enum"] == ["full", "metadata", "off"]
+    assert agent["transcript"]["default"] == "full" and agent["transcript"]["description"]
+    assert "transcript" not in limits
+    assert _accepts(schema, BASE.replace('name = "a"', 'name = "a"\n    transcript = "off"'))
+    assert not _accepts(schema, BASE.replace('name = "a"', 'name = "a"\n    transcript = "loud"'))

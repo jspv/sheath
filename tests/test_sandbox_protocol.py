@@ -144,9 +144,9 @@ def test_emit_over_the_cap_is_rejected(tmp_path):
 def test_stdout_is_capped(tmp_path):
     sb, _ = _sandbox(tmp_path / "root")
     res = sb.run_code("print('A' * 5_000_000)\n")
-    assert len(res.stdout) < 9000
+    assert len(res.stdout) < 10_500
     assert "bytes of output omitted" in res.stdout
-    assert len(json.dumps(res.result)) < 9000
+    assert len(json.dumps(res.result)) < 10_500
 
 
 def test_timeout_is_reported(tmp_path):

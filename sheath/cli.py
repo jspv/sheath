@@ -85,6 +85,8 @@ def _print_result(result) -> int:
         print(result.final_text)
     if result.error:
         print(f"\n[run did not complete: {result.error}]")
+    for warning in result.warnings:
+        print(f"[warning: {warning}]", file=sys.stderr)
     print(f"\n[session: {result.session_dir}]")
     return 1 if result.error else 0
 

@@ -30,6 +30,7 @@ from .sandbox import (
     _LaunchResult,
     _OrchestratedSandbox,
     _RunContext,
+    _spooled,
     SandboxQuarantinedError,
 )
 
@@ -123,7 +124,8 @@ class ContainerSandbox(_OrchestratedSandbox):
         name = f"sheath-{secrets.token_hex(8)}"
         argv = self._build_run_argv(ctx, tag, layer, name=name)
         run = run_bounded(argv, timeout=ctx.config.timeout_s,
-                          cap=ctx.config.max_output_bytes)
+                          cap=ctx.config.max_output_bytes, spool_dir=ctx.spool_dir,
+                          spool_cap=self.limits.max_spool_bytes)
         if run.timed_out:
             # Killing the runtime CLI does not stop the container: remove it by name. If that
             # fails the container may still be running in the bind-mounted root, so the run
@@ -132,10 +134,11 @@ class ContainerSandbox(_OrchestratedSandbox):
             if note:
                 self._orphans.append(name)
             return _LaunchResult(run.stdout, run.stderr + "\nsheath: killed (timeout)" + note,
-                                 -1, killed_by="timeout", orphaned=bool(note))
+                                 -1, killed_by="timeout", orphaned=bool(note), **_spooled(run))
         # 137 == 128 + SIGKILL: the runtime killed the container, typically the memory cap.
         killed_by = "killed" if run.returncode == 137 else None
-        return _LaunchResult(run.stdout, run.stderr, run.returncode, killed_by=killed_by)
+        return _LaunchResult(run.stdout, run.stderr, run.returncode, killed_by=killed_by,
+                             **_spooled(run))
 
     def check_quarantine(self) -> None:
         """Refuse while a container from a timed-out run may still be running.

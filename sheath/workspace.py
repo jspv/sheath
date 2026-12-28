@@ -20,7 +20,7 @@ from pathlib import Path
 from .paths import validate_segment
 
 PROTECTED_DIRS: tuple[str, ...] = ("handles", "inputs", ".scripts", ".sheath")
-_STATE = ".sheath"
+STATE_DIR = ".sheath"   # sheath's own state, never shown to the model
 _STATE_SUBDIRS: tuple[str, ...] = ("tmp", "runs")
 
 
@@ -54,7 +54,7 @@ def verify_layout(root: Path | str) -> None:
     for name in PROTECTED_DIRS:
         _require_real_dir(root / name, name, root)
     for sub in _STATE_SUBDIRS:
-        _require_real_dir(root / _STATE / sub, f"{_STATE}/{sub}", root)
+        _require_real_dir(root / STATE_DIR / sub, f"{STATE_DIR}/{sub}", root)
 
 
 def ensure_layout(root: Path | str) -> None:
@@ -65,61 +65,103 @@ def ensure_layout(root: Path | str) -> None:
         path = root / name
         if not os.path.lexists(path):
             path.mkdir()
-    if _is_real_dir(root / _STATE):
+    if _is_real_dir(root / STATE_DIR):
         for sub in _STATE_SUBDIRS:
-            path = root / _STATE / sub
+            path = root / STATE_DIR / sub
             if not os.path.lexists(path):
                 path.mkdir()          # no parents: .sheath was just proven a real directory
     verify_layout(root)
 
 
-def is_protected(root: Path | str, resolved: Path) -> bool:
-    """Whether an already-resolved path lies in (or is) a protected directory of ``root``.
+class ProtectedFiles:
+    """Tells which protected directory of ``root``, if any, holds a file.
 
-    Decides by filesystem identity (st_dev, st_ino) rather than spelling, to catch
-    case-variant paths on case-insensitive filesystems.
+    Decides by filesystem identity (st_dev, st_ino) rather than spelling: a path in another
+    letter case names the same directory on a case-insensitive filesystem, and a hard link is
+    the same file under another name. The directories are looked at once, when this is made, and
+    their files at most once, so make it for one operation and use it for many files.
     """
-    root = Path(root).resolve()
-    resolved = Path(resolved)
 
-    # Try the cheap path check first
-    try:
-        parts = resolved.relative_to(root).parts
-    except ValueError:
-        return False
+    def __init__(self, root: Path | str, among: tuple[str, ...] = PROTECTED_DIRS) -> None:
+        self._root = Path(root).resolve()
+        self._ids: dict[tuple[int, int], str] = {}
+        for name in among:
+            try:
+                st = os.lstat(self._root / name)
+            except OSError:
+                continue
+            self._ids[(st.st_dev, st.st_ino)] = name
+        self._tops: dict[str, str | None] = {name: name for name in among}
+        self._linked: dict[tuple[int, int], str] | None = None
+        self._unlisted: str | None = None   # a directory that could not be listed
 
-    if not parts:
-        return False
-
-    # Cheap check: if the first component matches by name, it's protected
-    if parts[0] in PROTECTED_DIRS:
-        return True
-
-    # Expensive check: if the first component is the same inode as a protected dir,
-    # it's protected (handles case-insensitive filesystems)
-    first_component = root / parts[0]
-
-    # If the path doesn't exist, it's not protected
-    try:
-        first_st = os.lstat(first_component)
-    except OSError:
-        return False
-
-    # Compare inode identity against each protected directory
-    for protected_name in PROTECTED_DIRS:
+    def holding(self, path: Path, st: os.stat_result | None = None) -> str | None:
+        """The protected directory that ``path`` lies in, or is; else ``None``. ``path`` must be
+        absolute with its symlinks resolved. With ``st``, the file's own status (best taken from
+        the open descriptor), a hard link to a file in one counts too."""
         try:
-            protected_st = os.lstat(root / protected_name)
-            if (first_st.st_dev == protected_st.st_dev and
-                first_st.st_ino == protected_st.st_ino):
-                return True
-        except OSError:
-            continue
+            parts = Path(path).relative_to(self._root).parts
+        except ValueError:
+            parts = ()
+        if parts:
+            top = parts[0]
+            if top not in self._tops:
+                try:
+                    own = os.lstat(self._root / top)
+                    self._tops[top] = self._ids.get((own.st_dev, own.st_ino))
+                except OSError:
+                    return None
+            if self._tops[top] is not None:
+                return self._tops[top]
+        if st is None or st.st_nlink < 2 or stat.S_ISDIR(st.st_mode):
+            return None
+        return self._links().get((st.st_dev, st.st_ino), self._unlisted)
 
-    return False
+    def names_suffice(self) -> bool:
+        """Whether leaving out the directories by their own names leaves out all they hold: no
+        file in them has a second name, and none was renamed to another letter case."""
+        return (not self._links() and self._unlisted is None
+                and set(self._ids.values()) <= set(os.listdir(self._root)))
+
+    def _links(self) -> dict[tuple[int, int], str]:
+        """The files in the directories that have a second name somewhere, by identity. If a
+        directory cannot be listed, any file with a second name counts as being in it."""
+        if self._linked is None:
+            self._linked = {}
+            for name in self._ids.values():
+                pending = [self._root / name]
+                while pending:
+                    folder = pending.pop()
+                    try:
+                        entries = os.listdir(folder)
+                    except FileNotFoundError:   # removed meanwhile
+                        continue
+                    except OSError:
+                        self._unlisted = name
+                        continue
+                    for entry in entries:
+                        try:
+                            st = os.lstat(folder / entry)
+                        except FileNotFoundError:
+                            continue
+                        except OSError:
+                            self._unlisted = name
+                            continue
+                        if stat.S_ISDIR(st.st_mode):
+                            pending.append(folder / entry)
+                        elif st.st_nlink > 1:
+                            self._linked[(st.st_dev, st.st_ino)] = name
+        return self._linked
+
+
+def is_protected(root: Path | str, resolved: Path) -> bool:
+    """Whether an already-resolved path lies in (or is) a protected directory of ``root``,
+    however it is spelled. A hard link needs ``ProtectedFiles.holding`` with its status."""
+    return ProtectedFiles(root).holding(resolved) is not None
 
 
 def state_dir(root: Path | str) -> Path:
-    return Path(root).resolve() / _STATE
+    return Path(root).resolve() / STATE_DIR
 
 
 def _state_subdir(root: Path | str, sub: str) -> Path:
@@ -129,12 +171,12 @@ def _state_subdir(root: Path | str, sub: str) -> Path:
     level and put parent-owned files wherever it points.
     """
     root = Path(root).resolve()
-    state = root / _STATE
-    _require_real_dir(state, _STATE, root)
+    state = root / STATE_DIR
+    _require_real_dir(state, STATE_DIR, root)
     path = state / sub
     if not os.path.lexists(path):
         path.mkdir()
-    _require_real_dir(path, f"{_STATE}/{sub}", root)
+    _require_real_dir(path, f"{STATE_DIR}/{sub}", root)
     return path
 
 

@@ -10,6 +10,7 @@ sheath = "0.5.1"
 
 [config]
 "agent.bundles" = ["code", "files"]
+"agent.transcript" = "full"
 "behaviors.plan" = true
 "behaviors.todos" = true
 "behaviors.verify" = true
@@ -53,7 +54,7 @@ sheath = "0.5.1"
 "sandbox.max_cpus" = 2.0
 "sandbox.max_file_size_mb" = 512
 "sandbox.max_memory_mb" = 1024
-"sandbox.max_output_bytes" = 8192
+"sandbox.max_output_bytes" = 10000
 "sandbox.network" = false
 "sandbox.pip_packages" = []
 "sandbox.preinstalled" = ["pandas", "pyarrow", "numpy", "httpx"]
@@ -344,7 +345,8 @@ Search files under `path` for the regex `pattern`. output="hits" returns
 file/line/col/text hits (`line` is 1-based); with `context` > 0 (max 10) each hit also
 carries `before` and `after` neighbouring lines. output="files" returns just the
 matching files and output="count" each file's matching-line count; `max_matches`
-then caps the number of files.'''
+then caps the number of files. A file that was altered or could not be checked is
+listed with an "error" instead of its matches.'''
 parameters = '''
 {
  "properties": {

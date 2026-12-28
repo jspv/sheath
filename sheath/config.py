@@ -8,6 +8,15 @@ from pathlib import Path
 from typing import Literal
 
 
+TRANSCRIPT_MODES = ("full", "metadata", "off")
+
+
+def check_transcript_mode(mode: object) -> None:
+    if not isinstance(mode, str) or mode not in TRANSCRIPT_MODES:
+        raise ValueError(f"SheathConfig.transcript must be one of "
+                         f"{', '.join(map(repr, TRANSCRIPT_MODES))}, got {mode!r}")
+
+
 def _default_sandbox_backend() -> str:
     """Shipped default: the container tier, i.e. real isolation.
 
@@ -52,7 +61,9 @@ class SandboxConfig:
     require_isolation: bool = False        # refuse to run without a real boundary
     build_on_demand: bool | None = None    # None -> auto: build unless require_isolation
     build_timeout_s: float = 900.0         # bound on image build + pip layer provisioning
-    max_output_bytes: int = 8192           # per stream (stdout, stderr): head + tail kept
+    # Per stream (stdout, stderr): head + tail shown. A longer stream is kept whole in a handle,
+    # up to SheathConfig.max_spill_bytes.
+    max_output_bytes: int = 10_000
 
     @property
     def effective_build_on_demand(self) -> bool:
@@ -94,7 +105,8 @@ class DocumentConfig:
 class SheathConfig:
     model: str = "gpt-6.1-sol"  # only used by the built-in OpenAI client; ignored when you inject a client
     spill_threshold_bytes: int = 8192          # lower edge: tool returns over this become handles
-    max_spill_bytes: int = 100 * 1024 * 1024   # upper edge: a return over this is rejected, not stored
+    max_spill_bytes: int = 100 * 1024 * 1024   # upper edge: a return over this is rejected, not stored;
+                                               # saved script output is cut to it
     max_context_window_tokens: int = 128_000
     max_output_tokens: int = 4096
     # Compaction (the framework's context-window strategy). The input budget is the window
@@ -131,3 +143,10 @@ class SheathConfig:
     fetch: FetchConfig = field(default_factory=FetchConfig)
     search: SearchConfig = field(default_factory=SearchConfig)
     documents: DocumentConfig = field(default_factory=DocumentConfig)
+    # The session transcript, <root>/.sheath/transcript.jsonl: an audit log of the run that is
+    # kept or deleted with the workspace. "metadata" leaves out all content (task, text,
+    # arguments, results, previews, column names); "off" writes no file.
+    transcript: Literal["full", "metadata", "off"] = "full"
+
+    def __post_init__(self) -> None:
+        check_transcript_mode(self.transcript)

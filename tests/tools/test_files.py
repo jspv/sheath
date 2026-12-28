@@ -397,3 +397,194 @@ def test_edit_file_preview_is_bounded(tmp_path):
     out = edit_file(sess, "a.txt", "start", "\n".join("y" * 200 for _ in range(500)))
     assert len(out) <= 4200
     assert "preview truncated" in out
+
+
+# -- handle files are refused once altered ---------------------------------------------
+
+
+def _tampered(tmp_path, *, tamper=True):
+    """A session holding one text handle, altered on disk after it was stored."""
+    sess = _session(tmp_path)
+    handle = sess.store.put("alpha original\n", source="t")
+    if tamper:
+        (sess.root / handle.path).write_text("alpha forged!!\n", encoding="utf-8")
+    return sess, handle
+
+
+def test_read_file_refuses_a_tampered_handle(tmp_path):
+    sess, h = _tampered(tmp_path)
+    with pytest.raises(ValueError, match="changed on disk"):
+        read_file(sess, h.path)
+
+
+def test_read_file_refuses_a_tampered_handle_under_any_spelling(tmp_path):
+    sess, h = _tampered(tmp_path)
+    name = h.path.split("/")[1]
+    (sess.root / "outputs").mkdir(exist_ok=True)
+    (sess.root / "linked").symlink_to(sess.root / "handles")
+    os.link(sess.root / h.path, sess.root / "outputs/hard.txt")
+    spellings = [f"./{h.path}", f"outputs/../{h.path}", str(sess.root / h.path),
+                 f"linked/{name}", "outputs/hard.txt"]
+    if (sess.root / h.path.upper()).exists():   # a case-insensitive filesystem
+        spellings.append(h.path.upper())
+    for spelling in spellings:
+        with pytest.raises(ValueError, match="changed on disk"):
+            read_file(sess, spelling)
+
+
+def test_read_file_refuses_a_handle_path_redirected_to_another_file(tmp_path):
+    sess, h = _tampered(tmp_path, tamper=False)
+    (sess.root / "forged.txt").write_text("alpha forged!!\n", encoding="utf-8")
+    (sess.root / h.path).unlink()
+    (sess.root / h.path).symlink_to(sess.root / "forged.txt")
+    with pytest.raises(ValueError, match="changed on disk"):
+        read_file(sess, h.path)
+
+
+def test_read_file_refuses_a_tampered_binary_looking_handle_and_input(tmp_path):
+    sess, h = _tampered(tmp_path)
+    (sess.root / h.path).write_bytes(b"\0forged")
+    with pytest.raises(ValueError, match="changed on disk"):
+        read_file(sess, h.path)
+    upload = sess.add_input(b"a,b\n1,2\n", input_id="u1", name="u.csv")
+    assert read_file(sess, upload.path) == "a,b\n1,2\n"
+    os.chmod(sess.root / upload.path, 0o644)
+    (sess.root / upload.path).write_text("a,b\n9,9\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="changed on disk"):
+        read_file(sess, upload.path)
+
+
+def test_read_file_reads_the_file_it_checked(tmp_path, monkeypatch):
+    sess, h = _tampered(tmp_path, tamper=False)
+    real = sess.store.verify_file
+
+    def check_then_swap(rel, **kwargs):
+        real(rel, **kwargs)
+        other = sess.root / "other.txt"
+        other.write_text("alpha forged!!\n", encoding="utf-8")
+        os.replace(other, sess.root / h.path)
+
+    monkeypatch.setattr(sess.store, "verify_file", check_then_swap)
+    assert read_file(sess, h.path) == "alpha original\n"
+
+
+def test_verify_file_ignores_other_missing_and_digestless_files(tmp_path):
+    sess, h = _tampered(tmp_path)
+    write_file(sess, "plain.txt", "x\n")
+    sess.store.verify_file("plain.txt")
+    sess.store.verify_file("no/such/file")
+    sess.store.manifest_handles()[h.id].digest = None
+    sess.store.verify_file(h.path)
+
+
+def test_missing_handle_file_keeps_the_usual_error(tmp_path):
+    sess, h = _tampered(tmp_path)
+    (sess.root / h.path).unlink()
+    sess.store.verify_file(h.path)
+    with pytest.raises(FileNotFoundError):
+        read_file(sess, h.path)
+
+
+def test_ordinary_files_are_unaffected(tmp_path):
+    sess, h = _tampered(tmp_path, tamper=False)
+    assert read_file(sess, h.path) == "alpha original\n"   # an intact handle
+    write_file(sess, "notes.txt", "one\n")
+    write_file(sess, "notes.txt", "two\n")
+    assert read_file(sess, "notes.txt") == "two\n"
+
+
+def test_edit_file_refuses_a_hard_link_to_a_tampered_handle(tmp_path):
+    # edit_file replies with the lines around the edit; handles/ itself is already refused.
+    sess, h = _tampered(tmp_path)
+    (sess.root / "outputs").mkdir(exist_ok=True)
+    os.link(sess.root / h.path, sess.root / "outputs/hard.txt")
+    with pytest.raises(ValueError, match="changed on disk") as error:
+        edit_file(sess, "outputs/hard.txt", "alpha", "beta")
+    assert "forged" not in str(error.value)
+    assert (sess.root / "outputs/hard.txt").read_text() == "alpha forged!!\n"
+
+
+def test_edit_file_refuses_the_file_a_handle_path_was_redirected_to(tmp_path):
+    sess, h = _tampered(tmp_path, tamper=False)
+    (sess.root / "forged.txt").write_text("alpha forged!!\n", encoding="utf-8")
+    (sess.root / h.path).unlink()
+    (sess.root / h.path).symlink_to(sess.root / "forged.txt")
+    with pytest.raises(ValueError, match="changed on disk"):
+        edit_file(sess, "forged.txt", "alpha", "beta")
+
+
+def test_edit_file_edits_a_link_to_an_intact_handle_without_touching_it(tmp_path):
+    sess, h = _tampered(tmp_path, tamper=False)
+    (sess.root / "outputs").mkdir(exist_ok=True)
+    os.link(sess.root / h.path, sess.root / "outputs/hard.txt")
+    assert "beta original" in edit_file(sess, "outputs/hard.txt", "alpha", "beta")
+    assert sess.store.get(h.id) == "alpha original\n"
+
+
+# -- sheath's own state is never read, however the path is spelled ---------------------
+
+_STATE_FILE = ".sheath/transcript.jsonl"
+
+
+def _with_state(tmp_path):
+    sess = _session(tmp_path)
+    (sess.root / _STATE_FILE).write_text("SENSITIVE needle\n", encoding="utf-8")
+    (sess.root / "outputs").mkdir(exist_ok=True)
+    os.link(sess.root / _STATE_FILE, sess.root / "outputs/hard.txt")
+    (sess.root / "outputs/soft").symlink_to(sess.root / ".sheath")
+    (sess.root / "outputs/soft.txt").symlink_to(sess.root / _STATE_FILE)
+    return sess
+
+
+def _state_paths(sess):
+    paths = [_STATE_FILE, "./outputs/../.sheath/transcript.jsonl", str(sess.root / _STATE_FILE),
+             "outputs/hard.txt", "outputs/soft/transcript.jsonl", "outputs/soft.txt"]
+    if (sess.root / ".SHEATH").exists():   # a case-insensitive filesystem
+        paths += [".SHEATH/transcript.jsonl", ".Sheath/TRANSCRIPT.JSONL", "OUTPUTS/HARD.TXT"]
+    return paths
+
+
+def test_read_file_refuses_state_dir(tmp_path):
+    sess = _with_state(tmp_path)
+    for path in _state_paths(sess):
+        with pytest.raises(ValueError, match="private to sheath"):
+            read_file(sess, path)
+    with pytest.raises(ValueError, match="private to sheath"):   # not even whether it exists
+        read_file(sess, ".sheath/missing.txt")
+
+
+def test_edit_file_refuses_state_dir(tmp_path):
+    sess = _with_state(tmp_path)
+    for path in _state_paths(sess):
+        with pytest.raises(ValueError, match="managed by sheath|private to sheath"):
+            edit_file(sess, path, "needle", "x")
+    assert (sess.root / _STATE_FILE).read_text() == "SENSITIVE needle\n"
+
+
+def test_write_file_never_changes_state(tmp_path):
+    sess = _with_state(tmp_path)
+    for path in _state_paths(sess):
+        try:
+            write_file(sess, path, "x")
+        except ValueError:
+            pass
+    assert (sess.root / _STATE_FILE).read_text() == "SENSITIVE needle\n"
+
+
+def test_read_file_still_reads_handles_and_linked_files(tmp_path):
+    sess = _with_state(tmp_path)
+    h = sess.store.put("alpha\n", source="t", kind="text")
+    os.link(sess.root / h.path, sess.root / "outputs/handle.txt")
+    write_file(sess, "a.txt", "mine\n")
+    os.link(sess.root / "a.txt", sess.root / "b.txt")
+    assert read_file(sess, h.path) == read_file(sess, "outputs/handle.txt") == "alpha\n"
+    assert read_file(sess, "b.txt") == "mine\n"
+
+
+def test_list_files_skips_state_dir_however_it_is_spelled(tmp_path):
+    sess = _with_state(tmp_path)
+    assert list_files(sess, ".sheath") == list_files(sess, "outputs/soft") == []
+    if (sess.root / ".SHEATH").exists():
+        assert list_files(sess, ".SHEATH") == []
+        os.rename(sess.root / ".sheath", sess.root / ".Sheath")
+        assert not any(p.lower().startswith(".sheath") for p in list_files(sess))

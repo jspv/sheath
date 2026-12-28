@@ -4,8 +4,8 @@ import os
 import pytest
 
 from sheath import workspace
-from sheath.workspace import (ControlFileError, WorkspaceTamperedError, ensure_layout,
-                              is_protected, iter_bounded_lines, new_run_dir,
+from sheath.workspace import (ControlFileError, ProtectedFiles, WorkspaceTamperedError,
+                              ensure_layout, is_protected, iter_bounded_lines, new_run_dir,
                               read_control_file, require_regular, scratch_dir, verify_layout)
 
 
@@ -202,3 +202,49 @@ def test_scratch_and_run_dir_never_follow_a_link_planted_after_layout(tmp_path):
     with pytest.raises(WorkspaceTamperedError):
         new_run_dir(tmp_path)
     assert list(elsewhere.iterdir()) == []
+
+
+# -- files inside protected directories, however the path is spelled ----------------------
+
+def _case_insensitive(root):
+    return (root / ".SHEATH").exists()
+
+
+def test_protected_files_by_name_and_link(tmp_path):
+    root = tmp_path.resolve()
+    ensure_layout(root)
+    secret, plain = root / ".sheath" / "tmp" / "s.txt", root / "plain.txt"
+    secret.write_text("s")
+    plain.write_text("p")
+    os.link(secret, root / "hard.txt")
+    os.link(plain, root / "other-name.txt")
+    state = ProtectedFiles(root, (".sheath",))
+    assert state.holding(secret) == ".sheath"
+    assert state.holding(root / ".sheath") == ".sheath"
+    assert state.holding(root / "hard.txt", os.lstat(root / "hard.txt")) == ".sheath"
+    assert state.holding(root / "plain.txt", os.lstat(plain)) is None      # linked elsewhere
+    assert state.holding(root / "handles" / "h1.txt") is None               # not asked about
+    assert ProtectedFiles(root).holding(root / "handles" / "h1.txt") == "handles"
+    assert state.holding(root) is None and state.holding(tmp_path.parent) is None
+    if _case_insensitive(root):
+        assert state.holding(root / ".SHEATH" / "TMP" / "S.TXT") == ".sheath"
+
+
+def test_protected_files_need_no_layout(tmp_path):
+    (tmp_path / "a").write_text("x")
+    os.link(tmp_path / "a", tmp_path / "b")
+    assert ProtectedFiles(tmp_path).holding(tmp_path / "a", os.lstat(tmp_path / "a")) is None
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can list any directory")
+def test_a_linked_file_is_protected_when_the_directory_cannot_be_listed(tmp_path):
+    root = tmp_path.resolve()
+    ensure_layout(root)
+    (root / "a").write_text("x")
+    os.link(root / "a", root / "b")
+    hidden = root / ".sheath" / "runs"
+    hidden.chmod(0)
+    try:
+        assert ProtectedFiles(root).holding(root / "a", os.lstat(root / "a")) is not None
+    finally:
+        hidden.chmod(0o755)

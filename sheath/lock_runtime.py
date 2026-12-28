@@ -516,20 +516,17 @@ class _ConversationCheck:
 
     def _capture(self, path: str, context: Any, static_agent: Any) -> Any:
         """The agent's ``AgentLock`` from the request in ``context``, as the capture builds it."""
-        from .input_trees import instruction
         from .lock_capture import _agent_lock, _roots, _sent
         from .testing import record_request
 
         owned = [*self.check._static_owners.get(path, []), *self.scope.owners.get(path, [])]
         sent = _sent(record_request(context.messages, context.options), owned,
                      external=self._external())
-        # Per-run text is not locked: the staged input trees' notice, which only a workspace
-        # with trees has.
+        # Per-run text is not locked.
         overrides = (self.check.profile.prompt_overrides if path == ""
                      else self.check.profile.subagents[path].prompt_overrides)
-        notice = instruction(self.session.input_trees, overrides)
-        if notice:
-            sent = dataclasses.replace(sent, instructions=_without(sent.instructions, notice))
+        sent = dataclasses.replace(sent, instructions=without_run_text(
+            sent.instructions, self.session, overrides))
         if path in self.delivering:
             # The deliver bundle's text, switched on by the host's on_publish.
             from .prompts import render
@@ -638,6 +635,15 @@ def _deliver_tools() -> tuple[str, ...]:
     from .bundles import BUNDLE_TOOL_NAMES
 
     return tuple(BUNDLE_TOOL_NAMES[_DELIVER])
+
+
+def without_run_text(instructions: str, session: Any, overrides: Any) -> str:
+    """The ``instructions`` a request carried, without what belongs to the run and not to the
+    agent's setup: the staged input trees' notice, which only a workspace with trees has."""
+    from .input_trees import instruction
+
+    notice = instruction(session.input_trees, overrides)
+    return _without(instructions, notice) if notice else instructions
 
 
 def _without(instructions: str, notice: str) -> str:

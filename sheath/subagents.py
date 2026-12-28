@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import json
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -314,7 +313,7 @@ class ConfinedSubagent:
 
     async def run(self, messages: Any = None, *, stream: bool = False, session: Any = None,
                   **kwargs: Any) -> AgentResponse:
-        from sheath.spill import _maybe_spill  # local: spill imports session -> circular
+        from sheath.spill import spill_text  # local: spill imports session -> circular
 
         if stream:
             raise ValueError(f"sub-agent {self.name!r} does not support stream=True")
@@ -339,7 +338,7 @@ class ConfinedSubagent:
             run.slots = sess._subagent_slots
             await run.acquire()
             with bind_agent(self.name):
-                return await self._run_tagged(messages, session, kwargs, _maybe_spill, run)
+                return await self._run_tagged(messages, session, kwargs, spill_text, run)
         finally:
             run.close()            # releases only a slot it holds; drops a pending re-acquire
             CURRENT_RUN.reset(token)
@@ -354,7 +353,7 @@ class ConfinedSubagent:
                     sess._subagent_tasks.discard(task)
 
     async def _run_tagged(self, messages: Any, session: Any, kwargs: dict[str, Any],
-                          maybe_spill: Callable[..., Any], run: RunState) -> AgentResponse:
+                          spill_text: Callable[..., str], run: RunState) -> AgentResponse:
         sess = self._session
         sess.status_bus.emit(StatusEvent(tool="sheath", message="started", agent=self.name))
         try:
@@ -375,10 +374,8 @@ class ConfinedSubagent:
                 raise TimeoutError(
                     f"sub-agent {self.name!r} ran past {limit_name} ({timeout:g}s)"
                 ) from None
-            report = maybe_spill(sess, self.name, response.text,
-                                 source=f"subagent:{self.name}")
-            if isinstance(report, dict):
-                report = json.dumps(report)
+            report = spill_text(sess, self.name, response.text,
+                                source=f"subagent:{self.name}")
         except BaseException as e:
             sess.status_bus.emit(StatusEvent(tool="sheath", message=f"failed: {type(e).__name__}",
                                              agent=self.name))

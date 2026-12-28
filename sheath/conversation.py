@@ -12,18 +12,21 @@ import asyncio
 from contextlib import aclosing
 import logging
 import time
-from typing import TYPE_CHECKING, Any, AsyncIterator
+from typing import TYPE_CHECKING, Any, AsyncIterator, Mapping
+
+from agent_framework import ChatMiddleware
 
 from .config import SheathConfig
 from .lock import SheathDriftWarning
 from .publish import OnPublish
 from .session import Session, _remove_root_locked
+from .transcript import _error_text
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from .api import Result
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from .handles import Handle
     from .input_trees import InputTree
@@ -34,6 +37,10 @@ _log = logging.getLogger(__name__)
 # How long ``aclose`` waits for a running turn before tearing down anyway.
 _CLOSE_WAIT_S = 30.0
 _CLOSED = "conversation is closed"
+
+# ``Result.error`` of a run that raised nothing but did not finish.
+_LIMIT_REACHED = "incomplete: the tool-loop limit was reached before the agent finished"
+_EMPTY_ANSWER = "incomplete: the agent returned an empty answer"
 
 
 def final_text(response: Any) -> str:
@@ -61,6 +68,76 @@ def final_text(response: Any) -> str:
     return "\n".join(parts)
 
 
+def _is_empty_answer(response: Any) -> bool:
+    """Whether the run ended with no answer at all: no text, or only whitespace, after its last
+    tool result, even if the provider reported an error in its place. Not empty: an answer of
+    another kind (an image, a file, a structured value), a call or an approval request waiting for
+    the host, a run a host's middleware ended at a tool (its last content is that tool's result),
+    and a response that isn't the framework's."""
+    messages = getattr(response, "messages", None)
+    if messages is None or final_text(response).strip():
+        return False
+    contents = [c for message in messages for c in message.contents]
+    if messages and messages[-1].contents and str(contents[-1].type).endswith("_result"):
+        return False
+    for content in reversed(contents):
+        kind = str(content.type)
+        if kind.endswith("_result"):
+            break
+        if kind not in ("text", "text_reasoning", "usage", "error"):
+            return False
+    try:
+        return getattr(response, "value", None) is None
+    except Exception:  # noqa: BLE001 - no text to parse a structured value from
+        return True
+
+
+class _ToolChoices(ChatMiddleware):
+    """Records the top agent's model requests of one turn, to infer that the framework's
+    tool-loop limit cut the run off.
+
+    The framework does not report the limit. When one is reached it sends one last request with
+    ``tool_choice="none"``, right after a tool result, and returns whatever text comes back.
+    That is observed behavior of agent-framework-core 1.29.0, not a documented contract:
+    ``test_framework_limit_signal`` pins it, and docs/ROADMAP.md says to verify it again on
+    every framework upgrade. So this is best effort, and prefers a miss to a false alarm.
+    """
+
+    def __init__(self) -> None:
+        self._requests: list[tuple[Any, bool]] = []   # (tool_choice, follows a tool result)
+        self._failed = False
+
+    def watch(self, agent: Any) -> None:
+        """Put this ahead of the agent's own middleware (the framework reads the list per run),
+        so it sees what the framework asked for, not what a host's middleware made of it."""
+        if hasattr(agent, "middleware"):
+            agent.middleware = [self, *(agent.middleware or [])]
+
+    def start_turn(self) -> None:
+        self._requests, self._failed = [], False
+
+    async def process(self, context: Any, call_next: Any) -> None:
+        try:
+            messages = context.messages
+            self._requests.append(((context.options or {}).get("tool_choice"),
+                                   bool(messages) and messages[-1].role == "tool"))
+        except Exception:  # noqa: BLE001 - never a reason to stop the request
+            self._failed = True
+        await call_next()
+
+    def limit_reached(self, agent_session: Any) -> bool:
+        """Whether the turn's last request was the limit's: tools off after a tool result, when
+        the request before it had them on. Never for a conversation the provider stores: there
+        the framework also sends such a request to hand over the results of a finished run."""
+        if (self._failed or len(self._requests) < 2
+                or agent_session.service_session_id is not None):
+            return False
+        (before, _), (last, after_tool) = self._requests[-2:]
+        if isinstance(before, Mapping):
+            before = before.get("mode")
+        return last == "none" and after_tool and before != "none"
+
+
 class Conversation:
     def __init__(self, conv_id: str, session: Session, agent: Any, agent_session: Any,
                  *, reap_on_close: bool = True) -> None:
@@ -78,6 +155,8 @@ class Conversation:
         # Applied to a run's error text: a profile-built Sheath's redaction of the secrets
         # its MCP servers declare.
         self.redact: Callable[[str], str] | None = None
+        self._tool_choices = _ToolChoices()
+        self._tool_choices.watch(agent)
 
     @classmethod
     async def acreate(cls, *, id: str, config: SheathConfig, client: Any,
@@ -92,6 +171,8 @@ class Conversation:
                       prompt_overrides: Any | None = None,
                       client_factory: Any | None = None,
                       subagent_middleware: Any | None = None,
+                      secrets: Iterable[str] = (),
+                      transcript_redact: Callable[[str], str] | None = None,
                       _session: Session | None = None) -> "Conversation":
         """Open the workspace, build the agent once, start a MAF conversation thread.
 
@@ -99,7 +180,8 @@ class Conversation:
         operating manual by MAF: ``<core + bundle instructions>\\n\\n<agent_instructions>``.
         ``agent_kwargs`` are forwarded to ``Session.create_agent``; ``subagents``, ``spawn``,
         ``behaviors``, ``prompt_overrides``, ``client_factory`` and ``subagent_middleware`` likewise, and win over the same keys in
-        ``agent_kwargs`` when given.
+        ``agent_kwargs`` when given. ``secrets`` and ``transcript_redact`` keep text out of the
+        transcript (``Session.create``).
 
         ``_session`` is a workspace ``Session`` to use instead of opening one from ``config``;
         the conversation owns it from then on. The lock capture passes one with no sandbox.
@@ -118,7 +200,8 @@ class Conversation:
         if subagent_middleware is not None:
             extra["subagent_middleware"] = subagent_middleware
         session = (_session if _session is not None
-                   else Session.create(config, on_publish=on_publish, bundles=bundles))
+                   else Session.create(config, on_publish=on_publish, bundles=bundles,
+                                       secrets=secrets, transcript_redact=transcript_redact))
         await session.__aenter__()
         try:
             agent = await session.create_agent(client, agent_instructions=agent_instructions,
@@ -131,7 +214,8 @@ class Conversation:
         return cls(id, session, agent, agent_session, reap_on_close=reap_on_close)
 
     async def aask(self, question: str) -> "Result":
-        """Run one turn (serialized per conversation). Returns a Result; errors are captured."""
+        """Run one turn (serialized per conversation). Returns a Result; errors are captured. A
+        run that did not finish has an ``error`` too, beside any partial ``final_text``."""
         from .api import Result
 
         async with self._lock:
@@ -141,23 +225,42 @@ class Conversation:
             # Raised from the turn that deferred it, or never: a turn cut short (cancelled,
             # or raised by the top agent's drift) leaves nothing for the next one.
             self._deferred_errors.clear()
+            self.session.start_turn()
+            self._tool_choices.start_turn()
             answer, error = "", None
             try:
-                response = await self.agent.run(question, session=self.agent_session)
-                answer = final_text(response)
-            except SheathDriftWarning:
-                raise   # a host escalated lock drift to an error: it aborts the run
-            except Exception as e:  # noqa: BLE001 - surface, don't crash the conversation
-                error = f"{type(e).__name__}: {e}"
-                if self.redact is not None:   # a profile's declared secrets (an HTTP
-                    error = self.redact(error)  # error quotes the URL it requested)
-            finally:
-                # Tasks belong to the turn: none keeps running once it ends.
-                await self.session.cancel_subagents()
-            self.last_activity = time.monotonic()
-            self._raise_deferred()
+                try:
+                    response = await self.agent.run(question, session=self.agent_session)
+                    answer = final_text(response)
+                    error = self._incomplete(response)
+                except SheathDriftWarning:
+                    raise   # a host escalated lock drift to an error: it aborts the run
+                except Exception as e:  # noqa: BLE001 - surface, don't crash the conversation
+                    error = f"{type(e).__name__}: {e}"
+                    if self.redact is not None:   # a profile's declared secrets (an HTTP
+                        error = self.redact(error)  # error quotes the URL it requested)
+                finally:
+                    # Tasks belong to the turn: none keeps running once it ends.
+                    await self.session.cancel_subagents()
+                self.last_activity = time.monotonic()
+                self._raise_deferred()
+            except BaseException as e:   # that drift, or a cancelled turn: there is no Result
+                self.session.finish_turn(_error_text(e))
+                raise
+            warnings = self.session.finish_turn(error)
             return Result(final_text=answer, handles=dict(self.session.handles),
-                          files=self.session.artifacts, session_dir=self.session.root, error=error)
+                          files=self.session.artifacts, session_dir=self.session.root, error=error,
+                          warnings=warnings)
+
+    def _incomplete(self, response: Any) -> str | None:
+        """Why a run that raised nothing did not finish, or None. A check that fails says None."""
+        try:
+            if self._tool_choices.limit_reached(self.agent_session):
+                return _LIMIT_REACHED
+            return _EMPTY_ANSWER if _is_empty_answer(response) else None
+        except Exception:  # noqa: BLE001 - best effort: never fails a run that succeeded
+            _log.debug("conversation %s: the incomplete-run check failed", self.id, exc_info=True)
+            return None
 
     def _raise_deferred(self) -> None:
         if self._deferred_errors:
@@ -183,19 +286,22 @@ class Conversation:
             if self._closed:
                 raise RuntimeError(_CLOSED)
             self._deferred_errors.clear()   # as in aask: only this turn's are raised
+            self.session.start_turn()
+            self._tool_choices.start_turn()   # only so that the records do not pile up
             self.last_activity = time.monotonic()
-            try:
-                async with aclosing(agui.agui_event_stream(
-                        self.agent, self.session.status_bus, input_data,
-                        **agui_kwargs)) as events:
-                    async for event in events:
-                        yield event
-            finally:
+            with self.session.streams_end_here():
                 try:
-                    # Tasks belong to the turn, also when the client disconnects mid-stream.
-                    await self.session.cancel_subagents()
+                    async with aclosing(agui.agui_event_stream(
+                            self.agent, self.session.status_bus, input_data,
+                            **agui_kwargs)) as events:
+                        async for event in events:
+                            yield event
                 finally:
-                    self.last_activity = time.monotonic()
+                    try:
+                        # Tasks belong to the turn, also when the client disconnects mid-stream.
+                        await self.session.cancel_subagents()
+                    finally:
+                        self.last_activity = time.monotonic()
             self._raise_deferred()   # the stream ran to its end
 
     @property

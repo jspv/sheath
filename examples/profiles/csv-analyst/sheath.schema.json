@@ -45,6 +45,16 @@
             "web"
           ],
           "description": "The tool bundles the agent gets."
+        },
+        "transcript": {
+          "type": "string",
+          "enum": [
+            "full",
+            "metadata",
+            "off"
+          ],
+          "default": "full",
+          "description": "What the session transcript records: full, metadata (no content), or off."
         }
       },
       "additionalProperties": false,
@@ -147,7 +157,7 @@
         "max_spill_bytes": {
           "type": "integer",
           "default": 104857600,
-          "description": "A tool return larger than this is rejected, not stored."
+          "description": "A tool return larger than this is rejected, not stored; saved script output is cut to it."
         },
         "max_context_window_tokens": {
           "type": "integer",
@@ -311,8 +321,8 @@
         },
         "max_output_bytes": {
           "type": "integer",
-          "default": 8192,
-          "description": "Bytes kept per output stream (head and tail)."
+          "default": 10000,
+          "description": "Bytes shown per output stream (head and tail); a longer stream is saved as a handle."
         }
       },
       "additionalProperties": false,

@@ -61,8 +61,10 @@ The rules every file follows:
   `agents/*.toml`. Each error names the file, the dotted key and the fix.
 - Relative paths resolve from the profile folder. A path, or a symlink, that resolves outside
   the folder is an error, and the file is never read.
-- Secrets appear only as `{ env = "NAME" }`, read from the environment (or `./.env`) when they
-  are needed. No error, notice or printed output contains the value.
+- Write secrets as `{ env = "NAME" }`, read from the environment (or `./.env`) when they are
+  needed; no error, notice or printed output contains the value. `[model] api_key` accepts
+  nothing else. An MCP server's `env` and `headers` also accept a literal string, and one that
+  looks like a credential gets a notice (section 4).
 
 ### `sheath validate`
 
@@ -108,12 +110,12 @@ prints the answer. `-v` prints live tool status to stderr. A run needs:
 
 It exits 0 on success. It exits 1 when the profile has errors, when building the agent fails
 (for example an MCP server's `{ env }` variable is unset; these print as `error:` lines, like
-`validate`'s), or when the run did not complete. It exits 2 when no usable container runtime is
+`validate`'s), or when the run failed or [did not finish](../README.md#incomplete-runs-and-warnings). It exits 2 when no usable container runtime is
 found.
 
 **The workspace is kept.** `sheath run`, like the bare `sheath "<task>"`, keeps the run's
 workspace and prints its path last, as `[session: ...]`. It holds every script, handle and file
-of the run. Without `--root`, each run gets a fresh `./.sheath/runs/run-XXXXXXXX` under the
+of the run, and a [transcript](../README.md#session-transcript) of what the agent did. Without `--root`, each run gets a fresh `./.sheath/runs/run-XXXXXXXX` under the
 **current directory** (not the profile folder). These accumulate; delete old ones with
 `rm -rf .sheath/runs`. The profile's `.gitignore` covers `.sheath/` only when you run from inside
 the folder (`sheath run . "<task>"`); otherwise add `.sheath/` to the `.gitignore` of the
@@ -163,6 +165,11 @@ error. Leave out what the task does not need: an agent that only reads files the
 needs no `web`, and then makes no network calls besides the model's.
 
 `[agent] name` is required; `description` says what the agent is for.
+
+`[agent] transcript` sets what the log kept in each run's workspace records: `"full"` (the
+default) includes the content of tasks, tool results and answers, `"metadata"` leaves content
+out, and `"off"` writes no log. What is in it, how to use it, and what its redaction misses:
+[Session transcript](../README.md#session-transcript).
 
 ## 3. Changing sheath's own instructions
 
@@ -237,8 +244,10 @@ python = ["tools.stats:percent_change", "mypkg.lookups:find_customer"]
 
 A reference may name a function, a `tool_factory(...)` (see below), an agent-framework tool
 object or an MCP tool object. A function becomes a tool the model can call: its name, docstring
-and type hints are what the model sees, so write them for the model. Large returns spill to
-handles like any other tool's.
+and type hints are what the model sees, so write them for the model. It can return any
+Python type, and a large return becomes a handle, like any other tool's; return a DataFrame, a
+list or a dict where you can, since those keep their structure. See
+[Large results and handles](../README.md#large-results-and-handles).
 
 **Profile tools are trusted host code.** Every reference is imported in the host process when
 the agent is built (`sheath run`, or `Sheath.from_profile`), and any callable a reference names
@@ -444,7 +453,8 @@ ocr = false
 ```
 
 `[limits]` takes every `SheathConfig` field except `model` (set in `[model]`), `root_dir` (set
-with `--root` or `root_dir=`), `cleanup` and the nested configs, which have their own tables.
+with `--root` or `root_dir=`), `cleanup`, `transcript` (set in `[agent]`) and the nested configs,
+which have their own tables.
 `[search] api_key` is refused: set `TAVILY_API_KEY`. The sandbox defaults to the isolated
 container tier; `SHEATH_SANDBOX_BACKEND=local` in the environment still selects the local tier
 when the profile does not set `backend`. `[sandbox] container_runtime` is `"podman"` or
@@ -519,8 +529,14 @@ for notice in profile.notices:
 
 agent = Sheath.from_profile(profile)       # imports the profile's tools and client factory
 result = agent.solve("Percent change in total revenue, Q2 to Q3?")
-print(result.final_text, result.session_dir)
+print(result.final_text)
+if result.error or result.warnings:        # failed or unfinished; or problems it survived
+    print(result.error, result.warnings)
 ```
+
+`solve` deletes the workspace when it is done; pass `keep=True` to keep it, at
+`result.session_dir`. See [Incomplete runs and
+warnings](../README.md#incomplete-runs-and-warnings).
 
 `load_profile` returns a frozen `Profile` (`root`, the resolved folder; `name`, `description`, `model`, `bundles`,
 `behaviors`, `config`, `agent_instructions`, `prompt_overrides`, `tools`, `mcp`, `subagents`,
@@ -542,6 +558,9 @@ value is used. What only Python can supply:
 - `client=`: a ready chat client (the profile's client is then not built); `client_factory=`
   replaces only the factory used for sub-agents.
 - `subagent_middleware=`: per-sub-agent middleware, for a host's policy or audit layer.
+- `transcript_redact=`: a function applied to every string the
+  [transcript](../README.md#session-transcript) records, to remove what sheath cannot know is
+  sensitive.
 - `agent_kwargs=`: extra options for the agent (`middleware`, `context_providers`,
   `loop_max_iterations`, `default_options`). This one **merges** over the profile's, key by key.
 
@@ -609,7 +628,9 @@ And four that come with profiles themselves:
     (section 12), or at least one real task, after every change to tools, servers or the model
     endpoint.
 11. **Workspaces are kept** under `./.sheath/runs/` (`sheath run`) and `./.sheath/sessions/`
-    (`sheath test`), and may hold copies of your data. Delete them when you are done, and keep
+    (`sheath test`), and hold copies of your data. Each also holds a transcript, which by default
+    records tasks, tool results and answers, with secrets redacted on a best-effort basis only
+    (`[agent] transcript` changes that, section 2). Delete them when you are done, and keep
     `.sheath/` out of version control.
 12. **Tests run the profile for real** (section 12): its tools are imported, its MCP servers
     started and its tools' side effects happen. Point side-effecting tools at test systems
@@ -648,8 +669,8 @@ What has **no sheath equivalent yet**:
 - **Interactive approval.** Nobody is asked before a tool runs. Gate side-effecting tools with
   host middleware, or leave them out (section 9, item 7).
 
-**A session transcript is untrusted data and may contain secrets.** It can include fetched
-content written to steer an agent, and tokens, keys or personal data that passed through the
+**The session's transcript is untrusted data and may contain secrets.** This holds for a coding
+agent's and for sheath's own. It can include fetched content written to steer an agent, and tokens, keys or personal data that passed through the
 session. Do not paste it into a profile or feed it to an agent as instructions. Read it, copy
 only what you have checked, and reference every secret as `{ env = "NAME" }`.
 
@@ -929,7 +950,7 @@ The checks:
 | `tool_called = "run_python"` | The top agent or any sub-agent role called the tool. The report names which. |
 | `tool_not_called = "fetch_url"` | No agent called the tool. A failure names the agent that did. |
 | `file_exists = "outputs/report.csv"` | The path exists in the run's workspace after the run. |
-| `handle_kind = "dataframe"` | The run produced at least one handle of this kind: `json`, `text`, `dataframe` or `binary`. Staged inputs do not count. |
+| `handle_kind = "dataframe"` | The run produced at least one handle of this kind: `json`, `text`, `dataframe` or `binary`. Staged inputs do not count; the saved output of a script that printed a lot does, as `text`. |
 
 A tool is named as the model sees it, as in the report's `tools:` line. The final answer is
 the text after the run's last tool result (`Result.final_text`). Write single-quoted TOML
@@ -988,8 +1009,9 @@ The exit code:
 - **1**: a check failed. Also 1, before any case runs, when the profile or a case file has
   errors, a named case does not exist, the profile has no cases, or the command line is wrong
   (an unknown flag, `-j abc` or `-j 0`, no folder).
-- **2**: a run error in any case (the model call failed, the run timed out, building the agent
-  raised). 2 wins over 1.
+- **2**: a run error in any case (the model call failed, the run timed out, the run
+  [did not finish](../README.md#incomplete-runs-and-warnings), building the agent raised). 2 wins
+  over 1.
 
 The text report has a summary line, then for each case `PASS`, `FAIL` or `ERROR`, each check
 with its result, the final answer, the tools used, the lock check's notices (`lock:`), and the

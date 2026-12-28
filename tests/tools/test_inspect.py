@@ -14,7 +14,15 @@ def test_inspect_text_handle_returns_more_preview(tmp_path):
     h = sess.store.put("line\n" * 100, source="s")
     out = inspect_handle(sess, h.id, rows=10)
     assert out["kind"] == "text"
-    assert out["preview"].count("line") == 10  # more than the stored summary preview
+    assert out["preview"].count("line") == 10  # cut to the requested number of lines
+
+
+def test_inspect_shows_more_columns(tmp_path):
+    sess = _session(tmp_path)
+    h = sess.store.put(pd.DataFrame({f"{i:03d}{'c' * 125}": [1] for i in range(200)}),
+                       source="s")
+    out = inspect_handle(sess, h.id)
+    assert len(out["schema"]) > len(h.summary()["schema"])
 
 
 def test_inspect_dataframe_returns_head_rows(tmp_path):
@@ -93,22 +101,38 @@ def test_inspect_checks_the_digest(tmp_path):
         inspect_handle(sess, h.id)
 
 
-def test_inspect_skips_head_when_first_row_group_is_too_large(tmp_path, monkeypatch):
-    import pyarrow.parquet as pq
-
-    import sheath.handles as handles
+def test_inspect_skips_head_when_first_row_group_is_too_large(tmp_path):
+    import numpy as np
     sess = _session(tmp_path)
-    monkeypatch.setattr(handles, "_MAX_PREVIEW_GROUP_BYTES", 10)
-    h = sess.store.put(pd.DataFrame({"a": list(range(100))}), source="s")
-
-    def boom(*a, **k):
-        raise AssertionError("must not decode the first row group")
-
-    monkeypatch.setattr(pq.ParquetFile, "iter_batches", boom)
+    values = np.random.default_rng(0).random(1_000_000)              # 8 MB, incompressible
+    h = sess.store.put(pd.DataFrame({"a": values, "b": values, "c": values}), source="s")
     out = inspect_handle(sess, h.id, rows=5, stats=True)
     assert out["head"] == []
     assert "first row group is" in out["head_omitted"]
-    assert out["stats"]["a"]["max"] == 99
+    assert out["stats"]["a"]["max"] == values.max()
+
+
+@pytest.mark.parametrize("columns, names", [
+    (pd.date_range("2026-01-01", periods=2), ["2026-01-01 00:00:00", "2026-01-02 00:00:00"]),
+    (pd.MultiIndex.from_tuples([("a", 1), ("a", 2)]), ["('a', 1)", "('a', 2)"]),
+    (pd.Index([2020, 2021]), ["2020", "2021"]),
+])
+def test_inspect_names_columns_of_any_type(tmp_path, columns, names):
+    sess = _session(tmp_path)
+    h = sess.store.put(pd.DataFrame([[1, 2]], columns=columns), source="s")
+    assert h.kind == "dataframe"
+    assert inspect_handle(sess, h.id)["head"] == [dict(zip(names, [1, 2]))]
+
+
+def test_inspect_head_is_plain_data(tmp_path):
+    import json
+    sess = _session(tmp_path)
+    df = pd.DataFrame({"t": [pd.Timestamp("2026-01-02")], "l": [[1, 2]], "d": [{"k": [1.5]}],
+                       "n": [None], "b": [b"x"]})
+    head = inspect_handle(sess, sess.store.put(df, source="s").id)["head"]
+    assert head == [{"t": "2026-01-02 00:00:00", "l": [1, 2], "d": {"k": [1.5]}, "n": None,
+                     "b": "b'x'"}]
+    json.dumps(head)
 
 
 def _adopt(sess, tmp_path, table, **kw):
@@ -137,7 +161,7 @@ def test_footer_stats_missing_for_a_column_report_none(tmp_path):
 
 
 def test_footer_stats_partial_missing_group_is_not_reported():
-    from sheath.tools.inspect import _footer_stats
+    from sheath.parquet_worker import _footer_stats
     S = type("S", (), {})
 
     def stat(lo, hi):
@@ -161,3 +185,18 @@ def test_footer_stats_partial_missing_group_is_not_reported():
     # mixed types: the TypeError is sticky even though a later group is comparable
     out = _footer_stats(fake([stat(1, 5), stat("x", "y"), stat("p", "q")]))
     assert out["a"]["min"] is None and out["a"]["max"] is None
+
+
+def test_statistics_that_cannot_be_read_are_left_out(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    sess = _session(tmp_path)
+    src = sess.root / "src"
+    pq.write_table(pa.table({"s": ["ab", "cd"], "n": [1, 2]}), src, store_schema=False)
+    data = src.read_bytes()
+    at = data.rindex(b"\x28\x02cd")
+    src.write_bytes(data[:at + 2] + b"\xff\xff" + data[at + 4:])            # not UTF-8
+    h = sess.store.adopt_file(id="x", kind="dataframe", src=src, source="t")
+    stats = inspect_handle(sess, h.id, stats=True)["stats"]
+    assert stats["s"] == {"min": None, "max": None, "null_count": 0}
+    assert stats["n"] == {"min": 1, "max": 2, "null_count": 0}

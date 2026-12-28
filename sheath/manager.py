@@ -155,6 +155,8 @@ class SessionManager:
                                   else self._sheath._prompt_overrides),
                 client_factory=self._sheath._subagent_client_factory(),
                 subagent_middleware=self._sheath._subagent_middleware,
+                secrets=self._sheath._secrets(),
+                transcript_redact=self._sheath._transcript_redact,
             )
         conv.redact = self._sheath._redact
         # Subscribed once per conversation, here at creation: resuming an id must not add it again.

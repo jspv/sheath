@@ -115,13 +115,14 @@ def test_static_config_defaults_included(tmp_path):
     config = lock.config
     assert config["sandbox.network"] is False
     assert config["limits.max_output_tokens"] == 4096
-    nested = ("model", "root_dir", "cleanup", "sandbox", "fetch", "search", "documents")
+    nested = ("model", "root_dir", "cleanup", "sandbox", "fetch", "search", "documents",
+              "transcript")
     expected = [f"limits.{n}" for n in _fields(SheathConfig) if n not in nested]
     expected += [f"sandbox.{n}" for n in _fields(SandboxConfig)]
     expected += [f"fetch.{n}" for n in _fields(FetchConfig)]
     expected += [f"search.{n}" for n in _fields(SearchConfig) if n != "api_key"]
     expected += [f"documents.{n}" for n in _fields(DocumentConfig)]
-    expected += ["agent.bundles", "behaviors.plan", "behaviors.todos", "behaviors.verify"]
+    expected += ["agent.bundles", "agent.transcript", "behaviors.plan", "behaviors.todos", "behaviors.verify"]
     expected += [f"model.{n}" for n in ("provider", "base_url", "azure_endpoint", "api_version",
                                         "client_factory", "store", "api_key")]
     assert sorted(config) == sorted(expected)

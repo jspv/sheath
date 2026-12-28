@@ -1,4 +1,5 @@
 import importlib
+import os
 
 import pytest
 
@@ -461,3 +462,260 @@ def test_search_scope_keeps_a_nested_dir_named_sheath(tmp_path, monkeypatch, fal
     (sess.root / "proj" / ".sheath").mkdir(parents=True)
     (sess.root / "proj" / ".sheath" / "n.txt").write_text("needle\n")
     assert [h["file"] for h in search(sess, "needle")] == ["proj/.sheath/n.txt"]
+
+
+# -- handle files are withheld once altered --------------------------------------------
+
+_CHANGED = "changed on disk after it was created"
+search_module = importlib.import_module("sheath.tools.search")
+
+
+@pytest.fixture(params=["rg", "python"])
+def backend(request, monkeypatch):
+    if request.param == "python":
+        monkeypatch.setattr(search_module.shutil, "which", lambda name: None)
+    elif search_module.shutil.which("rg") is None:
+        pytest.skip("ripgrep is not installed")
+    return request.param
+
+
+def _handle_session(tmp_path):
+    sess = _session(tmp_path)
+    handle = sess.store.put("needle original\n", source="t")
+    write_file(sess, "notes.txt", "needle in notes\n")
+    return sess, handle
+
+
+def _tamper(sess, handle, text="needle forged-secret\nneedle again\n"):
+    (sess.root / handle.path).write_text(text, encoding="utf-8")
+
+
+@pytest.mark.parametrize("output,other", [
+    ("hits", {"file": "notes.txt", "line": 1, "col": 0, "text": "needle in notes"}),
+    ("files", {"file": "notes.txt"}),
+    ("count", {"file": "notes.txt", "count": 1}),
+])
+def test_search_withholds_a_tampered_handle(tmp_path, backend, output, other):
+    sess, h = _handle_session(tmp_path)
+    _tamper(sess, h)
+    assert search(sess, "needle", output=output) == [{"file": h.path, "error": _CHANGED}, other]
+
+
+def test_search_with_context_skips_the_withheld_entry(tmp_path, backend):
+    sess, h = _handle_session(tmp_path)
+    _tamper(sess, h)
+    out = search(sess, "needle", context=2)
+    assert out[0] == {"file": h.path, "error": _CHANGED}
+    assert out[1]["before"] == [] and out[1]["after"] == []
+
+
+def test_search_withholds_a_tampered_handle_under_any_spelling(tmp_path, backend):
+    sess, h = _handle_session(tmp_path)
+    _tamper(sess, h)
+    (sess.root / "outputs").mkdir(exist_ok=True)
+    os.link(sess.root / h.path, sess.root / "outputs/hard.txt")
+    (sess.root / "linked").symlink_to(sess.root / "handles")
+    paths = ["outputs/hard.txt", f"linked/{h.path.split('/')[1]}", str(sess.root / h.path),
+             f"outputs/../{h.path}"]
+    if (sess.root / h.path.upper()).exists():   # a case-insensitive filesystem
+        paths.append(h.path.upper())
+    for path in paths:
+        out = search(sess, "needle", path=path)
+        assert [set(entry) for entry in out] == [{"file", "error"}], path
+
+
+def test_search_withholds_a_file_swapped_and_restored_during_the_scan(tmp_path, backend,
+                                                                      monkeypatch):
+    sess, h = _handle_session(tmp_path)
+    name = "_search_rg" if backend == "rg" else "_search_python"
+    real = getattr(search_module, name)
+
+    def swapped(*args, **kwargs):
+        _tamper(sess, h, "needle forged!\n")
+        try:
+            return real(*args, **kwargs)
+        finally:
+            _tamper(sess, h, "needle original\n")
+
+    monkeypatch.setattr(search_module, name, swapped)
+    out = search(sess, "needle")
+    assert {"file": h.path, "error": _CHANGED} in out
+    assert "forged" not in str(out)
+
+
+def test_search_omits_context_from_a_file_changed_after_its_check(tmp_path, backend,
+                                                                  monkeypatch):
+    sess = _session(tmp_path)
+    h = sess.store.put("before\nneedle original\nafter\n", source="t")
+    real = search_module._add_context
+
+    def tamper_first(*args, **kwargs):
+        _tamper(sess, h, "forged\nneedle original\nforged\n")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(search_module, "_add_context", tamper_first)
+    out = search(sess, "needle", context=1)
+    assert "forged" not in str(out)
+    assert out[0]["text"] == "needle original"
+
+
+def test_search_keeps_the_error_entry_when_the_result_is_cut(tmp_path, backend):
+    sess = _session(tmp_path)
+    h = sess.store.put("needle original\n", source="t")
+    for i in range(5):
+        write_file(sess, f"a{i}.txt", ("needle " + "x" * 230 + "\n") * 100)
+    _tamper(sess, h, "needle forged!\n")
+    out = search(sess, "needle", max_matches=1000)
+    assert "note" in out[-1]
+    assert {"file": h.path, "error": _CHANGED} in out
+
+
+def test_search_checks_each_file_once_and_leaves_intact_files_alone(tmp_path, backend,
+                                                                    monkeypatch):
+    from sheath import handles
+
+    sess = _session(tmp_path)
+    h = sess.store.put("needle one\nneedle two\nneedle three\n", source="t")
+    calls = []
+    real = handles._digest_fd
+    monkeypatch.setattr(handles, "_digest_fd", lambda fd: calls.append(fd) or real(fd))
+    out = search(sess, "needle", context=1)
+    assert [e["line"] for e in out] == [1, 2, 3]
+    assert out[1]["before"] == ["needle one"] and out[1]["file"] == h.path
+    assert len(calls) == 1
+
+
+# -- a hit whose file cannot be checked is withheld ------------------------------------
+
+_UNCHECKED = "could not be checked"
+_RAW_NAME = os.fsdecode(b"a\xff.txt")    # not valid UTF-8
+_SHOWN_NAME = "a\ufffd.txt"
+
+
+def _report_undecodable(monkeypatch, backend, real_name=None):
+    """Have the backend report ``aX.txt`` under a name that is not UTF-8, as it would on a
+    filesystem that allows one (this one may not). With ``real_name``, opening that name
+    opens ``aX.txt``; without it the name cannot be opened."""
+    if backend == "rg":
+        raw = search_module._rg_bytes
+        monkeypatch.setattr(search_module, "_rg_bytes",
+                            lambda obj: raw(obj).replace(b"aX.txt", b"a\xff.txt"))
+    else:
+        scan = search_module._search_python
+
+        def renamed(*args, **kwargs):
+            out = scan(*args, **kwargs)
+            for entry in out:
+                if entry["file"] == "aX.txt":
+                    entry["file"] = _RAW_NAME
+            return out
+
+        monkeypatch.setattr(search_module, "_search_python", renamed)
+    if real_name:
+        from sheath import handles
+
+        for module in (handles, search_module):
+            resolve = module.safe_path
+            monkeypatch.setattr(module, "safe_path", lambda root, path, resolve=resolve:
+                                resolve(root, str(path).replace(_RAW_NAME, real_name)))
+
+
+@pytest.mark.parametrize("output", ["hits", "files", "count"])
+def test_search_withholds_an_altered_handle_behind_a_blank_name(tmp_path, backend, output):
+    sess, h = _handle_session(tmp_path)
+    _tamper(sess, h)
+    os.link(sess.root / h.path, sess.root / " ")
+    out = search(sess, "needle", output=output)
+    assert {"file": " ", "error": _CHANGED} in out
+    assert "forged" not in str(out)
+    assert {e["file"] for e in out if "error" not in e} == {"notes.txt"}
+
+
+def test_search_withholds_an_altered_handle_behind_an_undecodable_name(tmp_path, backend,
+                                                                       monkeypatch):
+    sess, h = _handle_session(tmp_path)
+    _tamper(sess, h)
+    os.link(sess.root / h.path, sess.root / "aX.txt")
+    _report_undecodable(monkeypatch, backend, real_name="aX.txt")
+    out = search(sess, "needle")
+    assert {"file": _SHOWN_NAME, "error": _CHANGED} in out
+    assert "forged" not in str(out)
+
+
+@pytest.mark.parametrize("output", ["hits", "files", "count"])
+def test_search_withholds_a_file_it_cannot_open(tmp_path, backend, monkeypatch, output):
+    sess, h = _handle_session(tmp_path)
+    _tamper(sess, h)
+    os.link(sess.root / h.path, sess.root / "aX.txt")
+    _report_undecodable(monkeypatch, backend)
+    out = search(sess, "needle", output=output)
+    assert {"file": _SHOWN_NAME, "error": _UNCHECKED} in out
+    assert "forged" not in str(out)
+
+
+@pytest.mark.parametrize("instead", ["nothing", "directory"])
+def test_search_withholds_a_file_gone_before_its_check(tmp_path, backend, monkeypatch, instead):
+    sess, h = _handle_session(tmp_path)
+    _tamper(sess, h)
+    os.link(sess.root / h.path, sess.root / "alias.txt")
+    real = search_module._withhold_altered
+
+    def remove_first(*args):
+        (sess.root / "alias.txt").unlink()
+        if instead == "directory":
+            (sess.root / "alias.txt").mkdir()
+        return real(*args)
+
+    monkeypatch.setattr(search_module, "_withhold_altered", remove_first)
+    out = search(sess, "needle", context=1)
+    assert {"file": "alias.txt", "error": _UNCHECKED} in out
+    assert "forged" not in str(out)
+
+
+def test_search_keeps_the_hits_of_an_ordinary_file_with_a_blank_name(tmp_path, backend):
+    sess = _session(tmp_path)
+    (sess.root / " ").write_text("before\nneedle\n", encoding="utf-8")
+    assert search(sess, "needle", context=1) == [
+        {"file": " ", "line": 2, "col": 0, "text": "needle", "before": ["before"], "after": []}]
+    assert search(sess, "needle", output="count") == [{"file": " ", "count": 1}]
+
+
+def test_search_keeps_the_hits_of_an_ordinary_file_with_an_undecodable_name(tmp_path, backend,
+                                                                            monkeypatch):
+    sess = _session(tmp_path)
+    (sess.root / "aX.txt").write_text("before\nneedle\n", encoding="utf-8")
+    _report_undecodable(monkeypatch, backend, real_name="aX.txt")
+    assert search(sess, "needle", context=1) == [
+        {"file": _SHOWN_NAME, "line": 2, "col": 0, "text": "needle", "before": ["before"],
+         "after": []}]
+    assert search(sess, "needle", output="files") == [{"file": _SHOWN_NAME}]
+
+
+# -- sheath's own state is never searched, however the path is spelled -------------------
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("output", ["hits", "files", "count"])
+def test_search_never_reads_state_through_another_name(tmp_path, monkeypatch, fallback, output):
+    if fallback:
+        _force_fallback(monkeypatch)
+    sess = _session(tmp_path)
+    (sess.root / ".sheath/transcript.jsonl").write_text("needle\n", encoding="utf-8")
+    (sess.root / "outputs").mkdir(exist_ok=True)
+    os.link(sess.root / ".sheath/transcript.jsonl", sess.root / "outputs/a-hard.txt")
+    (sess.root / "outputs/soft").symlink_to(sess.root / ".sheath")
+    (sess.root / "outputs/z.txt").write_text("needle\n", encoding="utf-8")
+    os.link(sess.root / "outputs/z.txt", sess.root / "outputs/z2.txt")
+    # max_matches=1: a withheld file must not use up a match either, which would tell that it
+    # holds the pattern.
+    assert [h["file"] for h in search(sess, "needle", max_matches=1, output=output)] == [
+        "outputs/z.txt"]
+    assert [h["file"] for h in search(sess, "needle", output=output)] == [
+        "outputs/z.txt", "outputs/z2.txt"]
+    for path in ("outputs/a-hard.txt", "outputs/soft", "outputs/soft/transcript.jsonl"):
+        assert search(sess, "needle", path=path, output=output) == []
+    if (sess.root / ".SHEATH").exists():
+        assert search(sess, "needle", path=".SHEATH", output=output) == []
+        os.unlink(sess.root / "outputs/a-hard.txt")
+        os.rename(sess.root / ".sheath", sess.root / ".Sheath")
+        assert [h["file"] for h in search(sess, "needle", output=output)] == [
+            "outputs/z.txt", "outputs/z2.txt"]

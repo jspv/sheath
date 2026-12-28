@@ -7,8 +7,16 @@ import pytest
 from sheath.config import SandboxConfig
 from sheath.container_runtime import require_usable_runtime
 from sheath.handles import HandleStore
-from sheath.sandbox import LocalSubprocessSandbox
+from sheath.sandbox import ControlPlaneLimits, LocalSubprocessSandbox
 from sheath.sandbox_container import ContainerSandbox
+from tests.test_sandbox import (
+    _HOSTILE_VALUES,
+    HOSTILE_OUTPUT,
+    check_hostile_output,
+    check_hostile_save,
+    check_long_output,
+    check_save_round_trips,
+)
 
 
 
@@ -290,3 +298,57 @@ def test_helpers_are_in_scope_without_an_import(croot):
     res = sb.run_code("d = load('h1'); len(d)\n")
     assert res.error is None, res.error
     assert res.result == 3
+
+
+def test_save_round_trips(croot):
+    check_save_round_trips(*_container(croot))
+
+
+@pytest.mark.parametrize("name", _HOSTILE_VALUES)
+def test_hostile_save(croot, name):
+    check_hostile_save(*_container(croot), name)
+
+
+def test_large_frame_as_last_expression(croot):
+    sb, store = _container(croot)
+    res = sb.run_code("import pandas as pd\npd.DataFrame({'a': range(5000), 'b': 'x'})\n")
+    assert res.error is None, res.error
+    (hid,) = res.new_handles
+    assert res.result == {"handle": hid, "n_rows": 5000, "n_cols": 2}
+    assert list(store.get(hid)["a"]) == list(range(5000))
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("ending", ["ok", "fails", "times out"])
+def test_long_output_becomes_a_handle(croot, stream, ending):
+    sb, store = _container(croot, timeout_s=8 if ending == "times out" else 30)
+    check_long_output(sb, store, stream, ending)
+
+
+@pytest.mark.parametrize("name", HOSTILE_OUTPUT)
+def test_hostile_output(croot, name):
+    store = HandleStore(croot)
+    check_hostile_output(ContainerSandbox(
+        root=croot, store=store, config=SandboxConfig(backend="container", timeout_s=8),
+        limits=ControlPlaneLimits(max_spool_bytes=1_000_000)), store, name)
+
+
+def test_script_cannot_change_the_copy_of_its_output(croot):
+    sb, store = _container(croot)
+    res = sb.run_code(
+        "import os, time\n"
+        "print('x' * 20_000, flush=True)\n"
+        "files = []\n"
+        "while not files:\n"
+        "    time.sleep(0.05)\n"
+        "    files = [os.path.join(d, f) for d, _, fs in os.walk('.sheath/tmp') for f in fs]\n"
+        "out = []\n"
+        "for fn in (lambda: open(files[0], 'a'), lambda: os.unlink(files[0]),\n"
+        "           lambda: os.chmod(files[0], 0o666),\n"
+        "           lambda: os.symlink('/etc/passwd', '.sheath/tmp/l')):\n"
+        "    try:\n        fn(); out.append('ALLOWED')\n"
+        "    except OSError:\n        out.append('denied')\n"
+        "emit(out)\n")
+    assert res.error is None, res.error
+    assert res.result == ["denied"] * 4
+    assert store.get("h1") == "x" * 20_000 + "\n"

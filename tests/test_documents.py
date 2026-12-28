@@ -406,3 +406,74 @@ def test_read_document_snapshot_never_follows_a_swapped_in_symlink(tmp_path, mon
     out = read_document(sess, "link.pdf",
                         convert=lambda p: (_ for _ in ()).throw(AssertionError("no convert")))
     assert "symlink" in out["error"]
+
+
+# -- an altered handle file is refused --------------------------------------------------
+
+
+def _stored(sess, *, tamper):
+    handle = sess.store.put("alpha original\n", source="t")
+    if tamper:
+        (sess.root / handle.path).write_text("alpha forged!!\n", encoding="utf-8")
+    return handle
+
+
+def _never(src):
+    raise AssertionError("the converter must not run")
+
+
+def test_read_document_refuses_a_tampered_handle_under_any_spelling(tmp_path):
+    sess = _session(tmp_path)
+    h = _stored(sess, tamper=True)
+    (sess.root / "outputs").mkdir(exist_ok=True)
+    os.link(sess.root / h.path, sess.root / "outputs" / "hard.txt")
+    paths = [h.path, str(sess.root / h.path), "outputs/hard.txt"]
+    if (sess.root / h.path.upper()).exists():   # a case-insensitive filesystem
+        paths.append(h.path.upper())
+    for path in paths:
+        out = read_document(sess, path, convert=_never)
+        assert "changed on disk" in out["error"] and out["source"] == path, path
+    assert not list((sess.root / ".sheath" / "tmp").glob("doc_*"))
+
+
+def test_read_document_converts_an_intact_handle(tmp_path):
+    sess = _session(tmp_path)
+    h = _stored(sess, tamper=False)
+    seen = []
+
+    def convert(src):
+        _assert_private_snapshot(sess, src, ".txt", b"alpha original\n")
+        seen.append(src)
+        return "# ok"
+
+    assert "error" not in read_document(sess, h.path, convert=convert)
+    assert seen
+
+
+def test_read_document_refuses_a_handle_altered_after_it_is_opened(tmp_path, monkeypatch):
+    sess = _session(tmp_path)
+    h = _stored(sess, tamper=False)
+    real = docmod._scratch_file   # runs before the copy; the check comes after the copy
+
+    def tamper_then_make(*args):
+        (sess.root / h.path).write_text("alpha forged!!\n", encoding="utf-8")
+        return real(*args)
+
+    monkeypatch.setattr(docmod, "_scratch_file", tamper_then_make)
+    out = read_document(sess, h.path, convert=_never)
+    assert "changed on disk" in out["error"]
+    assert not list((sess.root / ".sheath" / "tmp").glob("doc_*"))
+
+
+def test_read_document_refuses_state_dir(tmp_path):
+    sess = _session(tmp_path)
+    (sess.root / ".sheath/transcript.jsonl").write_text("SENSITIVE\n", encoding="utf-8")
+    os.link(sess.root / ".sheath/transcript.jsonl", sess.root / "hard.txt")
+    (sess.root / "soft").symlink_to(sess.root / ".sheath")
+    paths = [".sheath/transcript.jsonl", "hard.txt", "soft/transcript.jsonl"]
+    if (sess.root / ".SHEATH").exists():
+        paths.append(".SHEATH/TRANSCRIPT.JSONL")
+    for path in paths:
+        out = read_document(sess, path, convert=lambda src: "should never run")
+        assert "private to sheath" in out["error"]
+    assert list((sess.root / ".sheath" / "tmp").iterdir()) == []
