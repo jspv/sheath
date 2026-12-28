@@ -5,8 +5,10 @@ from the chat client's ``function_invocation_configuration``, so that is where s
 them; ``None`` leaves the client's own setting (MAF's defaults on a fresh client).
 """
 import asyncio
+from importlib.metadata import version
 
 import pytest
+from agent_framework import ChatMiddleware
 
 from sheath import Session, Sheath, SheathConfig
 from sheath.testing import StubChatClient, text, tool_call
@@ -103,3 +105,53 @@ def test_a_limit_on_a_client_without_a_tool_loop_is_refused(tmp_path):
     cfg = SheathConfig(root_dir=tmp_path / "r", tool_loop_max_iterations=50)
     with pytest.raises(ValueError, match="function_invocation_configuration"):
         _final_text(cfg, _NoLoop(), [count])
+
+
+# --- the signal incomplete-run detection is inferred from --------------------------------------
+
+class _Requests(ChatMiddleware):
+    """Records each model request of the framework's real tool loop: its ``tool_choice`` and
+    the role of its last message."""
+
+    def __init__(self) -> None:
+        self.tool_choices: list = []
+        self.last_roles: list = []
+
+    async def process(self, context, call_next):
+        self.tool_choices.append((context.options or {}).get("tool_choice"))
+        self.last_roles.append(str(context.messages[-1].role))
+        await call_next()
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["plain", "streaming"])
+@pytest.mark.parametrize("limits,script,expected", [
+    ({"tool_loop_max_iterations": 2},
+     [tool_call("count", {"n": 1}), tool_call("count", {"n": 2}), text("partial")],
+     ["auto", "auto", "none"]),
+    ({}, [tool_call("flaky", {"n": i}) for i in range(3)] + [text("partial")],
+     ["auto", "auto", "auto", "none"]),
+], ids=["round-trips", "errors"])
+def test_framework_limit_signal(tmp_path, limits, script, expected, stream):
+    """Pins undocumented framework behavior: a run cut off by a tool-loop limit ends with one
+    more request, sent with ``tool_choice="none"`` right after a tool result. ``Result.error``
+    is inferred from it (``sheath.conversation._ToolChoices``), so an upgrade of
+    agent-framework-core that fails here needs that detection verified again."""
+    _failures["left"] = 3
+    seen = _Requests()
+
+    async def go():
+        async with Session.create(SheathConfig(root_dir=tmp_path / "r", **limits)) as sess:
+            agent = await sess.create_agent(StubChatClient(script), tools=[count, flaky],
+                                            bundles=("files",), middleware=[seen])
+            session = agent.create_session()
+            if stream:
+                async for _ in agent.run("go", session=session, stream=True):
+                    pass
+            else:
+                await agent.run("go", session=session)
+
+    asyncio.run(go())
+    changed = (f"agent-framework-core {version('agent-framework-core')} no longer signals the "
+               "tool-loop limit as 1.29.0 did; re-verify sheath's incomplete-run detection")
+    assert seen.tool_choices == expected, changed
+    assert seen.last_roles[1:] == ["tool"] * (len(expected) - 1), changed
