@@ -391,7 +391,8 @@ class HandleStore:
         self._state = workspace.state_dir(self.root)
         self._handles: dict[str, Handle] = {}
         self._counter = 0
-        self._parquet = ParquetWorker()  # opens every Parquet file this process did not write
+        # Opens every Parquet file this process did not write.
+        self._parquet = ParquetWorker(self.root)
         self._unread: dict[str, Any] = {}  # manifest records that could not be looked at yet
         # Tool calls in one turn run on worker threads in parallel; every mutation of the
         # id counter, the handle map and the manifest happens under this lock. Large results are

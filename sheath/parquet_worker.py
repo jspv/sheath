@@ -13,13 +13,15 @@ The process is there to contain crashes and runaway memory. It runs as the host 
 not a sandbox for an attacker who can run code through a pyarrow bug.
 
 Nothing here may import ``sheath``: the script runs in Python's isolated mode, where only the
-standard library and installed packages can be imported.
+standard library and installed packages can be imported. Its arguments are more folders to import
+from, after those: the host's own, for packages that come from the user site or ``PYTHONPATH``.
 """
 
 from __future__ import annotations
 
 import ctypes
 import json
+import logging
 import os
 import resource
 import secrets
@@ -66,6 +68,9 @@ _POLL_SECONDS = 0.02
 _STACK_BYTES = 256 * 1024
 # pandas settings that decide how much memory a text column takes.
 _PANDAS_OPTIONS = ("future.infer_string", "mode.string_storage")
+_THREADS = (2, 2)  # Arrow's processor and file threads, unless the request says otherwise
+_THREAD_HEAP_BYTES = 64 * 1024 * 1024  # address space glibc reserves for a thread's allocations
+_log = logging.getLogger(__name__)
 
 
 # --- reading a file: in the worker, or in the host for a file it has just written itself ------
@@ -293,18 +298,23 @@ def _prepare() -> None:
     sample = io.BytesIO()
     pd.DataFrame({"a": [1]}).to_parquet(sample)
     pd.read_parquet(sample, engine="pyarrow")  # not load(), which needs a file on disk
-    pyarrow.set_cpu_count(2)
-    pyarrow.set_io_thread_count(2)
+    pyarrow.set_cpu_count(_THREADS[0])
+    pyarrow.set_io_thread_count(_THREADS[1])
 
 
-def _limit_address_space(memory: int) -> None:
+def _limit_address_space(memory: int, threads: int) -> None:
     """On Linux the kernel enforces a limit too; on macOS only the parent watches the memory."""
     try:
         used = int(Path("/proc/self/statm").read_text().split()[0]) * resource.getpagesize()
         # Twice the real limit, as this one also counts memory that is reserved but not used,
-        # and pyarrow aborts when it runs out.
+        # and pyarrow aborts when it runs out. Each thread reserves a stack and a heap besides,
+        # which on a machine with many processors is more than all the rest.
+        stack = resource.getrlimit(resource.RLIMIT_STACK)[0]
+        if stack == resource.RLIM_INFINITY:
+            stack = 8 * 1024 * 1024  # more than the C library then takes
+        room = 2 * memory + threads * (stack + _THREAD_HEAP_BYTES)
         hard = resource.getrlimit(resource.RLIMIT_AS)[1]
-        resource.setrlimit(resource.RLIMIT_AS, (used + 2 * memory, hard))
+        resource.setrlimit(resource.RLIMIT_AS, (used + room, hard))
     except (OSError, ValueError):
         pass
 
@@ -330,7 +340,7 @@ def _serve() -> None:
             request = json.loads(line)
             # If the parent is gone it can't stop this process, so the kernel does.
             signal.alarm(int(request["seconds"]) + 5)
-            _limit_address_space(request["memory"])
+            _limit_address_space(request["memory"], sum(request.get("threads", _THREADS)))
             try:
                 message = json.dumps(_answer(request) | {"id": request["id"]})
             except MemoryError:
@@ -372,6 +382,25 @@ class _TooSlow(_Broken):
     pass
 
 
+def _import_paths(workspace: Path) -> list[str]:
+    """The host's import folders that the reader may use too: the absolute ones that exist,
+    without any in ``workspace``, where a script could put a module of its own. A folder reached
+    through a link in the workspace counts as in it, and the paths returned contain no links."""
+    paths: dict[str, None] = {}
+    for entry in sys.path:
+        try:
+            if not os.path.isabs(entry):
+                continue
+            plain, real = Path(os.path.abspath(entry)), Path(entry).resolve(strict=True)
+            # Compared as files: on some filesystems a path can be spelled in several ways.
+            if not any(os.path.samefile(folder, workspace)
+                       for path in (plain, real) for folder in (path, *path.parents)):
+                paths[str(real)] = None
+        except (OSError, ValueError, TypeError, RuntimeError):  # missing, not a path, or a loop
+            continue
+    return list(paths)
+
+
 def _reap(running: list[subprocess.Popen], owner: int) -> None:
     """Stop every process in ``running`` and collect its exit status."""
     while running:
@@ -395,9 +424,14 @@ class ParquetWorker:
     object is garbage collected, and when the interpreter exits. A request after that starts a
     new one, so ``close()`` may be called at any time. Every path must already have been
     checked by the host. Raises ``ParquetRefusedError`` for a file that cannot be read.
+
+    ``workspace`` is the folder that scripts write to. Without it the reader can use only the
+    packages installed for its interpreter.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, workspace: Path | None = None) -> None:
+        self._workspace = workspace
+        self._warned = False
         self._lock = threading.Lock()
         self._running: list[subprocess.Popen] = []  # one at most; shared with the finalizer
         self._owner = os.getpid()
@@ -501,8 +535,8 @@ class ParquetWorker:
             closes = self._closes
             while True:
                 reused = bool(self._running)
-                proc = self._process()
                 try:
+                    proc = self._process()
                     reply = _exchange(proc, request)
                     break
                 except (_Broken, OSError) as e:
@@ -511,7 +545,7 @@ class ParquetWorker:
                     # of memory already, so this file gets one try in a new one.
                     if not reused or isinstance(e, _TooSlow) or closes != self._closes:
                         raise ParquetReaderFailedError(str(e)) from None
-                except BaseException:  # interrupted: the answer may still be on its way
+                except BaseException:  # it can't start, or was interrupted and may answer yet
                     self._stop()
                     raise
             if alone or (_resident(proc.pid) or 0) > _RECYCLE_BYTES:
@@ -534,12 +568,22 @@ class ParquetWorker:
         try:
             return self._start()
         except ParquetWorkerUnavailableError:
+            pass
+        try:
             return self._start()
+        except ParquetWorkerUnavailableError as e:
+            if not self._warned:
+                self._warned = True
+                _log.warning("%s. Dataframes that scripts save are not kept, and dataframe "
+                             "handles cannot be read, until it does", e)
+            raise
 
     def _start(self) -> subprocess.Popen:
+        paths = [] if self._workspace is None else _import_paths(self._workspace)
         try:
             proc = subprocess.Popen(
-                [sys.executable, "-I", "-X", "utf8", "-W", "ignore", str(Path(__file__).resolve())],
+                [sys.executable, "-I", "-X", "utf8", "-W", "ignore",
+                 str(Path(__file__).resolve()), *paths],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 bufsize=0, cwd="/", start_new_session=True,
                 # Nothing of the host's environment, which may hold keys.
@@ -688,4 +732,5 @@ def _cleaned(value: Any) -> Any:
 
 
 if __name__ == "__main__":
+    sys.path += [path for path in sys.argv[1:] if path not in sys.path]
     _serve()

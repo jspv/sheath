@@ -11,12 +11,14 @@ import decimal
 import gc
 import json
 import os
+import resource
 import signal
 import subprocess
 import sys
 import textwrap
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -1198,3 +1200,126 @@ def test_process_exits_after_a_failed_conversion_when_the_host_is_killed(tmp_pat
         for pid in pids:
             if not _gone(pid, 0):
                 os.kill(pid, signal.SIGKILL)
+
+
+# --- starting the reader ----------------------------------------------------------------------
+
+def _started_with(monkeypatch, request):
+    """The arguments the script is given when ``request()`` starts a reader."""
+    started, popen = [], subprocess.Popen
+    monkeypatch.setattr(parquet_worker.subprocess, "Popen",
+                        lambda argv, **kwargs: started.append(argv) or popen(argv, **kwargs))
+    request()
+    (argv,) = started
+    return argv[argv.index(parquet_worker.__file__) + 1:]
+
+
+def test_reader_starts_where_packages_come_from_pythonpath_only(tmp_path):
+    # A Python without packages of its own, as with a user site or a folder of vendored packages.
+    packages = [p for p in sys.path if os.path.isabs(p) and "site-packages" in p]
+    out = subprocess.run([os.path.realpath(sys.executable), "-c", textwrap.dedent("""
+        import sys, pandas as pd
+        from pathlib import Path
+        from sheath.handles import HandleStore
+        store = HandleStore(Path("w").resolve())
+        h = store.put(pd.DataFrame({"a": [1, 2]}), source="s")
+        print(store.get(h.id)["a"].tolist(), store.inspect_dataframe(h.id, 1, False)["head"])
+        pd.DataFrame({"a": [1]}).to_parquet("p")
+        print(store.adopt_file(id="q", kind="dataframe", src=Path("p"), source="s").n_rows)
+        store.close()
+    """)], capture_output=True, text=True, timeout=60, cwd=tmp_path, env={
+        "PATH": "/usr/bin:/bin",
+        "PYTHONPATH": os.pathsep.join([str(Path(parquet_worker.__file__).parents[1]), *packages])})
+    assert out.stdout.splitlines() == ["[1, 2] [{'a': 1}]", "1"], out.stderr
+
+
+def test_reader_is_not_told_of_import_paths_a_script_could_write_to(tmp_path, monkeypatch):
+    root, outside = tmp_path / "Work", tmp_path / "libs"
+    store = HandleStore(root)
+    (root / "sub").mkdir()
+    outside.mkdir()
+    (tmp_path / "into").symlink_to(root / "sub")
+    (root / "out").symlink_to(outside)          # a script could point it elsewhere later
+    (tmp_path / "alias").symlink_to(outside)
+    pd.DataFrame({"a": [1]}).to_parquet(tmp_path / "p")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", [
+        "", ".", "libs", "Work", str(root), str(root / "sub"), f"{outside}/../Work/sub",
+        str(tmp_path / "into"), str(root / "out"), str(tmp_path / "work"),   # one folder on macOS
+        str(tmp_path / "missing"), str(root / "missing"), Path(outside), *sys.path,
+        str(outside), str(tmp_path / "alias")])
+    given = _started_with(monkeypatch, lambda: store._parquet.describe(tmp_path / "p"))
+    store.close()
+    assert str(outside.resolve()) in given and len(set(given)) == len(given)
+    for path in given:
+        assert os.path.isabs(path) and os.path.exists(path) and os.path.realpath(path) == path
+        assert not Path(path).is_relative_to(root.resolve())
+
+
+def test_reader_cannot_import_what_a_script_wrote(tmp_path, monkeypatch):
+    store = HandleStore(tmp_path / "w")
+    ran = tmp_path / "ran"
+    # The host may import from its workspace, e.g. when that is the current directory. pandas
+    # looks for the last two, which need not be installed.
+    for name in ("pandas", "pyarrow", "bottleneck", "numexpr"):
+        (tmp_path / "w" / f"{name}.py").write_text(f"open({str(ran)!r}, 'a').write({name!r})")
+    monkeypatch.setattr(sys, "path", [str(tmp_path / "w"), *sys.path, str(tmp_path / "w")])
+    pd.DataFrame({"a": [1]}).to_parquet(tmp_path / "p")
+    h = store.adopt_file(id="x", kind="dataframe", src=tmp_path / "p", source="s")
+    assert store.get(h.id)["a"].tolist() == [1]
+    store.close()
+    assert not ran.exists()
+
+
+def test_readers_own_packages_come_before_the_hosts_paths(tmp_path, monkeypatch):
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "json.py").write_text("raise RuntimeError")
+    (other / "pandas.py").write_text("raise RuntimeError")
+    monkeypatch.setattr(sys, "path", [str(other), *sys.path])
+    store = HandleStore(tmp_path / "w")
+    pd.DataFrame({"a": [1]}).to_parquet(tmp_path / "p")
+    assert store.adopt_file(id="x", kind="dataframe", src=tmp_path / "p", source="s").n_rows == 1
+    store.close()
+
+
+def test_a_reader_that_cannot_start_is_logged_once(tmp_path, ok, monkeypatch, caplog):
+    _fake(tmp_path, monkeypatch, """
+import json
+print(json.dumps({"error": "ModuleNotFoundError: No module named 'pandas'"}))
+""")
+    w = ParquetWorker()
+    for _ in range(3):
+        with pytest.raises(ParquetWorkerUnavailableError):
+            w.describe(ok)
+    (record,) = [r for r in caplog.records if r.name == "sheath.parquet_worker"]
+    assert record.levelname == "WARNING" and "No module named 'pandas'" in record.getMessage()
+
+
+def test_interrupt_while_the_reader_starts_stops_it(ok, worker, monkeypatch):
+    pids = []
+
+    def interrupted(proc, seconds, memory):
+        pids.append(proc.pid)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        m.setattr(parquet_worker, "_receive", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            worker.describe(ok)
+    assert len(pids) == 1 and worker._running == [] and _gone(pids[0], 0)
+    assert worker.describe(ok)["n_rows"] == 2
+
+
+@pytest.mark.parametrize("stack, per_thread", [(8 << 20, 72 << 20),
+                                               (resource.RLIM_INFINITY, 72 << 20)])
+def test_address_space_limit_leaves_room_for_every_thread(monkeypatch, stack, per_thread):
+    # Linux reserves a stack and a heap for each thread, most of it never used.
+    limits = {resource.RLIMIT_AS: (-1, -1), resource.RLIMIT_STACK: (stack, -1)}
+    monkeypatch.setattr(Path, "read_text", lambda self: "1000 1 1")
+    monkeypatch.setattr(resource, "getrlimit", limits.__getitem__)
+    monkeypatch.setattr(resource, "setrlimit", limits.__setitem__)
+    used = 1000 * resource.getpagesize()
+    for threads in (4, 200):
+        parquet_worker._limit_address_space(1 << 30, threads)
+        assert limits[resource.RLIMIT_AS] == (used + (2 << 30) + threads * per_thread, -1)
