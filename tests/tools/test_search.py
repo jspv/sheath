@@ -689,3 +689,33 @@ def test_search_keeps_the_hits_of_an_ordinary_file_with_an_undecodable_name(tmp_
         {"file": _SHOWN_NAME, "line": 2, "col": 0, "text": "needle", "before": ["before"],
          "after": []}]
     assert search(sess, "needle", output="files") == [{"file": _SHOWN_NAME}]
+
+
+# -- sheath's own state is never searched, however the path is spelled -------------------
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("output", ["hits", "files", "count"])
+def test_search_never_reads_state_through_another_name(tmp_path, monkeypatch, fallback, output):
+    if fallback:
+        _force_fallback(monkeypatch)
+    sess = _session(tmp_path)
+    (sess.root / ".sheath/transcript.jsonl").write_text("needle\n", encoding="utf-8")
+    (sess.root / "outputs").mkdir(exist_ok=True)
+    os.link(sess.root / ".sheath/transcript.jsonl", sess.root / "outputs/a-hard.txt")
+    (sess.root / "outputs/soft").symlink_to(sess.root / ".sheath")
+    (sess.root / "outputs/z.txt").write_text("needle\n", encoding="utf-8")
+    os.link(sess.root / "outputs/z.txt", sess.root / "outputs/z2.txt")
+    # max_matches=1: a withheld file must not use up a match either, which would tell that it
+    # holds the pattern.
+    assert [h["file"] for h in search(sess, "needle", max_matches=1, output=output)] == [
+        "outputs/z.txt"]
+    assert [h["file"] for h in search(sess, "needle", output=output)] == [
+        "outputs/z.txt", "outputs/z2.txt"]
+    for path in ("outputs/a-hard.txt", "outputs/soft", "outputs/soft/transcript.jsonl"):
+        assert search(sess, "needle", path=path, output=output) == []
+    if (sess.root / ".SHEATH").exists():
+        assert search(sess, "needle", path=".SHEATH", output=output) == []
+        os.unlink(sess.root / "outputs/a-hard.txt")
+        os.rename(sess.root / ".sheath", sess.root / ".Sheath")
+        assert [h["file"] for h in search(sess, "needle", output=output)] == [
+            "outputs/z.txt", "outputs/z2.txt"]

@@ -50,6 +50,21 @@ def _open_checked(target, flags: int, shown: str) -> int:
     return fd
 
 
+class _StateGuard:
+    """Refuses to read sheath's own state (``.sheath/``, which holds the transcript), under any
+    name. Check the path before it is opened, then the descriptor for a hard link."""
+
+    def __init__(self, session: Session, target: Path, shown: str) -> None:
+        self._files = workspace.ProtectedFiles(session.root, (workspace.STATE_DIR,))
+        self._target, self._shown = target, shown
+        self.check(None)
+
+    def check(self, fd: int | None) -> None:
+        st = None if fd is None else os.fstat(fd)
+        if self._files.holding(self._target, st) is not None:
+            raise ValueError(f"{self._shown!r} is private to sheath and cannot be read")
+
+
 @contextmanager
 def _refusing_altered() -> Iterator[None]:
     """Turn the refusal of an altered handle file into the ``ValueError`` a tool reports."""
@@ -117,8 +132,8 @@ def read_file(session: Session, path: str, start_line: int = 1, limit: int = _DE
     The result is capped at ``max_chars`` characters, and the file is streamed line by line
     with a per-line bound, so neither a huge file nor one enormous line is ever held whole.
     Only regular files are read (a FIFO or device would block or never end); a binary file
-    is refused with a pointer to ``run_python``. So is a handle's file that was altered after
-    the handle was created.
+    is refused with a pointer to ``run_python``. A handle's file that was altered after the
+    handle was created is refused, and so is everything under ``.sheath/``.
     """
     if start_line < 1:
         raise ValueError("start_line is 1-based and must be at least 1")
@@ -126,8 +141,10 @@ def read_file(session: Session, path: str, start_line: int = 1, limit: int = _DE
         raise ValueError("limit must be non-negative")
     with session.file_io():
         target = safe_path(session.root, path)
+        guard = _StateGuard(session, target, path)
         fd = _open_checked(target, os.O_RDONLY, path)
         try:
+            guard.check(fd)
             rel = target.relative_to(session.root).as_posix()
             with _refusing_altered():   # a script may have altered a stored result
                 session.store.verify_file(rel, fd=fd)   # the descriptor read below
@@ -215,6 +232,9 @@ def list_files(session: Session, path: str = ".", pattern: str | None = None) ->
     matcher = _compile_glob(pattern) if pattern else None
     with session.file_io():
         base = safe_path(session.root, path or ".")  # "" / None -> the root
+        state = workspace.ProtectedFiles(session.root, (workspace.STATE_DIR,))
+        if state.holding(base) is not None:
+            return []
         if base.is_file():
             rel = base.relative_to(session.root).as_posix()
             return [rel] if matcher is None or matcher.fullmatch(base.name) else []
@@ -224,7 +244,7 @@ def list_files(session: Session, path: str = ".", pattern: str | None = None) ->
             if p.is_symlink() or not p.is_file():
                 continue
             rel = p.relative_to(session.root)
-            if rel.parts[0] == ".sheath":
+            if state.holding(p) is not None:
                 continue
             if matcher is not None and not matcher.fullmatch(p.relative_to(base).as_posix()):
                 continue
@@ -297,8 +317,10 @@ def edit_file(session: Session, path: str, old: str, new: str,
         rel = target.relative_to(session.root).as_posix()
         check_write(rel)
         agent = status.current_agent()
+        guard = _StateGuard(session, target, path)
         fd = _open_checked(target, os.O_RDONLY, path)
         try:
+            guard.check(fd)   # the reply quotes the file
             st = os.fstat(fd)
             if st.st_size > _MAX_EDIT_BYTES:
                 raise ValueError(f"{path!r} is {st.st_size} bytes; edit_file handles files up "

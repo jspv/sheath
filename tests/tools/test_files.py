@@ -519,3 +519,72 @@ def test_edit_file_edits_a_link_to_an_intact_handle_without_touching_it(tmp_path
     os.link(sess.root / h.path, sess.root / "outputs/hard.txt")
     assert "beta original" in edit_file(sess, "outputs/hard.txt", "alpha", "beta")
     assert sess.store.get(h.id) == "alpha original\n"
+
+
+# -- sheath's own state is never read, however the path is spelled ---------------------
+
+_STATE_FILE = ".sheath/transcript.jsonl"
+
+
+def _with_state(tmp_path):
+    sess = _session(tmp_path)
+    (sess.root / _STATE_FILE).write_text("SENSITIVE needle\n", encoding="utf-8")
+    (sess.root / "outputs").mkdir(exist_ok=True)
+    os.link(sess.root / _STATE_FILE, sess.root / "outputs/hard.txt")
+    (sess.root / "outputs/soft").symlink_to(sess.root / ".sheath")
+    (sess.root / "outputs/soft.txt").symlink_to(sess.root / _STATE_FILE)
+    return sess
+
+
+def _state_paths(sess):
+    paths = [_STATE_FILE, "./outputs/../.sheath/transcript.jsonl", str(sess.root / _STATE_FILE),
+             "outputs/hard.txt", "outputs/soft/transcript.jsonl", "outputs/soft.txt"]
+    if (sess.root / ".SHEATH").exists():   # a case-insensitive filesystem
+        paths += [".SHEATH/transcript.jsonl", ".Sheath/TRANSCRIPT.JSONL", "OUTPUTS/HARD.TXT"]
+    return paths
+
+
+def test_read_file_refuses_state_dir(tmp_path):
+    sess = _with_state(tmp_path)
+    for path in _state_paths(sess):
+        with pytest.raises(ValueError, match="private to sheath"):
+            read_file(sess, path)
+    with pytest.raises(ValueError, match="private to sheath"):   # not even whether it exists
+        read_file(sess, ".sheath/missing.txt")
+
+
+def test_edit_file_refuses_state_dir(tmp_path):
+    sess = _with_state(tmp_path)
+    for path in _state_paths(sess):
+        with pytest.raises(ValueError, match="managed by sheath|private to sheath"):
+            edit_file(sess, path, "needle", "x")
+    assert (sess.root / _STATE_FILE).read_text() == "SENSITIVE needle\n"
+
+
+def test_write_file_never_changes_state(tmp_path):
+    sess = _with_state(tmp_path)
+    for path in _state_paths(sess):
+        try:
+            write_file(sess, path, "x")
+        except ValueError:
+            pass
+    assert (sess.root / _STATE_FILE).read_text() == "SENSITIVE needle\n"
+
+
+def test_read_file_still_reads_handles_and_linked_files(tmp_path):
+    sess = _with_state(tmp_path)
+    h = sess.store.put("alpha\n", source="t", kind="text")
+    os.link(sess.root / h.path, sess.root / "outputs/handle.txt")
+    write_file(sess, "a.txt", "mine\n")
+    os.link(sess.root / "a.txt", sess.root / "b.txt")
+    assert read_file(sess, h.path) == read_file(sess, "outputs/handle.txt") == "alpha\n"
+    assert read_file(sess, "b.txt") == "mine\n"
+
+
+def test_list_files_skips_state_dir_however_it_is_spelled(tmp_path):
+    sess = _with_state(tmp_path)
+    assert list_files(sess, ".sheath") == list_files(sess, "outputs/soft") == []
+    if (sess.root / ".SHEATH").exists():
+        assert list_files(sess, ".SHEATH") == []
+        os.rename(sess.root / ".sheath", sess.root / ".Sheath")
+        assert not any(p.lower().startswith(".sheath") for p in list_files(sess))

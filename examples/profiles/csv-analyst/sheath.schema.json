@@ -225,6 +225,16 @@
           "type": "boolean",
           "default": false,
           "description": "Keep a conversation's workspace on disk after it closes or expires."
+        },
+        "transcript": {
+          "type": "string",
+          "enum": [
+            "full",
+            "metadata",
+            "off"
+          ],
+          "default": "full",
+          "description": "What the session transcript records: full, metadata (no content), or off."
         }
       },
       "additionalProperties": false,

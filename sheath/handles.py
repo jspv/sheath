@@ -12,7 +12,8 @@ import stat
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -395,12 +396,38 @@ class HandleStore:
         # Tool calls in one turn run on worker threads in parallel; every mutation of the
         # id counter, the handle map and the manifest happens under this lock.
         self._lock = threading.RLock()
+        # Called with every handle created, new or replacing an id, but not with the ones
+        # restored from the manifest. It runs once the creation is saved and the lock released,
+        # in the thread that made the handle, and an exception it raises is only logged.
+        self.on_create: Callable[[Handle], None] | None = None
+        self._creations = 0                  # nested _creating() blocks; under the lock
+        self._created: list[Handle] = []     # saved in them, not announced yet
         self._load_manifest()
 
     def close(self) -> None:
         """Stop the process that reads Parquet files. The store stays usable: the next such
         file starts a new one."""
         self._parquet.close()
+
+    @contextmanager
+    def _creating(self) -> Iterator[None]:
+        """Hold the lock while a handle is created, then tell ``on_create`` of each one saved.
+        Blocks may nest (one creation path uses another): only the outermost tells."""
+        done: list[Handle] = []
+        with self._lock:
+            self._creations += 1
+            try:
+                yield
+            finally:
+                self._creations -= 1
+                if not self._creations:
+                    done, self._created = self._created, []
+        for handle in done:
+            if self.on_create is not None:
+                try:
+                    self.on_create(handle)
+                except Exception:  # noqa: BLE001 - an observer must not fail the creation
+                    _log.warning("on_create raised for handle %r", handle.id, exc_info=True)
 
     def _new_id(self) -> str:
         self._counter += 1
@@ -449,7 +476,7 @@ class HandleStore:
 
     def _put_frame(self, df: Any, source: str, *, id: str | None = None,
                    note: str | None = None, max_bytes: int | None = None) -> Handle:
-        with self._lock:
+        with self._creating():
             counter = self._counter
             try:
                 return self._put(df, source, id=id, kind="dataframe", note=note,
@@ -466,7 +493,7 @@ class HandleStore:
              ext: str | None = None, note: str | None = None,
              max_bytes: int | None = None) -> Handle:
         kind = kind or self._detect_kind(obj)
-        with self._lock:
+        with self._creating():
             hid = id or self._new_id()
             if id is not None:
                 self._advance_counter(hid)  # keep auto-ids from colliding with an explicit id
@@ -502,6 +529,8 @@ class HandleStore:
             if created:
                 (self.root / handle.path).unlink(missing_ok=True)
             raise
+        if self._creations:
+            self._created.append(handle)
 
     def put_normalized(self, n: Normalized, source: str, *, ext: str | None = None,
                        max_bytes: int | None = None) -> Handle:
@@ -512,7 +541,7 @@ class HandleStore:
         ``Unconvertible`` if the value cannot be written at all; neither leaves anything
         behind.
         """
-        with self._lock:
+        with self._creating():
             if n.kind == "dataframe":
                 return self._put_frame(n.value, source, note=n.note, max_bytes=max_bytes)
             try:
@@ -717,7 +746,7 @@ class HandleStore:
         falsely. Handles are immutable: adopting an id that already exists is refused, so
         the record for a handle the child did not create cannot be repointed.
         """
-        with self._lock:
+        with self._creating():
             if id in self._handles:
                 raise HandleIdReuseError(id)
             describer = self._DESCRIBERS.get(kind)
@@ -745,7 +774,7 @@ class HandleStore:
         copied, so a multi-gigabyte save costs nothing. Call only when no sandboxed code is
         running. A payload that cannot be described is deleted and the call raises.
         """
-        with self._lock:
+        with self._creating():
             if not isinstance(id, str) or not HANDLE_ID_RE.fullmatch(id):
                 raise ValueError(f"invalid handle id {id!r}: use letters, digits, '_', '-', "
                                  f"'.', starting with a letter or digit, at most 64 chars")
@@ -784,7 +813,7 @@ class HandleStore:
         """Move a text file this process wrote (a script's full output) into ``handles/`` and
         register it under the next automatic id. ``cut`` says it holds only the start of the
         output. If this raises, the file may be gone, but no handle or id was used."""
-        with self._lock:
+        with self._creating():
             if not stat.S_ISREG(os.lstat(src).st_mode):
                 raise ValueError("the output is not a regular file")
             counter = self._counter
@@ -826,7 +855,7 @@ class HandleStore:
         parity is what lets a reopened store reproduce the record exactly instead of
         believing the (child-writable) manifest.
         """
-        with self._lock:
+        with self._creating():
             existing = self.inputs().get(input_id)
             if existing is not None and not replace:
                 return existing
@@ -1033,6 +1062,11 @@ class HandleStore:
             return
         if _digest_file(path) != handle.digest:
             raise HandleTamperedError(handle.id, handle.path)
+
+    def find(self, handle_id: str) -> Handle | None:
+        """The handle with this id, or ``None``. Unlike ``manifest_handles``, it never waits: an
+        adoption in another thread can hold the lock for many seconds."""
+        return self._handles.get(handle_id)
 
     def summary(self, handle_id: str) -> dict[str, Any]:
         with self._lock:

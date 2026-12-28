@@ -176,3 +176,28 @@ def test_state_dir_is_not_publishable(tmp_path):
     with pytest.raises(PublishError, match="internal"):
         validate_publication(tmp_path, ".sheath/manifest.json", name=None, description=None,
                              source="t", max_bytes=1000)
+
+
+@pytest.mark.parametrize("folder", ["handles", ".scripts", ".sheath"])
+def test_internal_files_are_refused_however_the_path_is_spelled(tmp_path, folder):
+    _write(tmp_path, f"{folder}/h1.txt")
+    (tmp_path / "outputs").mkdir()
+    os.link(tmp_path / folder / "h1.txt", tmp_path / "outputs/hard.txt")
+    paths = [f"{folder}/h1.txt", f"outputs/../{folder}/h1.txt", "outputs/hard.txt"]
+    if (tmp_path / folder.upper()).exists():   # a case-insensitive filesystem
+        paths += [f"{folder.upper()}/H1.TXT", "OUTPUTS/HARD.TXT"]
+    for path in paths:
+        with pytest.raises(PublishError, match="internal"):
+            validate_publication(tmp_path, path, name=None, description=None, source="t",
+                                 max_bytes=MAX)
+
+
+def test_inputs_and_linked_user_files_stay_publishable(tmp_path):
+    _write(tmp_path, "inputs/u1/a.csv")
+    _write(tmp_path, "outputs/a.csv")
+    _write(tmp_path, "handles/h1.txt")
+    os.link(tmp_path / "outputs/a.csv", tmp_path / "outputs/b.csv")
+    os.link(tmp_path / "inputs/u1/a.csv", tmp_path / "outputs/c.csv")
+    for path in ("inputs/u1/a.csv", "outputs/b.csv", "outputs/c.csv"):
+        assert validate_publication(tmp_path, path, name=None, description=None, source="t",
+                                    max_bytes=MAX).rel_path == path

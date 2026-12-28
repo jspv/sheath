@@ -41,13 +41,14 @@ def scan(root: Path, base: Path, pattern: str, ignore_case: bool, max_matches: i
     files = [base] if base.is_file() else sorted(base.rglob(glob or "*"))
     hits: list[dict] = []
     real_root = root.resolve()
+    state = workspace.ProtectedFiles(root, (STATE_DIR,))
     for f in files:
         try:
             if not f.resolve().is_relative_to(real_root):
                 continue                   # never read outside the root (links, odd globs)
-            if f.relative_to(root).parts[0] == STATE_DIR:
-                continue                   # harness state, as in list_files
             st = os.lstat(f)               # lstat: a link is skipped, never followed
+            if state.holding(f, st) is not None:
+                continue                   # harness state, under any name
             if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_SEARCH_FILE_BYTES:
                 continue
             fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)

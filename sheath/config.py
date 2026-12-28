@@ -8,6 +8,15 @@ from pathlib import Path
 from typing import Literal
 
 
+TRANSCRIPT_MODES = ("full", "metadata", "off")
+
+
+def check_transcript_mode(mode: object) -> None:
+    if not isinstance(mode, str) or mode not in TRANSCRIPT_MODES:
+        raise ValueError(f"SheathConfig.transcript must be one of "
+                         f"{', '.join(map(repr, TRANSCRIPT_MODES))}, got {mode!r}")
+
+
 def _default_sandbox_backend() -> str:
     """Shipped default: the container tier, i.e. real isolation.
 
@@ -133,3 +142,10 @@ class SheathConfig:
     fetch: FetchConfig = field(default_factory=FetchConfig)
     search: SearchConfig = field(default_factory=SearchConfig)
     documents: DocumentConfig = field(default_factory=DocumentConfig)
+    # The session transcript, <root>/.sheath/transcript.jsonl: an audit log of the run that is
+    # kept or deleted with the workspace. "metadata" leaves out all content (task, text,
+    # arguments, results, previews, column names); "off" writes no file.
+    transcript: Literal["full", "metadata", "off"] = "full"
+
+    def __post_init__(self) -> None:
+        check_transcript_mode(self.transcript)

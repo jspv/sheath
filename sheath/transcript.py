@@ -1,0 +1,622 @@
+"""The session transcript: an append-only audit log that explains how an answer was produced.
+
+One JSON object per line in ``<root>/.sheath/transcript.jsonl``. It is not a resume file. Each
+line has ``v`` (1), ``ts`` (UTC, ISO 8601), ``event`` and ``agent`` (``null`` for the top agent),
+then the event's own fields, listed in ``_EVENTS``.
+
+What is recorded is untrusted: the model, its tools and its scripts choose it. So no value can
+end a line early (lines are ASCII, with everything else escaped), raise into the run, or grow a
+line past ``MAX_LINE_BYTES``. What had to be left out is replaced by text that says so.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import itertools
+import json
+import logging
+import math
+import os
+import re
+import stat
+import sys
+import threading
+import time
+import weakref
+from collections.abc import Callable, Iterable, Iterator
+from contextvars import ContextVar
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, quote_plus
+
+from . import status, workspace
+from .config import check_transcript_mode
+from .handles import Handle, HandleStore
+from .runtime._normalize import TooLarge, _type_name, _Walk
+
+FILE_NAME = "transcript.jsonl"
+VERSION = 1
+
+# The running tool call as (call id, tool name): what the handles created meanwhile come from.
+CURRENT_CALL: ContextVar[tuple[str, str] | None] = ContextVar("sheath_current_call", default=None)
+
+# --- limits ------------------------------------------------------------------------------------
+_FIELD_BYTES = 128 * 1024               # of JSON per field; text cut as below always fits
+_LINE_BYTES = 4 * _FIELD_BYTES          # of JSON for all fields together
+MAX_LINE_BYTES = _LINE_BYTES + 64 * 1024  # with the markers for what was left out
+_MAX_FIELDS = 32
+_TEXT_END = 5000                        # characters kept at each end of a long text
+_KEY_END = 100                          # the same for a dict key
+# Redactors see a text of up to 2 * SCAN_CHARS characters whole. Of a longer one they see only
+# that many at each end, and the _MARGIN characters next to the part they did not see are then
+# thrown away. So a secret of up to _MARGIN characters is redacted or gone, never kept in part.
+_MARGIN = 16 * 1024
+SCAN_CHARS = _TEXT_END + _MARGIN
+_SCAN_BUDGET = 1_000_000                # characters redacted per field; later text is left out
+_MAX_DEPTH = 32
+_MAX_CELLS = 2000                       # a larger frame or array is recorded as its shape
+_MIN_ROOM = 256                         # a container stops here, leaving room for its marker
+_LOCK_PATIENCE_S = 2.0                  # waiting for the file lock, in all; see _lock_file
+MAX_LABELS = 20                         # handle labels per event
+_LABEL_SOURCE_CHARS = 60
+_LABEL_SCAN_CHARS = 300_000             # text searched for handle ids per value
+_LABEL_NODES = 10_000                   # values looked at while searching
+
+_REDACTION_FAILED = "[redaction failed]"
+_PLAIN = (str, int, float, bool, type(None), list, tuple, dict)
+_DROP = object()
+_log = logging.getLogger(__name__)
+
+
+# --- what metadata mode keeps ------------------------------------------------------------------
+# Each check gets a field's value and returns what to write, or _DROP. They check the type too,
+# so content passed under the wrong name stays out.
+
+def _name(value: Any, redact: Callable[[str], str]) -> Any:
+    if not isinstance(value, str):
+        return _DROP
+    return value if len(value) <= 200 else f"<{len(value)} characters omitted>"
+
+
+def _number(value: Any, redact: Callable[[str], str]) -> Any:
+    return value if type(value) in (int, float) else _DROP
+
+
+def _flag(value: Any, redact: Callable[[str], str]) -> Any:
+    return value if type(value) is bool else _DROP
+
+
+def _source(value: Any, redact: Callable[[str], str]) -> Any:
+    return _cut_urls(redact(value)) if type(value) is str else _DROP
+
+
+def _labels(value: Any, redact: Callable[[str], str]) -> Any:
+    if type(value) is not list:
+        return _DROP
+    return [item for item in value[:MAX_LABELS] if _name(item, redact) is item]
+
+
+def _token_counts(value: Any, redact: Callable[[str], str]) -> Any:
+    if not isinstance(value, dict):
+        return _DROP
+    return {k: v for k, v in itertools.islice(value.items(), 50)
+            if type(v) in (int, float) and type(k) is str and "token" in k
+            and re.fullmatch(r"[a-z0-9_./-]{1,64}", k)}
+
+
+# Every event and its fields. None: content, left out in metadata mode, as is any field or event
+# that is not listed.
+_EVENTS: dict[str, dict[str, Callable[[Any, Callable[[str], str]], Any] | None]] = {
+    "session": {"sheath": _name, "model": _name, "instructions_sha256": _name,
+                "tools_sha256": _name},
+    "turn_start": {"task": None},
+    "model": {"text": None, "usage": _token_counts, "seconds": _number},
+    "tool_call": {"id": _name, "name": _name, "arguments": None, "handles": _labels},
+    "tool_result": {"id": _name, "name": _name, "result": None, "error": None,
+                    "seconds": _number, "ok": _flag, "handles": _labels},
+    "handle": {"id": _name, "kind": _name, "path": None, "source": _source, "bytes": _number,
+               "preview": None, "schema": None, "n_rows": _number, "n_cols": _number,
+               "input_id": _name, "content_type": None, "description": None, "note": None,
+               "schema_omitted": _number, "created_by": _name},
+    "turn_end": {"answer": None, "error": None, "seconds": _number, "ok": _flag},
+    "result": {"error": None, "warnings": None},
+}
+
+
+def _cut_urls(source: str) -> str:
+    """``source`` with a URL cut to its scheme and host. Everything after the host is dropped:
+    where a URL with spaces or brackets in it ends is anyone's guess."""
+    start = source.find("://")
+    if start < 0 or "?" in source[:start]:
+        out = source.split("?", 1)[0]
+    else:
+        authority = re.split(r"[/?#\\\s]", source[start + 3:], maxsplit=1)[0]
+        host = re.match(r"\[[0-9A-Fa-f:.]+\]|[\w.-]+", authority.rsplit("@", 1)[-1])
+        out = source[:start + 3] + (host[0] if host else "")
+    return out + ")" if out.count("(") > out.count(")") else out
+
+
+# --- values ------------------------------------------------------------------------------------
+
+class _RedactionFailed(Exception):
+    pass
+
+
+class _Quiet(_Walk):
+    """The converter, but for looking only: it reads no iterator, and gives raw bytes and large
+    tables as a short description."""
+
+    def iterate(self, source: Any, depth: int) -> Any:
+        return f"<{_type_name(source)}, not read>"
+
+    def compound(self, obj: Any, depth: int) -> Any:
+        name = _type_name(obj)
+        if isinstance(obj, (bytes, bytearray, memoryview)):   # as base64 it could hide a secret
+            n = obj.nbytes if isinstance(obj, memoryview) else len(obj)
+            return f"<{name}, {n} bytes>"
+        if isinstance(obj, range):
+            return f"range({obj.start}, {obj.stop}, {obj.step})"
+        pd, np = sys.modules.get("pandas"), sys.modules.get("numpy")
+        tables = (np.ndarray,) if np is not None else ()
+        if pd is not None and hasattr(pd, "api"):
+            tables += (pd.DataFrame, pd.Series, pd.Index, pd.api.extensions.ExtensionArray)
+        if isinstance(obj, tables) and obj.size > _MAX_CELLS:
+            return f"<{name}, shape {tuple(map(int, obj.shape))}>"
+        return super().compound(obj, depth)
+
+
+def _plain(obj: Any, max_bytes: int) -> tuple[Any, int]:
+    """``obj`` as plain JSON data and about how large it is, or text saying why it is not here.
+    Never the message of an exception: it can quote values."""
+    walk = _Quiet(max(1, max_bytes))
+    try:
+        return walk.convert(obj, 0), walk.size
+    except TooLarge:
+        return f"<{_type_name(obj)}, too large to record>", walk.size
+    except (Exception, SystemExit):  # noqa: BLE001 - its own methods may raise anything
+        return f"<{_type_name(obj)}, not recorded>", walk.size
+
+
+class _Field:
+    """Makes one field's value ready for JSON: plain data, redacted, and cut to ``room`` bytes."""
+
+    def __init__(self, redact: Callable[[str], str], room: int = _FIELD_BYTES) -> None:
+        self.redact = redact
+        self.room = room
+        self.scan = _SCAN_BUDGET
+        self.active: set[int] = set()
+
+    def full(self) -> bool:
+        return self.room < _MIN_ROOM or self.scan <= 0
+
+    def value(self, obj: Any, depth: int = 0) -> Any:
+        if type(obj) not in _PLAIN:
+            obj, size = _plain(obj, self.scan)
+            self.scan -= size
+        self.room -= 16
+        if obj is None or type(obj) is bool:
+            return obj
+        if type(obj) is str:
+            return self.text(obj)
+        if type(obj) is int:
+            bits = obj.bit_length()
+            self.room -= bits // 3
+            return obj if bits < 4096 else f"<integer of {bits} bits>"
+        if type(obj) is float:
+            return obj if math.isfinite(obj) else repr(obj)
+        if id(obj) in self.active:
+            return "<circular reference>"
+        if depth >= _MAX_DEPTH:
+            return "<nested too deeply>"
+        self.active.add(id(obj))
+        try:
+            return self.mapping(obj, depth) if type(obj) is dict else self.items(obj, depth)
+        finally:
+            self.active.discard(id(obj))
+
+    def items(self, obj: Any, depth: int) -> list:
+        out: list = []
+        for item in obj:
+            if self.full():
+                out.append(f"<{len(obj) - len(out)} more items omitted>")
+                break
+            out.append(self.value(item, depth + 1))
+        return out
+
+    def mapping(self, obj: dict, depth: int) -> dict:
+        out: dict[str, Any] = {}
+        used: dict[str, int] = {}
+
+        def unique(name: str) -> str:   # two keys can be alike once redacted or cut
+            shown, n = name, used.get(name, 1)
+            while shown in out:
+                n += 1
+                shown = f"{name} ({n})"
+            used[name] = n
+            return shown
+
+        # At once, as another thread may be changing it; more could not fit anyway.
+        for key, value in list(itertools.islice(obj.items(), _FIELD_BYTES // 16)):
+            if self.full():
+                break
+            name = unique(self.text(self.key(key), _KEY_END))
+            out[name] = self.value(value, depth + 1)
+        if len(out) < len(obj):
+            out[unique("…")] = f"<{len(obj) - len(out)} more items omitted>"
+        return out
+
+    def key(self, key: Any) -> str:
+        if type(key) is str:
+            return key
+        data, size = _plain({key: None}, self.scan)
+        self.scan -= size
+        return next(iter(data)) if type(data) is dict and data else (
+            f"<{_type_name(key)}, not recorded>")
+
+    def text(self, text: str, end: int = _TEXT_END) -> str:
+        """``text``, redacted, then cut to its two ends if it is long."""
+        out = f"<{len(text)} characters omitted>"
+        if self.scan > 0:
+            self.scan -= min(len(text), 2 * SCAN_CHARS)
+            try:
+                shown = _redact_and_cut(text, end, self.redact)
+            except _RedactionFailed:
+                shown = _REDACTION_FAILED
+            if len(json.dumps(shown)) <= max(self.room, len(out)):
+                out = shown
+        self.room -= len(json.dumps(out)) + 4
+        return out
+
+
+def _redact_and_cut(text: str, end: int, redact: Callable[[str], str]) -> str:
+    if len(text) <= 2 * SCAN_CHARS:
+        shown = redact(text)
+        if len(shown) <= 2 * end:
+            return shown
+        head, tail, total = shown[:end], shown[-end:], len(shown)
+    else:
+        head = redact(text[:SCAN_CHARS])[:-_MARGIN][:end]
+        tail = redact(text[-SCAN_CHARS:])[_MARGIN:][-end:]
+        total = len(text)
+    return f"{head}\n… {max(0, total - len(head) - len(tail))} characters omitted …\n{tail}"
+
+
+def redact_values(values: Iterable[str | None]) -> Callable[[str], str]:
+    """A redactor for known secrets; empty ones are ignored. Recorded text is often JSON or CSV
+    itself (a tool's result, a preview), so the forms a secret takes there and in a URL are
+    replaced too."""
+    forms: set[str] = set()
+    for value in filter(None, values):
+        for text in (value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]):
+            forms |= {text, json.dumps(text)[1:-1], text.replace('"', '""'), repr(text)[1:-1],
+                      quote(text, safe="", errors="replace"), quote_plus(text, errors="replace")}
+    ordered = sorted(forms, key=len, reverse=True)   # one may contain another
+
+    def redact(text: str) -> str:
+        for form in ordered:
+            text = text.replace(form, "[redacted]")
+        return text
+
+    return redact
+
+
+# --- the writer ----------------------------------------------------------------------------------
+
+class Transcript:
+    """Appends events to the transcript of the workspace ``root``.
+
+    ``mode`` is ``"full"``, ``"metadata"`` (names, ids, sizes and timings, but no content) or
+    ``"off"`` (writes nothing). No method raises. If the file cannot be written, ``on_failure``
+    is called once with a message and nothing more is written. Safe to use from any thread, and
+    by several writers of one workspace; a forked child does not write.
+    """
+
+    def __init__(self, root: Path, mode: str, *, on_failure: Callable[[str], None]) -> None:
+        check_transcript_mode(mode)
+        self._root = Path(root)
+        self._mode = mode
+        self._on_failure = [on_failure]       # taken out when used, so it is used once
+        self._redactors: tuple[Callable[[str], str], ...] = ()
+        self._stopped = mode == "off"
+        self._pid = os.getpid()
+        self._lock = threading.Lock()         # around the file only: never call out under it
+        self._redacting = threading.local()
+        self._fd: int | None = None
+        self._closer: weakref.finalize | None = None
+        self._patience = _LOCK_PATIENCE_S
+
+    def add_redactor(self, fn: Callable[[str], str]) -> None:
+        """Pass every string that is written through ``fn``, after the redactors added before."""
+        self._redactors += (fn,)
+
+    def write(self, event: str, *, agent: str | None = None, **fields: Any) -> None:
+        """Record ``event``. ``agent`` is the path of a sub-agent, ``None`` for the top agent."""
+        if self._stopped or getattr(self._redacting, "now", False):   # by a redactor: a loop
+            return
+        if os.getpid() != self._pid:   # the lock may be held by a thread that isn't here
+            self._warn("this process is a fork of the one that opened it")
+            return
+        event = event if isinstance(event, str) else "unknown"
+        try:
+            try:
+                line = self._line(event, agent, fields)
+            except (Exception, SystemExit):  # noqa: BLE001 - what is recorded may do anything
+                line = json.dumps({
+                    **self._start(), "agent": None, "error": "this event could not be recorded",
+                    "event": event if event in _EVENTS else "unknown"})
+            self._append(line.encode("ascii") + b"\n")
+        except Exception as e:  # noqa: BLE001 - a log must not fail the run
+            self._warn(getattr(e, "strerror", None) or str(e) or type(e).__name__)
+
+    def handle_created(self, handle: Handle) -> None:
+        """Record what ``handle`` holds and which tool call made it. For
+        ``HandleStore.on_create``. Uses only the handle's record, never its file."""
+        if self._stopped:
+            return
+        call = CURRENT_CALL.get()
+        known = isinstance(call, tuple) and len(call) == 2 and all(
+            isinstance(part, str) for part in call)
+        created_by = " ".join(call) if known else "host"
+        try:
+            described = self._summary(handle)
+        except (Exception, SystemExit):  # noqa: BLE001
+            described = {"id": getattr(handle, "id", None)}
+        self.write("handle", agent=status.current_agent(), **described, created_by=created_by)
+
+    def close(self) -> None:
+        """Close the file. Later events are ignored."""
+        if os.getpid() != self._pid:
+            return
+        with self._lock:
+            self._stopped = True
+            self._close_file()
+
+    # -- building a line
+
+    def _start(self) -> dict[str, Any]:
+        return {"v": VERSION, "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds")}
+
+    def _line(self, event: str, agent: str | None, fields: dict[str, Any]) -> str:
+        known = _EVENTS.get(event, {})
+        names = _Field(self._redact)
+        record = self._start()
+        record["event"] = event if event in _EVENTS else names.value(event)
+        record["agent"] = names.value(agent)
+        room, written, omitted = _LINE_BYTES, 0, 0
+        for name, value in fields.items():
+            if name in ("v", "ts"):
+                continue
+            if self._mode != "full":
+                try:
+                    value = known[name](value, self._redact_or_say) if known.get(name) else _DROP
+                except (Exception, SystemExit):  # noqa: BLE001
+                    value = _DROP
+                if value is _DROP:
+                    continue
+            if written >= _MAX_FIELDS or room < _MIN_ROOM:
+                omitted += 1
+                continue
+            field = _Field(self._redact, min(room, _FIELD_BYTES))
+            start = field.room
+            try:
+                shown = field.value(value)
+            except (Exception, SystemExit):  # noqa: BLE001
+                shown = "<not recorded>"
+            key = name if name in known else names.text(name, _KEY_END)
+            while key in record:   # nothing may replace another field
+                key += "_"
+            record[key] = shown
+            room -= start - field.room
+            written += 1
+        if omitted:
+            record["fields_omitted"] = omitted
+        line = json.dumps(record, allow_nan=False)   # ASCII: no line separator can be in it
+        if len(line) >= MAX_LINE_BYTES:
+            raise ValueError("the line is too long")
+        return line
+
+    def _summary(self, handle: Handle) -> dict[str, Any]:
+        """``handle.summary()``, redacted before it cuts anything."""
+        changes: dict[str, Any] = {}
+        if handle.schema is not None and len(handle.schema) > 1000:   # it can show fewer
+            changes["schema"] = dict(itertools.islice(handle.schema.items(), 1000))
+            changes["n_cols"] = len(handle.schema) if handle.n_cols is None else handle.n_cols
+        if self._redactors:
+            for name in ("source", "note", "preview", "description", "content_type", "path",
+                         "input_id"):
+                text = getattr(handle, name)
+                if isinstance(text, str):
+                    changes[name] = _Field(self._redact).text(text)
+            if handle.ends is not None:
+                changes["ends"] = tuple(_Field(self._redact).text(text) for text in handle.ends)
+        return (replace(handle, **changes) if changes else handle).summary()
+
+    def _redact(self, text: str) -> str:
+        if not self._redactors:
+            return text
+        self._redacting.now = True
+        try:
+            for fn in self._redactors:
+                text = fn(text)
+                if not isinstance(text, str):
+                    raise TypeError("a redactor must return a string")
+            return str.__str__(text)
+        except (Exception, SystemExit):  # noqa: BLE001 - a host's function
+            raise _RedactionFailed from None
+        finally:
+            self._redacting.now = False
+
+    def _redact_or_say(self, text: str) -> str:
+        return _Field(self._redact).text(text)
+
+    # -- the file
+
+    def _warn(self, reason: str) -> None:
+        self._stopped = True
+        try:
+            on_failure = self._on_failure.pop()
+        except IndexError:
+            return
+        try:
+            on_failure(f"the session transcript ({workspace.STATE_DIR}/{FILE_NAME}) stopped: "
+                       f"{reason}. The run goes on, but its later events are not recorded.")
+        except (Exception, SystemExit):  # noqa: BLE001
+            _log.warning("on_failure raised", exc_info=True)
+
+    def _append(self, line: bytes) -> None:
+        """Write one whole line at the end of the file, on a line of its own."""
+        with self._lock:
+            if self._stopped:
+                return
+            try:
+                if self._fd is None:
+                    self._fd = self._open()
+                    self._closer = weakref.finalize(self, os.close, self._fd)
+                    self._closer.atexit = False
+                fd = self._fd
+                locked = self._lock_file(fd)
+                try:
+                    st = os.fstat(fd)
+                    if st.st_nlink == 0:
+                        raise OSError("the file was removed")
+                    if st.st_size and os.pread(fd, 1, st.st_size - 1) != b"\n":
+                        line = b"\n" + line   # a crash or a full disk cut the last one short
+                    rest = memoryview(line)
+                    while rest:
+                        rest = rest[os.write(fd, rest):]
+                finally:
+                    if locked:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+            except BaseException:
+                self._stopped = True   # before another thread can get the lock
+                self._close_file()
+                raise
+
+    def _open(self) -> int:
+        """Open the file, creating it if needed. Sandboxed code of the local tier could have put
+        anything in its place: only the user's own regular file with no other name will do."""
+        state = workspace.state_dir(self._root)
+        try:
+            os.mkdir(state)
+        except FileExistsError:
+            pass
+        folder = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            # NONBLOCK: a FIFO must not block. Read access is for the last byte.
+            flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+            for attempt in itertools.count():
+                try:
+                    fd = os.open(FILE_NAME, flags, 0o600, dir_fd=folder)
+                    break
+                except FileNotFoundError:   # macOS, when another process creates it just now
+                    if attempt == 20:
+                        raise
+                    time.sleep(0.001)
+        finally:
+            os.close(folder)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.geteuid():
+                raise OSError("the path does not hold a regular file of this user with one name")
+            if stat.S_IMODE(st.st_mode) != 0o600:
+                os.fchmod(fd, 0o600)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def _close_file(self) -> None:
+        if self._closer is not None:
+            self._closer()
+        self._closer = self._fd = None
+
+    def _lock_file(self, fd: int) -> bool:
+        """Keep other writers out during a write that takes several steps. Whoever can read the
+        file, sandboxed code included, can also hold this lock. So the time spent waiting is
+        limited over all writes, not for each, and then a write goes ahead without the lock: one
+        done in a single step, the normal case, stays whole anyway."""
+        started = time.monotonic()
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                got = True
+            except BlockingIOError:
+                got = False
+            except OSError:   # a filesystem without locks
+                return False
+            waited = time.monotonic() - started
+            if got or waited > self._patience:
+                self._patience = min(_LOCK_PATIENCE_S,
+                                     max(0, self._patience - waited) + (0.01 if got else 0))
+                return got
+            time.sleep(0.0005)
+
+
+# --- handle labels -------------------------------------------------------------------------------
+
+# An id between quotes, which may be escaped (JSON inside JSON). Every repeat is bounded and the
+# id is matched possessively, so a search is linear.
+_QUOTED_ID = re.compile(r"""(["'`])([A-Za-z0-9][A-Za-z0-9_.-]{0,63}+)(?=\\{0,8}\1)""")
+
+
+def handle_label(handle: Handle) -> str:
+    """A handle in a few words, such as ``h3 (dataframe, 48,210 rows, from run_python)``."""
+    size = f"{handle.bytes:,} bytes" if handle.n_rows is None else f"{handle.n_rows:,} rows"
+    source = _label_source(handle.source)
+    return f"{handle.id} ({handle.kind}, {size}{f', from {source}' if source else ''})"
+
+
+def _label_source(source: Any) -> str:
+    """A short form of ``source``: with URLs cut to the host, or only the part before the first
+    bracket, or nothing. Never cut at a length: part of a secret would escape redaction."""
+    if not isinstance(source, str):
+        return ""
+    name, bracket, _ = source.partition("(")
+    short = _cut_urls(source) if "://" in source or "?" not in source else ""
+    for text in (short, name if bracket and "?" not in name and "://" not in name else ""):
+        if text and len(text) <= _LABEL_SOURCE_CHARS and text.isprintable():
+            return text
+    return ""
+
+
+def labels_for(value: Any, store: HandleStore) -> list[str]:
+    """Labels of the handles that ``value`` mentions, in order: at most ``MAX_LABELS``.
+
+    A mention is a handle's id in quotes inside a string, or as a whole string or dict key.
+    Looks at a bounded amount of ``value``, consumes no iterator and never raises."""
+    found: dict[str, str] = {}
+    try:
+        for text in _strings(value):
+            for hid in itertools.chain([text] if len(text) <= 64 else [],
+                                       (m[2] for m in _QUOTED_ID.finditer(text))):
+                handle = None if hid in found else store.find(hid)
+                if handle is not None:
+                    found[hid] = handle_label(handle)
+                    if len(found) == MAX_LABELS:
+                        return list(found.values())
+    except (Exception, SystemExit):  # noqa: BLE001 - what is recorded may do anything
+        _log.debug("could not look for handles", exc_info=True)
+    return list(found.values())
+
+
+def _strings(value: Any) -> Iterator[str]:
+    """The strings in ``value``, dict keys included, up to the limits on a search."""
+    left = _LABEL_SCAN_CHARS
+    pending: list[Iterator[Any]] = [iter((value,))]
+    for _ in range(_LABEL_NODES):
+        while pending and (item := next(pending[-1], _DROP)) is _DROP:
+            pending.pop()
+        if not pending or left <= 0:
+            return
+        if type(item) not in _PLAIN:
+            item, size = _plain(item, left)
+            left -= size
+        if type(item) is str:
+            yield item[:left]
+            left -= len(item)
+        elif type(item) in (list, tuple):
+            pending.append(iter(item))
+        elif type(item) is dict:
+            pending.append(itertools.chain.from_iterable(item.items()))

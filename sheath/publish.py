@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Callable
 
 from .paths import safe_filename
+from .workspace import ProtectedFiles
 
 _INTERNAL_DIRS = ("handles", ".scripts", ".sheath")
 _CHUNK = 1024 * 1024
@@ -50,7 +51,8 @@ def validate_publication(root: Path | str, path: object, *, name: object, descri
     let sandboxed code probe it): the path is normalized lexically and must stay inside the
     root, then each component is ``lstat``-ed from the root down — every directory must be a
     real directory and the last component a regular file, and a symlink anywhere is refused.
-    Internal trees and control files are refused; finally the file is opened with
+    Internal trees and control files are refused, in any letter case or through a hard link;
+    finally the file is opened with
     ``O_NOFOLLOW`` and size + digest are taken from that descriptor, so they describe the bytes
     that were actually checked.
 
@@ -81,9 +83,14 @@ def validate_publication(root: Path | str, path: object, *, name: object, descri
             raise PublishError(f"no such file: {path!r}")
         if last and not stat.S_ISREG(st.st_mode):
             raise PublishError(f"not a regular file: {path!r}")
-    if rel.parts[0] in _INTERNAL_DIRS or rel.parts[0].startswith("_"):
-        raise PublishError(f"refusing to publish an internal sheath file: {rel.as_posix()!r}")
+    internal = ProtectedFiles(root, _INTERNAL_DIRS)
 
+    def refuse_internal(fst: os.stat_result | None = None) -> None:
+        if internal.holding(resolved, fst) is not None or rel.parts[0].startswith("_"):
+            raise PublishError(f"refusing to publish an internal sheath file: "
+                               f"{rel.as_posix()!r}")
+
+    refuse_internal()
     try:
         fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
     except (OSError, ValueError) as e:
@@ -93,6 +100,7 @@ def validate_publication(root: Path | str, path: object, *, name: object, descri
         fst = os.fstat(f.fileno())
         if not stat.S_ISREG(fst.st_mode):
             raise PublishError(f"not a regular file: {path!r}")
+        refuse_internal(fst)
         if fst.st_size > max_bytes:
             raise PublishError(f"file too large to publish ({fst.st_size} bytes > {max_bytes})")
         snapshot = Path(snapshot_dir) / display if snapshot_dir is not None else None

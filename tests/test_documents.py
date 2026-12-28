@@ -463,3 +463,17 @@ def test_read_document_refuses_a_handle_altered_after_it_is_opened(tmp_path, mon
     out = read_document(sess, h.path, convert=_never)
     assert "changed on disk" in out["error"]
     assert not list((sess.root / ".sheath" / "tmp").glob("doc_*"))
+
+
+def test_read_document_refuses_state_dir(tmp_path):
+    sess = _session(tmp_path)
+    (sess.root / ".sheath/transcript.jsonl").write_text("SENSITIVE\n", encoding="utf-8")
+    os.link(sess.root / ".sheath/transcript.jsonl", sess.root / "hard.txt")
+    (sess.root / "soft").symlink_to(sess.root / ".sheath")
+    paths = [".sheath/transcript.jsonl", "hard.txt", "soft/transcript.jsonl"]
+    if (sess.root / ".SHEATH").exists():
+        paths.append(".SHEATH/TRANSCRIPT.JSONL")
+    for path in paths:
+        out = read_document(sess, path, convert=lambda src: "should never run")
+        assert "private to sheath" in out["error"]
+    assert list((sess.root / ".sheath" / "tmp").iterdir()) == []

@@ -1465,3 +1465,70 @@ def test_missing_payload_message_shows_no_host_path(tmp_path):
     with pytest.raises(ValueError) as e:
         HandleStore(tmp_path).adopt_file(id="x", kind="text", src=tmp_path / "gone", source="s")
     assert str(e.value) == "handle payload is missing"
+
+
+# -- on_create ---------------------------------------------------------------------------------
+
+def test_on_create_is_not_called_for_a_creation_that_fails(tmp_path, monkeypatch):
+    store, seen = HandleStore(tmp_path), []
+    store.on_create = seen.append
+    (tmp_path / "handles" / "x.txt").write_text("x")
+    src = tmp_path / ".sheath" / "tmp" / "p"
+    (tmp_path / "inputs" / "a").write_text("x")
+    with monkeypatch.context() as m:
+        _fail_saves(store, m)
+        for create in (
+                lambda: store.put("a", source="s"),
+                lambda: store.put(pd.DataFrame({"a": [1]}), source="s"),
+                lambda: store.put_normalized(normalize({"a": 1}), "s"),
+                lambda: store.adopt(id="x", kind="text", path="handles/x.txt", source="s"),
+                lambda: src.write_text("x") and store.adopt_file(id="y", kind="text", src=src,
+                                                                 source="s"),
+                lambda: src.write_text("x") and store.adopt_output(src, "s"),
+                lambda: store.put_input(path="inputs/a", source="s", input_id="i")):
+            with pytest.raises(OSError):
+                create()
+    with pytest.raises(TooLarge):
+        store.put_normalized(normalize("x" * 100), "s", max_bytes=10)
+    assert seen == []
+    ok = store.put("a", source="s")
+    assert seen == [ok]
+
+
+def test_on_create_runs_once_without_the_lock_and_cannot_fail_the_store(tmp_path):
+    import threading
+
+    store, seen = HandleStore(tmp_path), []
+
+    def hook(handle):
+        # Another thread can use the store meanwhile, so a slow hook blocks nobody.
+        t = threading.Thread(target=lambda: seen.append(store.summary(handle.id)["id"]))
+        t.start()
+        t.join(10)
+        raise RuntimeError("no")
+
+    store.on_create = hook
+    a = store.put_normalized(normalize(pd.DataFrame([[1, 2]], columns=["a", "a"])), "s")
+    b = store.put("a", source="s")
+    assert seen == [a.id, b.id] and set(store.manifest()) == {a.id, b.id}
+
+
+def test_on_create_ignores_registered_records(tmp_path):
+    store, seen = HandleStore(tmp_path), []
+    store.on_create = seen.append
+    (tmp_path / "handles" / "x.txt").write_text("x")
+    store.register({"id": "x", "kind": "text", "path": "handles/x.txt"})
+    assert seen == [store.put("a", source="s")]
+
+
+def test_on_create_may_create_a_handle(tmp_path):
+    store, seen = HandleStore(tmp_path), []
+
+    def hook(handle):
+        seen.append(handle.id)
+        if len(seen) < 3:
+            store.put("more", source="hook")
+
+    store.on_create = hook
+    store.put("a", source="s")
+    assert seen == ["h1", "h2", "h3"]

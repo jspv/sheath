@@ -36,7 +36,7 @@ _MAX_CONTEXT = 10     # neighbouring lines per side a hit may carry
 _OUTPUTS = ("hits", "files", "count")
 _CHANGED = "changed on disk after it was created"
 _UNCHECKED = "could not be checked"
-_STATE_DIR = ".sheath"  # the root's harness state: never searched, as list_files never lists it
+_STATE_DIR = workspace.STATE_DIR  # never searched, as list_files never lists it
 
 
 def _snippet(line: str, col: int) -> str:
@@ -92,7 +92,8 @@ def search(session: Session, pattern: str, path: str = ".", glob: str | None = N
 
     Both backends see what ``list_files`` lists: every regular file under ``path``, hidden
     and ignore-listed paths included (a ``.git/`` directory too), except the root's
-    ``.sheath/``. Uses ripgrep if installed, else a Python scan. Links, special files and
+    ``.sheath/`` and hard links to files in it. Uses ripgrep if installed, else a Python scan
+    (also if a file in ``.sheath/`` has another name). Links, special files and
     files over 50 MiB are skipped.
 
     A handle's file altered after the handle was created yields only ``{"file", "error"}``,
@@ -111,12 +112,14 @@ def search(session: Session, pattern: str, path: str = ".", glob: str | None = N
         mode = os.stat(base).st_mode
         if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
             raise ValueError(f"not a regular file or directory: {path!r}")
-        rel = base.relative_to(session.root).parts
-        if rel and rel[0] == _STATE_DIR:
+        state = workspace.ProtectedFiles(session.root, (_STATE_DIR,))
+        if state.holding(base, os.stat(base)) is not None:
             return []   # ripgrep searches an explicit path even when a glob excludes it
         check = session.store.file_check()   # before the scan, to see changes during it
         rg = shutil.which("rg")
-        if rg:
+        # ripgrep goes by name only. Withholding its hits afterwards would still tell whether
+        # a file matched, so state files under other names need the scan that skips them.
+        if rg and state.names_suffice():
             hits = _search_rg(rg, session.root, base, pattern, glob, ignore_case, max_matches,
                               output)
         else:
