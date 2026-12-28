@@ -37,6 +37,12 @@ MAX_MEMORY_BYTES = 1024 * 1024 * 1024
 # dicts, dates, ...), of which a tiny file can hold very many.
 MAX_LOADED_BYTES = 4 * 1024 * 1024 * 1024
 MAX_OBJECT_BYTES = 1024 * 1024 * 1024
+# pandas parses the metadata in a file with code that some inputs keep busy for minutes, while
+# every other thread waits. So its texts are limited, and so is the processor time for opening
+# a file and converting a few rows with all its metadata, which is no less for few rows.
+MAX_CONVERT_SECONDS = 2.0
+MAX_TYPE_METADATA_BYTES = 1024
+MAX_PANDAS_TEXT_CHARS = 10 * 1024
 MAX_ROWS = 100
 PREVIEW_ROWS = 5
 PREVIEW_CHARS = 800
@@ -219,20 +225,21 @@ def _footer_stats(pf: Any) -> dict[str, dict[str, Any]]:
 
 
 class _LoadedSize:
-    """Adds up what a frame will take in memory, from batches of its columns."""
+    """Adds up what a frame will take in memory, from batches of its columns. ``dtypes`` has the
+    pandas type of each column, or None where that isn't known."""
 
-    def __init__(self, dtypes: dict[str, Any]) -> None:
+    def __init__(self, dtypes: list[Any]) -> None:
         self.dtypes = dtypes
         self.data = self.objects = 0
         self.columns: dict[int, list] = {}  # [rows, has nulls, bytes, counted, last dictionary]
 
-    def add(self, index: int, name: str, array: Any) -> None:
+    def add(self, index: int, array: Any) -> None:
         import numpy as np
         import pyarrow as pa
 
         while isinstance(array, pa.ExtensionArray):
             array = array.storage
-        kind = array.type
+        kind, dtype = array.type, self.dtypes[index]
         column = self.columns.setdefault(index, [0, False, 0, 0, None])
         column[0] += len(array)
         column[1] |= array.null_count > 0
@@ -242,19 +249,22 @@ class _LoadedSize:
             if column[4] is None or places != column[4][0]:  # not the last batch's again
                 column[2] += array.dictionary.nbytes
                 column[4] = (places, array.dictionary)       # kept, so no other can move there
-        elif _becomes_objects(kind):
+        elif not pa.types.is_null(kind) and _held_as_objects(dtype, kind):
             self.objects += _object_bytes(array)
         else:
             column[2] += array.nbytes
         rows, nulls, size, counted, _ = column
         if pa.types.is_null(kind):
             size = 8 * rows
-        elif nulls and (pa.types.is_integer(kind) or pa.types.is_boolean(kind)):
-            # Eight bytes each in a NumPy column, else one more for pandas' own mask.
-            numpy = isinstance(self.dtypes.get(name, np.dtype("O")), np.dtype)
-            size = 8 * rows if numpy else size + rows
-        elif pa.types.is_boolean(kind):
-            size = rows
+        elif pa.types.is_integer(kind) or pa.types.is_floating(kind) or pa.types.is_boolean(kind):
+            width = 1 if pa.types.is_boolean(kind) else kind.bit_width // 8
+            if hasattr(dtype, "numpy_dtype") and not hasattr(dtype, "pyarrow_dtype"):
+                width += 1         # pandas' own nullable types have a mask
+            elif nulls and not pa.types.is_floating(kind) and (
+                    dtype is None or isinstance(dtype, np.dtype)):
+                width = 8          # floats or objects, to have a value for "missing"
+            if width != 1 or not hasattr(dtype, "pyarrow_dtype"):
+                size = width * rows
         self.data += size - counted
         column[3] = size
         if self.objects > MAX_OBJECT_BYTES:
@@ -262,6 +272,32 @@ class _LoadedSize:
                              "or other Python objects")
         if self.data + self.objects > MAX_LOADED_BYTES:
             raise ValueError(f"it holds more than {MAX_LOADED_BYTES >> 20} MiB of data")
+
+
+def _dtypes(schema: Any, frame: Any) -> list[Any]:
+    """The pandas type of each field of ``schema``, given an empty frame made from it. Goes by
+    position, as pandas does not always give a column the name it has in the file."""
+    wanted = (schema.pandas_metadata or {}).get("index_columns", [])
+    index = [name for name in wanted if isinstance(name, str)]
+    levels = [frame.index.get_level_values(i) for i in range(frame.index.nlevels)]
+    found: dict[int, Any] = {}
+    if len(index) == len(levels) == len(wanted):
+        found = {schema.get_field_index(name): level.dtype
+                 for name, level in zip(index, levels)}
+    columns = [i for i in range(len(schema)) if schema.field(i).name not in index]
+    if len(columns) == len(frame.columns):
+        found |= zip(columns, frame.dtypes)
+    return [found.get(i) for i in range(len(schema))]
+
+
+def _held_as_objects(dtype: Any, kind: Any) -> bool:
+    import numpy as np
+
+    if dtype is None:
+        return _becomes_objects(kind)
+    # Only plain columns and one kind of string column hold Python objects. The others (periods,
+    # intervals, Arrow's own types, ...) are arrays.
+    return dtype == np.dtype(object) or getattr(dtype, "storage", None) == "python"
 
 
 def _becomes_objects(kind: Any) -> bool:
@@ -349,26 +385,87 @@ def _first(array: Any) -> Any:
     return pa.concat_arrays([array.slice(0, PREVIEW_ROWS), array.slice(0, 0)])
 
 
+def _check_metadata(path: Path | str) -> None:
+    """Raise ``ValueError`` if a text in the metadata, which pandas would parse, is very long."""
+    import base64
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    metadata = pq.read_metadata(path).metadata or {}
+    stored = base64.b64decode(metadata.get(b"ARROW:schema", b""))
+    if stored:
+        # Under another name of the same length the types stay unparsed, metadata and all.
+        key, other = b"ARROW:extension:name", b"ARROW:extension:nam_"
+        schema = pa.ipc.read_schema(pa.py_buffer(stored.replace(key, other)))
+        found = 0
+        waiting = list(schema)
+        while waiting:
+            field = waiting.pop()
+            own = field.metadata or {}
+            found += b"ARROW:extension:metadata" in own
+            if other in own and sum(map(len, own.values())) > MAX_TYPE_METADATA_BYTES:
+                raise ValueError("the metadata of an extension type is longer than 1 KB")
+            kind = field.type
+            if pa.types.is_dictionary(kind):
+                kind = kind.value_type
+            waiting += [kind.field(i) for i in range(kind.num_fields)]
+        if stored.count(b"ARROW:extension:metadata") > found:   # some are given twice
+            raise ValueError("the metadata of an extension type is malformed")
+
+    def check(value: Any, where: str = "") -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                check(key)
+                if key not in ("name", "field_name") or not isinstance(item, str):
+                    check(item, key)
+        elif isinstance(value, list):
+            for item in value:
+                if where != "index_columns" or not isinstance(item, str):   # else a name
+                    check(item, "columns" if where == "columns" else "")
+        elif isinstance(value, str) and len(value) > MAX_PANDAS_TEXT_CHARS:
+            raise ValueError("a text in the pandas metadata is longer than 10 KB")
+
+    check(json.loads(metadata.get(b"pandas", b"{}")))
+
+
+class _ProcessorTime:
+    """Ends this process when the blocks under it have together used too much processor time.
+    Not the elapsed time, or an ordinary file would be refused on a busy machine."""
+
+    def __init__(self, seconds: float) -> None:
+        self.left = seconds
+
+    def __enter__(self) -> None:
+        signal.setitimer(signal.ITIMER_PROF, max(self.left, 0.001))
+
+    def __exit__(self, *exc: object) -> None:
+        self.left, _ = signal.setitimer(signal.ITIMER_PROF, 0)
+
+
 def _check_load(path: Path | str) -> None:
     """Do what ``load()`` does, but with little memory: decode every value, a batch at a time,
     and turn only the first rows into a DataFrame. Raises ``ValueError`` if the whole frame
-    would take too much."""
+    would take too much, and ends the process if converting it takes too long."""
     import pyarrow as pa
     import pyarrow.dataset as ds
     import pyarrow.parquet as pq
 
-    pf = pq.ParquetFile(path)
-    schema = pf.schema_arrow
-    empty = schema.empty_table()
-    size = _LoadedSize({str(c): t for c, t in empty.to_pandas().dtypes.items()})
-    plan = _read_plan(pf)
-    del pf  # its copy of the footer is large for a wide file
-    head: dict[int, Any] = {}
-    # pandas reads through a dataset, which looks at parts of a file that ParquetFile doesn't.
-    # These options change how much is read ahead, not what is decoded.
+    limit = _ProcessorTime(MAX_CONVERT_SECONDS)
+    with limit:
+        _check_metadata(path)
+        pf = pq.ParquetFile(path)
+        schema = pf.schema_arrow
+        empty = schema.empty_table()
+        size = _LoadedSize(_dtypes(schema, empty.to_pandas()))
+        plan = _read_plan(pf)
+        del pf  # its copy of the footer is large for a wide file
+        # pandas reads through a dataset, which looks at parts of a file that ParquetFile
+        # doesn't. The options change how much is read ahead, not what is decoded.
+        dataset = ds.dataset(path, format=ds.ParquetFileFormat())
     options = ds.ParquetFragmentScanOptions(use_buffered_stream=True, buffer_size=1024 * 1024,
                                             pre_buffer=False)
-    dataset = ds.dataset(path, format=ds.ParquetFileFormat())
+    head: dict[int, Any] = {}
     for columns, rows in plan:
         names = [schema.field(i).name for i in columns] if len(plan) > 1 else None
         scanner = dataset.scanner(columns=names, batch_size=rows, batch_readahead=0,
@@ -377,16 +474,17 @@ def _check_load(path: Path | str) -> None:
             if batch.num_columns != len(columns):
                 raise ValueError("its columns do not match its schema")
             for i, array in zip(columns, batch.columns):
-                size.add(i, schema.field(i).name, array)
+                size.add(i, array)
             if columns[0] not in head:
                 head |= zip(columns, map(_first, batch.columns))
     scanner = batch = None
     table = pa.table([head[i] for i in range(len(schema))], schema=schema) if head else empty
-    table.to_pandas()
-    json.loads((schema.metadata or {}).get(b"PANDAS_ATTRS", b"{}"))  # pandas does this too
+    with limit:
+        frame = table.to_pandas()
+        frame.attrs = json.loads((schema.metadata or {}).get(b"PANDAS_ATTRS", b"{}"))  # as pandas
 
 
-def load(path: Path | str) -> Any:
+def load(path: Any) -> Any:
     """The whole file as a DataFrame. The host does this only once a worker has read it."""
     import pandas as pd
 
@@ -403,6 +501,22 @@ def _answer(request: dict[str, Any]) -> dict[str, Any]:
         return _inspect(path, request["rows"], request["stats"])
     _check_load(path)
     return {}
+
+
+def _prepare() -> None:
+    """Import all that ``load()`` uses. pandas registers types with pyarrow when it first reads a
+    file, and without them this process would not run the code that the host will."""
+    import io
+
+    import pandas as pd
+    import pyarrow
+    import pyarrow.dataset  # noqa: F401
+
+    sample = io.BytesIO()
+    pd.DataFrame({"a": [1]}).to_parquet(sample)
+    load(sample)
+    pyarrow.set_cpu_count(2)
+    pyarrow.set_io_thread_count(2)
 
 
 def _limit_resources() -> None:
@@ -429,15 +543,10 @@ def _serve() -> None:
         replies.flush()
 
     try:
-        import pandas  # noqa: F401
-        import pyarrow
-        import pyarrow.dataset  # noqa: F401
-        import pyarrow.parquet  # noqa: F401
+        _prepare()
     except Exception as e:  # noqa: BLE001 - a broken install can raise anything
         reply(json.dumps({"error": f"{type(e).__name__}: {e}"[:_MAX_REASON_CHARS]}))
         return
-    pyarrow.set_cpu_count(2)
-    pyarrow.set_io_thread_count(2)
 
     def loop() -> None:
         for line in sys.stdin:
@@ -460,6 +569,7 @@ def _serve() -> None:
     _limit_resources()
     reply(json.dumps({"ready": True}))
     thread.join()
+    os._exit(0)  # an ordinary exit can wait for ever for Arrow's threads after an error
 
 
 # --- the host's side --------------------------------------------------------------------------
@@ -468,7 +578,11 @@ class ParquetRefusedError(ValueError):
     """The file could not be read safely, or at all. The message is fit to show."""
 
 
-class ParquetWorkerUnavailableError(ParquetRefusedError):
+class ParquetReaderFailedError(ParquetRefusedError):
+    """Reading the file crashed the reader or took too much, which need not be the file's doing."""
+
+
+class ParquetWorkerUnavailableError(ParquetReaderFailedError):
     """The process that reads Parquet files could not be started; says nothing of the file."""
 
 
@@ -586,7 +700,7 @@ class ParquetWorker:
                     # A process that has read other files may have been dying, damaged or short
                     # of memory already, so this file gets one try in a new one.
                     if not reused or isinstance(e, _TooSlow) or closes != self._closes:
-                        raise ParquetRefusedError(str(e)) from None
+                        raise ParquetReaderFailedError(str(e)) from None
                 except BaseException:  # interrupted: the answer may still be on its way
                     self._stop()
                     raise
@@ -607,6 +721,12 @@ class ParquetWorker:
             if self._running[0].poll() is None:
                 return self._running[0]
             self._stop()
+        try:
+            return self._start()
+        except ParquetWorkerUnavailableError:
+            return self._start()
+
+    def _start(self) -> subprocess.Popen:
         try:
             proc = subprocess.Popen(
                 [sys.executable, "-I", "-X", "utf8", "-W", "ignore", str(Path(__file__).resolve())],
@@ -666,6 +786,8 @@ def _receive(proc: subprocess.Popen, seconds: float) -> dict[str, Any]:
             if selector.select(_POLL_SECONDS):
                 chunk = os.read(proc.stdout.fileno(), 65536)
                 if not chunk:
+                    if _exit_code(proc) in (-signal.SIGPROF, -signal.SIGALRM):
+                        raise _TooSlow("converting it to a DataFrame takes too long")
                     raise _Broken("it crashed the Parquet reader")
                 data += chunk
                 if len(data) > _MAX_REPLY_BYTES:
@@ -681,6 +803,13 @@ def _receive(proc: subprocess.Popen, seconds: float) -> dict[str, Any]:
     if not isinstance(reply, dict):
         raise _Broken("the Parquet reader gave a malformed answer")
     return reply
+
+
+def _exit_code(proc: subprocess.Popen) -> int | None:
+    try:
+        return proc.wait(1)
+    except subprocess.TimeoutExpired:
+        return None
 
 
 def _resident(pid: int) -> int | None:
@@ -701,7 +830,7 @@ def _libproc() -> Any:
 
 
 def _malformed() -> ParquetRefusedError:
-    return ParquetRefusedError("the Parquet reader gave a malformed answer")
+    return ParquetReaderFailedError("the Parquet reader gave a malformed answer")
 
 
 def _clean(text: str) -> str:

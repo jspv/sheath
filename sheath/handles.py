@@ -18,7 +18,12 @@ from pathlib import Path
 from typing import Any
 
 from . import parquet_worker, workspace
-from .parquet_worker import ParquetRefusedError, ParquetWorker, ParquetWorkerUnavailableError
+from .parquet_worker import (
+    ParquetReaderFailedError,
+    ParquetRefusedError,
+    ParquetWorker,
+    ParquetWorkerUnavailableError,
+)
 from .paths import PathEscapesRootError, safe_path
 from .runtime._normalize import (
     Normalized,
@@ -659,6 +664,9 @@ class HandleStore:
             try:
                 os.chmod(dst, 0o644)
                 described = self._describe(kind, dst)
+            except ParquetWorkerUnavailableError as e:
+                dst.unlink(missing_ok=True)
+                raise ValueError(f"the file could not be checked and was not kept: {e}") from e
             except Exception as e:  # noqa: BLE001 - a describer may raise anything on hostile bytes
                 dst.unlink(missing_ok=True)
                 raise ValueError(f"unreadable {kind} handle payload: {e}") from e
@@ -785,7 +793,8 @@ class HandleStore:
             return
         # The files of these may be fine, so their records are kept for the next time.
         later: dict[str, Any] = {}
-        problem = None
+        problem = None   # why no more dataframes are read
+        reason = None    # of the first one left out
         spent = 0.0
         for hid, record in records.items():
             is_frame = isinstance(record, dict) and record.get("kind") == "dataframe"
@@ -793,6 +802,7 @@ class HandleStore:
                 problem = f"reading the others took more than {_MAX_RELOAD_S:g} s"
             if is_frame and problem is not None:
                 later[hid] = record
+                reason = reason or problem
                 continue
             started = time.monotonic()
             try:
@@ -800,6 +810,10 @@ class HandleStore:
             except ParquetWorkerUnavailableError as e:
                 problem = str(e)
                 later[hid] = record
+                reason = reason or problem
+            except ParquetReaderFailedError as e:
+                later[hid] = record
+                reason = reason or str(e)
             except Exception:  # noqa: BLE001 - a describer may raise anything on a corrupt file
                 continue
             finally:
@@ -809,7 +823,7 @@ class HandleStore:
             for hid in later:
                 self._advance_counter(hid)
             _log.warning("%d dataframe handle(s) are not available in this session (%s); they "
-                         "stay in the manifest", len(later), problem)
+                         "stay in the manifest", len(later), reason)
         if migrating:
             self._save_manifest()
             self._legacy_manifest_file.unlink(missing_ok=True)
@@ -838,10 +852,13 @@ class HandleStore:
         if handle.kind == "dataframe":
             try:
                 self._parquet.check(path)
-            except ParquetRefusedError as e:
-                raise type(e)(f"cannot read handle {handle_id!r}: {e}; "
-                              "use run_python to work with it") from None
-            return parquet_worker.load(path)
+                return parquet_worker.load(path)
+            except MemoryError:
+                raise
+            except Exception as e:  # noqa: BLE001 - pandas and pyarrow raise many types
+                error = type(e) if isinstance(e, ParquetRefusedError) else ParquetRefusedError
+                raise error(f"cannot read handle {handle_id!r}: {str(e)[:_MAX_NOTE_CHARS]}; "
+                            "use run_python to work with it") from None
         if handle.kind == "json":
             return json.loads(path.read_text(encoding="utf-8"))
         if handle.kind == "binary":

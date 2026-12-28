@@ -119,6 +119,40 @@ def _repeated_numbers(path):
             writer.write_table(pa.table({"n": column}))
 
 
+_INTERVAL = pa.struct([("left", pa.int64()), ("right", pa.int64())])
+
+
+def _pandas_type(path, name, metadata, storage=pa.int64(), value=1, columns=1):
+    # Types pandas registers with pyarrow. It parses their metadata in Python.
+    fields = [pa.field(f"a{i}", storage, metadata={"ARROW:extension:name": name,
+                                                   "ARROW:extension:metadata": metadata})
+              for i in range(columns)]
+    pq.write_table(pa.table([pa.array([value] * 2, storage)] * columns,
+                            schema=pa.schema(fields)), path)
+
+
+def _pandas_metadata(path, change):
+    """A frame with a column "a", whose pandas metadata ``change`` edits or replaces."""
+    table = pa.Table.from_pandas(pd.DataFrame({"a": pd.date_range("2026", periods=2, tz="UTC")}))
+    metadata = json.loads(table.schema.metadata[b"pandas"])
+    metadata = change(metadata) or json.dumps(metadata)
+    pq.write_table(table.replace_schema_metadata({"pandas": metadata}), path)
+
+
+def _column(**fields):
+    return lambda metadata: metadata["columns"][0].update(fields)
+
+
+def _column_index(dtype):
+    return lambda metadata: metadata.update(column_indexes=[
+        {"name": None, "field_name": None, "pandas_type": dtype, "numpy_type": dtype,
+         "metadata": None}])
+
+
+def _index(descriptor):
+    return lambda metadata: metadata.update(index_columns=[descriptor])
+
+
 _written: dict[str, bytes] = {}  # some take seconds to make
 _ALL = {"adopt", "reopen", "inspect", "stats", "get"}
 # name: (writer, the uses that must be refused; the others may work or be refused)
@@ -136,16 +170,47 @@ _HOSTILE = {
     "expanding-more": (lambda p: _expanding(p, 100_000_000), {"get"}),
     "repeated-text": (_repeated_text, {"get"}),
     "repeated-numbers": (_repeated_numbers, {"get"}),
+    "period-digits": (lambda p: _pandas_type(p, "pandas.period",
+                                             '{"freq":"' + "1" * 20_000 + '"}'), {"get"}),
+    "many-periods": (lambda p: _pandas_type(p, "pandas.period", '{"freq":"' + "1" * 900 + '"}',
+                                            columns=500), {"get"}),
+    "period-depth": (lambda p: _pandas_type(p, "pandas.period", "[" * 300_000), {"get"}),
+    "interval-subtype": (lambda p: _pandas_type(
+        p, "pandas.interval", '{"subtype":"' + "1" * 20_000 + '","closed":"left"}', _INTERVAL,
+        {"left": 1, "right": 2}), {"get"}),
+    "interval-depth": (lambda p: _pandas_type(p, "pandas.interval", "[" * 300_000, _INTERVAL,
+                                              {"left": 1, "right": 2}), {"get"}),
+    "timezone": (lambda p: _pandas_metadata(p, _column(metadata={"timezone": "x" * 10**6})),
+                 {"get"}),
+    "dtype-digits": (lambda p: _pandas_metadata(p, _column(numpy_type="1" * 10**6)), {"get"}),
+    "dtype-period": (lambda p: _pandas_metadata(
+        p, _column(numpy_type="period[" + "1" * 30_000 + "]")), {"get"}),
+    "dtype-interval": (lambda p: _pandas_metadata(p, _column(numpy_type="interval[" * 20_000)),
+                       {"get"}),
+    "column-index-dtype": (lambda p: _pandas_metadata(p, _column_index("1" * 10**6)), {"get"}),
+    "column-index-timezone": (lambda p: _pandas_metadata(p, _column_index("datetimetz")),
+                              {"get"}),
+    "range-index": (lambda p: _pandas_metadata(p, _index(
+        {"kind": "range", "name": None, "start": 0, "stop": "9" * 20_000, "step": 1})), {"get"}),
+    "index-of-lists": (lambda p: _pandas_metadata(p, _index([["a"]])), {"get"}),
+    "metadata-depth": (lambda p: _pandas_metadata(p, lambda m: "[" * 300_000), {"get"}),
+    "attributes-depth": (lambda p: pq.write_table(pa.table({"a": [1]}).replace_schema_metadata(
+        {"PANDAS_ATTRS": "[" * 300_000}), p), {"get"}),
     "endless-structs": (lambda p: p.write_bytes(_parquet(b"\x1c" * 100_000)), _ALL),
     "missing-items": (lambda p: p.write_bytes(_parquet(b"\x19\xfc" + _varint(2**40))), _ALL),
     "empty": (lambda p: p.write_bytes(b""), _ALL),
 }
 
+# Refused after 10 s by any other use, so these are only tried with two.
+_SLOW = {"period-digits", "dtype-digits", "dtype-period", "dtype-interval",
+         "column-index-dtype"}
+
 _USE = """
-import json, os, resource, shutil, sys
+import json, os, resource, shutil, sys, time
 from pathlib import Path
 from sheath import Session, SheathConfig
 from sheath.handles import Handle, HandleStore
+from sheath.parquet_worker import ParquetRefusedError
 from sheath.tools.inspect import inspect_handle
 use = sys.argv[1]
 os.makedirs("handles"), os.makedirs(".sheath")
@@ -169,11 +234,13 @@ else:
     else:
         store._handles["x"] = Handle(**record, bytes=1, preview="")
         if use == "get":
+            start = time.monotonic()
             try:
                 store.get("x")
                 refused = False
-            except ValueError as e:
+            except ParquetRefusedError as e:
                 refused = str(e)
+            assert time.monotonic() - start < 8, time.monotonic() - start
         else:
             out = inspect_handle(session, "x", rows=100, stats=use == "stats")
             json.dumps(out)
@@ -193,8 +260,9 @@ def _run(tmp_path, code, *args, timeout=60, **kwargs):
     return proc.stdout
 
 
-@pytest.mark.parametrize("use", ["adopt", "reopen", "inspect", "stats", "get"])
-@pytest.mark.parametrize("name", _HOSTILE)
+@pytest.mark.parametrize("name, use", [
+    (name, use) for name in _HOSTILE for use in ("adopt", "reopen", "inspect", "stats", "get")
+    if name not in _SLOW or use in ("adopt", "get")])
 def test_hostile_file_never_harms_the_host(tmp_path, name, use):
     write, must_refuse = _HOSTILE[name]
     if name not in _written:
@@ -250,13 +318,14 @@ def _pid(w):
 def _gone(pid, seconds=10):
     """Whether the process has exited and been reaped."""
     deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
+    while True:
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             return True
+        if time.monotonic() >= deadline:
+            return False
         time.sleep(0.02)
-    return False
 
 
 def test_worker_describes_as_the_host_does(tmp_path, worker):
@@ -721,3 +790,228 @@ def test_without_a_reader_files_are_refused_not_opened_here(tmp_path, ok, monkey
     later = HandleStore(root)
     assert sorted(later.manifest()) == [kept.id, text.id, "h3"]
     assert len(later.get(kept.id)) == 1
+
+
+# --- the same code in both processes ----------------------------------------------------------
+
+_STATE = """
+import json, sys
+import pyarrow.parquet as pq
+schema = pq.read_schema("types")
+print(json.dumps([[repr(type(f.type)) for f in schema],
+                  [str(t) for t in schema.empty_table().to_pandas().dtypes],
+                  sorted(m for m in sys.modules if m.split(".")[0] in ("pandas", "pyarrow"))]))
+"""
+
+
+def test_worker_and_host_know_the_same_types(tmp_path):
+    # pandas registers extension types only once it reads or writes a file.
+    fields = [("pandas.period", pa.int64(), '{"freq":"D"}'),
+              ("pandas.interval", _INTERVAL, '{"subtype":"int64","closed":"left"}'),
+              ("arrow.uuid", pa.binary(16), ""), ("arrow.json", pa.string(), ""),
+              ("arrow.bool8", pa.int8(), ""), ("arrow.py_extension_type", pa.int8(), ""),
+              ("arrow.fixed_shape_tensor", pa.list_(pa.int32(), 2), '{"shape":[2]}'),
+              ("someone.elses", pa.int8(), "")]
+    schema = pa.schema([pa.field(name, kind, metadata={"ARROW:extension:name": name,
+                                                       "ARROW:extension:metadata": metadata})
+                        for name, kind, metadata in fields])
+    pq.write_table(schema.empty_table(), tmp_path / "types")
+    pd.DataFrame({"a": [1]}).to_parquet(tmp_path / "p")
+    host = json.loads(_run(tmp_path, "import pandas as pd\npd.read_parquet('p')" + _STATE))
+    worker = json.loads(_run(
+        tmp_path, "from sheath import parquet_worker\nparquet_worker._prepare()" + _STATE))
+    assert worker[:2] == host[:2]
+    assert "ArrowPeriodType" in host[0][0] and host[1][0] == "period[D]"
+    assert not set(host[2]) - set(worker[2])
+
+
+def test_worker_describes_pandas_types_by_name(tmp_path, worker):
+    df = pd.DataFrame({"p": pd.period_range("2026", periods=2, freq="D"),
+                       "i": pd.interval_range(0, 2)})
+    df.to_parquet(tmp_path / "p")
+    assert worker.describe(tmp_path / "p")["schema"] == {
+        "p": "period[D]", "i": "interval[int64, right]"}
+
+
+def _extension_field(size, name="someone.elses"):
+    return pa.field("e", pa.int64(), metadata={
+        "ARROW:extension:name": name,
+        "ARROW:extension:metadata": '{"freq":"D","x":"' + "x" * (size - 19) + '"}'})
+
+
+@pytest.mark.parametrize("name, wrap", [
+    ("pandas.period", lambda f: (f, 1)),                       # pandas can't read a nested one
+    *(("someone.elses", wrap) for wrap in (
+        lambda f: (f, 1), lambda f: (pa.field("a", pa.struct([f])), {"e": 1}),
+        lambda f: (pa.field("a", pa.list_(f)), [1]),
+        lambda f: (pa.field("a", pa.map_(pa.string(), pa.struct([f]))), [("k", {"e": 1})])))
+], ids=["period", "column", "struct", "list", "map"])
+def test_extension_metadata_is_limited_wherever_it_is(tmp_path, wrap, name):
+    for size, refused in ((1000, False), (1100, True)):
+        field, value = wrap(_extension_field(size, name))
+        storage = field.type
+        table = pa.table([pa.array([value], storage)], schema=pa.schema([field]))
+        pq.write_table(table, tmp_path / "p")
+        if refused:
+            with pytest.raises(ValueError, match="extension type.*1 KB"):
+                parquet_worker._check_load(tmp_path / "p")
+        else:
+            parquet_worker._check_load(tmp_path / "p")
+
+
+def test_long_strings_in_pandas_metadata_are_refused_unless_names(tmp_path):
+    long = "n" * 20_000
+    for df in (pd.DataFrame({long: [1]}), pd.DataFrame({"a": [1]}, index=pd.Index([5], name=long)),
+               pd.DataFrame({"a": [1]}, index=pd.RangeIndex(1, name=long)),
+               pd.DataFrame([[1]], columns=pd.Index(["a"], name=long))):
+        df.to_parquet(tmp_path / "p")
+        parquet_worker._check_load(tmp_path / "p")
+    for change in (_column(numpy_type=long), _column(metadata={"timezone": long}),
+                   _column(metadata={"other": [{"deep": long}]}), _column_index(long),
+                   lambda m: m.update(other=long)):
+        _pandas_metadata(tmp_path / "p", change)
+        with pytest.raises(ValueError, match="pandas metadata.*10 KB"):
+            parquet_worker._check_load(tmp_path / "p")
+
+
+def test_conversion_that_takes_long_is_refused(tmp_path, worker, monkeypatch):
+    # Whatever takes the time. Here an ordinary wide frame, with less time than there is.
+    pd.DataFrame({f"c{i}": [1] for i in range(5000)}).to_parquet(tmp_path / "wide")
+    worker.check(tmp_path / "wide")
+    worker.close()
+    _fake(tmp_path, monkeypatch, f"""
+import importlib.util
+spec = importlib.util.spec_from_file_location("reader", {parquet_worker.__file__!r})
+reader = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(reader)
+reader.MAX_CONVERT_SECONDS = 0.02
+reader._serve()
+""")
+    with pytest.raises(ParquetRefusedError, match="converting it .* takes too long"):
+        worker.check(tmp_path / "wide")
+
+
+def test_attributes_that_pandas_cannot_set_are_refused(tmp_path):
+    table = pa.table({"a": [1]})
+    pq.write_table(table.replace_schema_metadata({"PANDAS_ATTRS": '{"k": 1}'}), tmp_path / "p")
+    parquet_worker._check_load(tmp_path / "p")
+    pq.write_table(table.replace_schema_metadata({"PANDAS_ATTRS": "[1]"}), tmp_path / "p")
+    with pytest.raises(TypeError):
+        parquet_worker._check_load(tmp_path / "p")
+
+
+def test_get_raises_a_readable_error_whatever_the_host_hits(tmp_path, monkeypatch):
+    store = HandleStore(tmp_path)
+    h = store.put(pd.DataFrame({"a": [1]}), source="s")
+
+    def boom(path):
+        raise RecursionError("too deep")
+
+    monkeypatch.setattr(parquet_worker, "load", boom)
+    with pytest.raises(ParquetRefusedError, match="'h1'.*too deep.*run_python"):
+        store.get(h.id)
+    store.close()
+
+
+def _arrow(values, kind):
+    return pd.array(values, pd.ArrowDtype(kind))
+
+
+@pytest.mark.parametrize("column", [
+    pd.arrays.IntervalArray.from_breaks(range(100_001)),
+    pd.period_range("2026", periods=100_000, freq="s"),
+    pd.date_range("2026", periods=100_000, freq="s", tz="UTC"),
+    pd.array([1, None] * 50_000, "Int64"), pd.array([1.5, None] * 50_000, "Float32"),
+    pd.array([True, None] * 50_000, "boolean"), pd.array(["some text"] * 100_000, "string"),
+    _arrow([1] * 100_000, pa.date32()), _arrow([b"abc"] * 100_000, pa.binary()),
+], ids=["interval", "period", "timezone", "Int64", "Float32", "boolean", "string",
+        "arrow-date", "arrow-binary"])
+@pytest.mark.parametrize("place", ["column", "index", "odd-name"])
+def test_pandas_own_types_are_not_counted_as_python_objects(tmp_path, monkeypatch, column, place):
+    df = pd.DataFrame({"x": column, "n": 1})
+    if place == "index":
+        df = df.set_index("x")
+    elif place == "odd-name":
+        df.columns = pd.MultiIndex.from_tuples([("x", 1), ("n", 2)])
+    df.to_parquet(tmp_path / "p")
+    loaded = pd.read_parquet(tmp_path / "p")
+    monkeypatch.setattr(parquet_worker, "MAX_OBJECT_BYTES", 0)
+    # In an index, pandas makes Python objects of some. True and None exist only once, though.
+    if loaded.index.dtype == object and not isinstance(loaded.index[0], bool):
+        with pytest.raises(ValueError, match="Python objects"):
+            parquet_worker._check_load(tmp_path / "p")
+        return
+    size = loaded.memory_usage(index=True).sum()
+    monkeypatch.setattr(parquet_worker, "MAX_LOADED_BYTES", int(size * 1.7))
+    parquet_worker._check_load(tmp_path / "p")
+    monkeypatch.setattr(parquet_worker, "MAX_LOADED_BYTES", int(size * 0.5))
+    with pytest.raises(ValueError, match="of data"):
+        parquet_worker._check_load(tmp_path / "p")
+
+
+# --- nothing that save() reported is lost without a word --------------------------------------
+
+@pytest.mark.parametrize("failure", ["_TooSlow", "_Broken"])
+def test_reopening_keeps_a_handle_the_reader_failed_on(tmp_path, monkeypatch, caplog, failure):
+    store = HandleStore(tmp_path)
+    for i in range(4):
+        store.put(pd.DataFrame({"a": [i]}), source="s")
+    (tmp_path / "handles" / "h3.parquet").write_bytes(b"not a table")
+    exchange = parquet_worker._exchange
+
+    def fail(proc, request, seconds):
+        if "h2" in request["path"]:
+            raise getattr(parquet_worker, failure)("no luck")
+        return exchange(proc, request, seconds)
+
+    with monkeypatch.context() as m:
+        m.setattr(parquet_worker, "_exchange", fail)
+        again = HandleStore(tmp_path)
+    assert list(again.manifest()) == ["h1", "h4"]
+    (record,) = caplog.records
+    assert "1 dataframe handle(s)" in record.message and "no luck" in record.message
+    again.put("more", source="s")
+    # h2 is back, and h3, whose content was refused, is gone.
+    assert sorted(HandleStore(tmp_path).manifest()) == ["h1", "h2", "h4", "h5"]
+
+
+def test_starting_the_reader_is_tried_twice(tmp_path, ok, worker, monkeypatch):
+    real, marker = parquet_worker.__file__, tmp_path / "tried"
+    _fake(tmp_path, monkeypatch, f"""
+import os, runpy, sys
+if not os.path.exists({str(marker)!r}):
+    open({str(marker)!r}, "w").close()
+    sys.exit(1)
+runpy.run_path({real!r}, run_name="__main__")
+""")
+    assert worker.describe(ok)["n_rows"] == 2
+
+
+def test_run_says_when_a_saved_file_could_not_be_checked(tmp_path, monkeypatch):
+    session = Session.create(SheathConfig(root_dir=tmp_path / "r"))
+    _fake(tmp_path, monkeypatch, "")
+    res = session.sandbox.run_code("import pandas as pd\nsave('x', pd.DataFrame({'a': [1]}))\n")
+    assert res.new_handles == []
+    assert "x (the file could not be checked and was not kept: " in res.error
+
+
+def test_process_exits_after_a_failed_conversion_when_the_host_is_killed(tmp_path):
+    # Arrow's thread pool can wait for ever when the interpreter shuts down after one.
+    _HOSTILE["column-index-timezone"][0](tmp_path / "p")
+    pids = [int(_run(tmp_path, """
+        import os
+        from sheath.parquet_worker import ParquetWorker
+        w = ParquetWorker()
+        try:
+            w.check(os.path.abspath("p"))
+        except ValueError:
+            pass
+        print(w._running[0].pid, flush=True)
+        os._exit(0)
+    """)) for _ in range(6)]
+    try:
+        assert all(_gone(pid, 5) for pid in pids)
+    finally:
+        for pid in pids:
+            if not _gone(pid, 0):
+                os.kill(pid, signal.SIGKILL)
