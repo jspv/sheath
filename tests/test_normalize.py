@@ -347,7 +347,7 @@ def test_imports_only_the_standard_library():
 
 # --- hang-prone inputs: a subprocess with a timeout, so a regression fails instead of hanging
 
-def outcome(body: str) -> str:
+def outcome(body: str, timeout: float = 4) -> str:
     """Run ``body`` (which sets ``obj``, and may set ``limit``); how normalize() ended."""
     code = "\n".join([
         "import itertools, sys", "sys.path.insert(0, sys.argv[1])", "import _normalize",
@@ -361,7 +361,7 @@ def outcome(body: str) -> str:
     ])
     runtime = str(Path(_normalize.__file__).parent)
     return subprocess.run([sys.executable, "-c", code, runtime], check=True, text=True,
-                          capture_output=True, timeout=4).stdout.strip()
+                          capture_output=True, timeout=timeout).stdout.strip()
 
 
 def test_extreme_nesting():
@@ -1319,8 +1319,8 @@ def test_many_refused_models_sharing_data_end_quickly(tail, limit):
         class M(pydantic.BaseModel):
             x: typing.Any
         shared = [list(range(200_000)), {tail}]
-        obj, limit = [M(x=shared) for _ in range(5000)], {limit}
-    """)
+        obj, limit = [M(x=shared) for _ in range(40_000)], {limit}
+    """, timeout=15)       # scanning the list for each model takes longer, even on a fast machine
     assert out == "json" or out.startswith("TooLarge")
 
 

@@ -311,8 +311,12 @@ else:
 # Whatever happened, the next file works.
 ok = store.adopt_file(id="ok", kind="dataframe", src=Path("ok"), source="s")
 assert ok.n_rows == 2 and len(store.get("ok")) == 2
-peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-print(json.dumps({"refused": refused, "mb": peak >> (20 if sys.platform == "darwin" else 10)}))
+if sys.platform == "darwin":
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss >> 20
+else:   # there, ru_maxrss counts what the process that started this one ever used
+    status = Path("/proc/self/status").read_text()
+    peak = int(status.split("VmHWM:")[1].split()[0]) >> 10
+print(json.dumps({"refused": refused, "mb": peak}))
 """
 
 
