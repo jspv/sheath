@@ -8,6 +8,8 @@ import logging
 import mimetypes
 import os
 import re
+import secrets
+import shutil
 import stat
 import tempfile
 import threading
@@ -508,26 +510,56 @@ class HandleStore:
              max_bytes: int | None = None) -> Handle:
         kind = kind or self._detect_kind(obj)
         with self._creating():
-            if id and id.casefold() in self._checking:
+            if id and (id.casefold() in self._checking or self._used_in_other_case(id)):
                 raise HandleIdReuseError(id)
             hid = id or self._new_id()
             if id is not None:
                 self._advance_counter(hid)  # keep auto-ids from colliding with an explicit id
             before = set(os.listdir(self.dir))
-            if kind == "dataframe":
-                handle = self._write_dataframe(hid, obj, source, max_bytes)
-            elif kind == "json":
-                handle = self._write_json(hid, obj, source, max_bytes)
-            elif kind == "text":
-                handle = self._write_text(hid, obj, source, max_bytes)
-            elif kind == "binary":
-                handle = self._write_binary(hid, obj, source, ext, max_bytes)
-            else:
-                raise ValueError(f"unknown handle kind: {kind!r}")
-            handle.note = note
-            self._commit(handle, previous=self._handles.get(hid),
-                         created=Path(handle.path).name not in before)
+            previous = self._handles.get(hid)
+            with self._restoring(previous):
+                if kind == "dataframe":
+                    handle = self._write_dataframe(hid, obj, source, max_bytes)
+                elif kind == "json":
+                    handle = self._write_json(hid, obj, source, max_bytes)
+                elif kind == "text":
+                    handle = self._write_text(hid, obj, source, max_bytes)
+                elif kind == "binary":
+                    handle = self._write_binary(hid, obj, source, ext, max_bytes)
+                else:
+                    raise ValueError(f"unknown handle kind: {kind!r}")
+                handle.note = note
+                self._commit(handle, previous=previous,
+                             created=Path(handle.path).name not in before)
             return handle
+
+    def _used_in_other_case(self, hid: str) -> bool:
+        """Whether a handle's id differs from ``hid`` only in letter case: where the filesystem
+        ignores case, both would be one file."""
+        return any(other != hid and other.casefold() == hid.casefold()
+                   for other in (*self._handles, *self._unread))
+
+    @contextmanager
+    def _restoring(self, handle: Handle | None) -> Iterator[None]:
+        """Put ``handle``'s file back if the block, which may replace it, raises. Call with the
+        lock held. The spare is a second link to the file, or a copy where there are no links."""
+        path = self.root / handle.path if handle is not None else None
+        if path is None or path.is_symlink() or not path.is_file():
+            yield
+            return
+        spare = workspace.scratch_dir(self.root) / f"replaced-{secrets.token_hex(8)}"
+        try:
+            try:
+                os.link(path, spare)
+            except OSError:
+                shutil.copy2(path, spare)
+            try:
+                yield
+            except BaseException:
+                os.replace(spare, path)
+                raise
+        finally:
+            spare.unlink(missing_ok=True)
 
     def _commit(self, handle: Handle, *, previous: Handle | None,
                 created: bool = False) -> None:
@@ -681,8 +713,9 @@ class HandleStore:
         return {"bytes": size, "preview": f"<binary file, {size} bytes, {ext}>"}
 
     def _advance_counter(self, hid: str) -> None:
-        """Keep the auto-id counter ahead of an externally-supplied ``h<N>`` id."""
-        if hid.startswith("h") and hid[1:].isdigit():
+        """Keep the auto-id counter ahead of an externally-supplied ``h<N>`` id. ``H<N>`` counts
+        too: where the filesystem ignores letter case, its file is ``h<N>``'s."""
+        if hid[:1] in ("h", "H") and hid[1:].isdigit():
             self._counter = max(self._counter, int(hid[1:]))
 
     def _from_record(self, record: dict[str, Any]) -> Handle:
