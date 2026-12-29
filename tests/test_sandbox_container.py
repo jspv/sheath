@@ -32,6 +32,14 @@ def test_run_argv_maps_userns_for_podman_only(tmp_path):
     assert "--userns=keep-id" not in docker._build_run_argv(_ctx(tmp_path, cfg), "img:abc", layer=None)
 
 
+def test_docker_keeps_no_log_of_what_a_script_prints(tmp_path):
+    # By default it copies all of it to a file with no size limit.
+    cfg = SandboxConfig(backend="container")
+    docker = ContainerSandbox(root=tmp_path, store=None, config=cfg, runtime="docker")
+    argv = docker._build_run_argv(_ctx(tmp_path, cfg), "img:abc", layer=None)
+    assert argv[argv.index("--log-driver") + 1] == "none"
+
+
 def test_run_argv_blocks_network_by_default(tmp_path):
     cfg = SandboxConfig(backend="container")
     sb = _sandbox(tmp_path, cfg)
