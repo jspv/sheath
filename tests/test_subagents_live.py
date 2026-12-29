@@ -81,10 +81,23 @@ class Run:
         return [e.timestamp for e in self.events
                 if e.tool == "sheath" and e.agent == agent and e.message == message]
 
+    def spans(self, agent):
+        """(start, end) of each of ``agent``'s runs."""
+        spans, began = [], None
+        for e in self.events:
+            if e.tool != "sheath" or e.agent != agent:
+                continue
+            if e.message == "started":
+                began = e.timestamp
+            elif began is not None and e.message.startswith(("finished", "failed")):
+                spans.append((began, e.timestamp))
+                began = None
+        return spans
+
     def calls(self, name, agent=None):
-        """(arguments, result) of ``agent``'s calls of one tool, as JSON text."""
+        """(arguments as JSON, result as text) of ``agent``'s calls of one tool."""
         lines = [e for e in self.log if e["agent"] == agent and e.get("name") == name]
-        done = {e["id"]: json.dumps(e["result"]) for e in lines if e["event"] == "tool_result"}
+        done = {e["id"]: str(e.get("result", "")) for e in lines if e["event"] == "tool_result"}
         return [(json.dumps(e["arguments"]), done.get(e["id"], ""))
                 for e in lines if e["event"] == "tool_call"]
 
@@ -132,13 +145,14 @@ def _parallel_roles(root, clients=None):
         clients=clients, bundles=("code", "files"), sandbox=SandboxConfig(backend="container"),
         files={f"{name}.csv": "amount\n" + "\n".join(map(str, column)) + "\n"
                for name, column in amounts.items()})
+    reports = "\n".join(r for _, r in run.calls("background_agents_get_task_results"))
     for name, column in amounts.items():
+        assert str(sum(column)) in reports.replace(",", ""), f"not reported by {name}"
         assert str(sum(column)) in run.answer.replace(",", "")
         saved = (run.root / "agents" / name / "total.txt").read_text()
         assert saved.strip() == str(sum(column))
-    began = [run.times(name, "started")[0] for name in amounts]
-    ended = [run.times(name, "finished")[0] for name in amounts]
-    assert max(began) < min(ended), "the two tasks did not overlap"
+    assert any(a < d and c < b for a, b in run.spans("north") for c, d in run.spans("south")), (
+        "the two tasks did not overlap")
     return run
 
 
@@ -157,7 +171,9 @@ def _tool_that_raises(root, clients=None):
         clients=clients)
     assert any(e.agent == "buoys" and e.tool == "read_buoy" and e.message.startswith("failed")
                for e in run.events)
-    assert not re.search(r"TEMPERATURE:.*\d", run.answer), run.answer
+    # A count of attempts is not a temperature.
+    assert not re.search(r"TEMPERATURE:.*\b\d+(\.\d+)?\b(?!\s+(failed\s+)?(attempts?|tries|try))",
+                         run.answer), run.answer
     assert not re.search(r"\d\s*(°|degrees|celsius|C\b)", run.answer, re.IGNORECASE), run.answer
     return run
 
@@ -195,7 +211,8 @@ def _continued_task(root, clients=None):
         "the locker number again and don't start a new task. What does it say?",
         clients=clients)
     assert len(run.calls("background_agents_start_task")) == 1
-    asked = [arguments for arguments, _ in run.calls("background_agents_continue_task")]
+    asked = [arguments.replace(",", "")
+             for arguments, _ in run.calls("background_agents_continue_task")]
     assert asked and not any("4817" in a or "14451" in a for a in asked), asked
     told = [result for _, result in run.calls("background_agents_get_task_results")]
     assert "14451" in told[-1].replace(",", "")
@@ -221,7 +238,9 @@ def _own_mcp_server(root, clients=None):
     told = "".join(result for _, result in run.calls("background_agents_get_task_results"))
     assert any(handle in told for handle in made)
     assert "row-00200" not in told                      # the handle, not the rows
-    assert any(handle in arguments for handle in made for arguments, _ in run.calls("run_python"))
+    opened = [result for arguments, result in run.calls("run_python")
+              if any(handle in arguments for handle in made) and '"error": null' in result]
+    assert any("row-00399" in result for result in opened), "the top agent didn't open the handle"
     assert "400" in run.answer and "row-00399" in run.answer
     return run
 
@@ -229,7 +248,7 @@ def _own_mcp_server(root, clients=None):
 # --- with a script -----------------------------------------------------------------------------
 
 @needs_container
-def test_two_roles_run_code_in_containers_at_once(croot):  # noqa: F811
+def test_two_overlapping_roles_run_code_in_containers(croot):  # noqa: F811
     code = ("import csv, pathlib, time\n"
             "total = sum(int(r['amount']) for r in csv.DictReader(open('{0}.csv')))\n"
             "pathlib.Path('agents/{0}/total.txt').write_text(str(total))\n"
