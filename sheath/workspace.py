@@ -16,7 +16,8 @@ import secrets
 import stat
 import sys
 from collections.abc import Iterator
-from pathlib import Path
+from contextlib import contextmanager, suppress
+from pathlib import Path, PurePosixPath
 
 from .paths import validate_segment
 
@@ -310,3 +311,108 @@ def iter_bounded_lines(f, max_line_chars: int, chunk: int = 65536) -> Iterator[s
             if room > 0:
                 kept += piece[:room]
         yield kept
+
+
+# ``-v host:container:mode`` has no way to quote these in every runtime.
+_UNMOUNTABLE = frozenset(":,'\"\\")
+
+
+def _mount_parts(rel: str) -> tuple[str, ...]:
+    """The parts of a workspace-relative path that can be mounted by name; else ``ValueError``."""
+    if any(c in _UNMOUNTABLE or c < " " or "\x7f" <= c < "\xa0" or "\ud800" <= c < "\ue000"
+           for c in rel):   # the last: half a character, which no file name can hold
+        raise ValueError(f"run_python cannot run: {rel!r}, where you may write, has a colon, "
+                         "comma, quote, backslash or control character in its name")
+    parts = tuple(rel.split("/"))
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"run_python cannot run: {rel!r} is not a path inside the workspace")
+    return parts
+
+
+def _open_folder(name: str | Path, parent: int | None = None) -> int:
+    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+
+
+@contextmanager
+def _folder_at(root: Path, parts: tuple[str, ...]) -> Iterator[int]:
+    """A descriptor of the folder ``parts`` under ``root``, reached without following a link."""
+    fd = _open_folder(root)
+    try:
+        for part in parts:
+            inner = _open_folder(part, fd)
+            os.close(fd)
+            fd = inner
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _make_writable(root: Path, parts: tuple[str, ...], *, folder: bool,
+                   made: list[tuple[str, ...]]) -> os.stat_result:
+    """Check every part of a path under ``root`` without following a link, and make those that
+    are missing, noting them in ``made``. Returns the status of the last."""
+    for depth, name in enumerate(parts, start=1):
+        shown = "/".join(parts[:depth])
+        last = depth == len(parts)
+        with _folder_at(root, parts[:depth - 1]) as parent:
+            try:
+                st = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                if last and not folder and PurePosixPath(name).suffix:
+                    os.close(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666,
+                                     dir_fd=parent))
+                else:
+                    os.mkdir(name, dir_fd=parent)
+                made.append(parts[:depth])
+                st = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"run_python cannot run: {shown!r}, where you may write, is or "
+                             "goes through a symbolic link")
+        if not stat.S_ISDIR(st.st_mode) and not (last and stat.S_ISREG(st.st_mode)):
+            raise ValueError(f"run_python cannot run: {shown!r} is "
+                             + ("neither a file nor a folder" if last else "not a folder"))
+    return st
+
+
+@contextmanager
+def prepare_writable(root: Path, scope: tuple[str, ...], *,
+                     own: str | None = None) -> Iterator[tuple[str, ...]]:
+    """Make the paths of ``scope`` ready to be mounted read-write one by one, for the length of
+    a run, and yield those to mount. Call with the sandbox lock held.
+
+    A mount follows links, so a path that a script replaced with one would open a folder of the
+    host's: every part is checked, and ``ValueError`` raised for a link or anything else that
+    can't be mounted safely. What is in a protected directory is left out. What is missing is
+    made, as a file if its name has a suffix, and removed afterwards if still empty. ``own``,
+    the agent's own folder, is always a folder and stays.
+    """
+    paths = {rel: _mount_parts(rel) for rel in scope}   # all of them before making any
+    protected = ProtectedFiles(root)
+    made: list[tuple[str, ...]] = []
+    ready: list[str] = []
+    try:
+        for rel, parts in paths.items():
+            if protected.holding(root / rel) is not None:
+                continue
+            try:
+                st = _make_writable(root, parts, folder=rel == own, made=made)
+            except OSError as e:
+                raise ValueError(f"run_python cannot run: {rel!r}, where you may write, cannot "
+                                 f"be used ({e.strerror})") from e
+            if protected.holding(root / rel, st) is None:   # not a second name of a file in one
+                ready.append(rel)
+        yield tuple(ready)
+    finally:
+        for parts in reversed(made):
+            if "/".join(parts) != own:
+                _remove_empty(root, parts)
+
+
+def _remove_empty(root: Path, parts: tuple[str, ...]) -> None:
+    """Remove a file or folder under ``root`` if it is empty, without following a link."""
+    with suppress(OSError), _folder_at(root, parts[:-1]) as parent:
+        st = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+        if stat.S_ISDIR(st.st_mode):
+            os.rmdir(parts[-1], dir_fd=parent)   # refuses one that holds anything
+        elif stat.S_ISREG(st.st_mode) and st.st_size == 0:
+            os.unlink(parts[-1], dir_fd=parent)

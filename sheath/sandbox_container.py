@@ -3,7 +3,8 @@
 Reuses the shared orchestration in ``_OrchestratedSandbox`` (run directory, ExecResult parsing)
 and only differs in ``_launch``. Mounts:
 
-- the session root at /workspace (read-write);
+- the session root at /workspace (read-write; for a sub-agent read-only, with the paths it may
+  write mounted read-write on top);
 - the parent-owned trees ``handles/``, ``inputs/``, ``.scripts/`` and ``.sheath/`` overlaid on it
   read-only, so sandboxed code can neither write into them nor replace them;
 - this run's exchange directory (``.sheath/runs/<token>``) at /sheath-run (read-write) -- the
@@ -19,6 +20,7 @@ from __future__ import annotations
 import os
 import secrets
 import subprocess
+import time
 from pathlib import Path
 
 from . import workspace
@@ -36,6 +38,9 @@ from .sandbox import (
 
 _PIDS_LIMIT = 256
 _RM_TIMEOUT_S = 30.0
+# Podman's virtual machine on a Mac goes on seeing the old file or folder for about 5 s after the
+# host replaces it or makes it again, and reports it missing. Wait up to this long.
+_STALE_PATH_S = 10.0
 _RECHECK_TIMEOUT_S = 10.0    # per runtime call when re-checking a quarantined container
 
 
@@ -81,9 +86,10 @@ class ContainerSandbox(_OrchestratedSandbox):
         # Podman's "rm -f" otherwise gives a script 10 s more to stop; docker's kills at once.
         if self._runtime == "podman":
             argv += ["--userns=keep-id", "--stop-timeout", "0"]
+        scoped = ctx.writable is not None   # a sub-agent: only these paths, not the workspace
         argv += [
             "--user", f"{os.getuid()}:{os.getgid()}",
-            "-v", f"{ctx.root}:/workspace:rw",
+            "-v", f"{ctx.root}:/workspace:{'ro' if scoped else 'rw'}",
             "-v", f"{_RUNTIME_DIR}:/runtime:ro",
             "-w", "/workspace",
         ]
@@ -93,6 +99,10 @@ class ContainerSandbox(_OrchestratedSandbox):
         # each is a real directory, so none of these mounts a link's target.
         for name in workspace.PROTECTED_DIRS:
             argv += ["-v", f"{ctx.root / name}:/workspace/{name}:ro"]
+        # Each is a mount of its own, so nothing can be renamed or hard-linked across its edge.
+        # ``prepare_writable`` has checked that none is, or goes through, a link.
+        for rel in ctx.writable or ():
+            argv += ["-v", f"{ctx.root / rel}:/workspace/{rel}:rw"]
         # The one writable channel back to the parent: this run's exchange directory.
         argv += ["-v", f"{ctx.run_dir}:/sheath-run:rw"]
         if not cfg.network:
@@ -105,7 +115,7 @@ class ContainerSandbox(_OrchestratedSandbox):
             "SHEATH_ROOT": "/workspace",
             "SHEATH_RUN_DIR": "/sheath-run",
             "PYTHONPATH": pythonpath,
-            "HOME": "/workspace",
+            "HOME": "/tmp" if scoped else "/workspace",
             "TMPDIR": "/tmp",
             "PATH": "/usr/local/bin:/usr/bin:/bin",
         }
@@ -115,6 +125,13 @@ class ContainerSandbox(_OrchestratedSandbox):
             argv += ["-e", f"{key}={value}"]
         argv += [tag, "python", "/runtime/_runner.py", ctx.script_rel, *ctx.argv]
         return argv
+
+    @staticmethod
+    def _missed_a_path(ctx: _RunContext, error: str) -> bool:
+        """Whether podman failed because it does not see a path of ``ctx.writable``, which is
+        there: ``prepare_writable`` has just checked it or made it."""
+        return "no such file or directory" in error.lower() and any(
+            str(ctx.root / rel) in error for rel in ctx.writable or ())
 
     def _launch(self, ctx: _RunContext) -> _LaunchResult:
         from .container_runtime import ensure_image, ensure_layer, image_tag, prepare_container
@@ -127,7 +144,12 @@ class ContainerSandbox(_OrchestratedSandbox):
             return self._build_run_argv(ctx, tag, layer, name=name)
 
         if self._runtime == "podman":
-            name, failed = prepare_container(argv, prefix="sheath-", run=subprocess.run)
+            give_up = time.monotonic() + _STALE_PATH_S
+            while True:
+                name, failed = prepare_container(argv, prefix="sheath-", run=subprocess.run)
+                if (failed is None or time.monotonic() > give_up
+                        or not self._missed_a_path(ctx, failed.stderr)):
+                    break
             if failed is not None:
                 return _LaunchResult(failed.stdout, failed.stderr, failed.returncode)
             command = [self._runtime, "start", "--attach", name]

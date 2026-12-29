@@ -6,10 +6,20 @@ from pathlib import Path
 
 import pytest
 
+from sheath import workspace
 from sheath.config import SandboxConfig
+from sheath.delegation import AgentNode, write_scope
 from sheath.handles import HandleStore
 from sheath.paths import PathEscapesRootError
-from sheath.sandbox import ControlPlaneLimits, ExecResult, LocalSubprocessSandbox
+from sheath.sandbox import (
+    ControlPlaneLimits,
+    ExecResult,
+    LocalSubprocessSandbox,
+    _LaunchResult,
+    _OrchestratedSandbox,
+)
+
+from tests.test_write_scope import as_agent
 
 RUNTIME_DIR =Path(__file__).resolve().parent.parent / "sheath" / "runtime"
 
@@ -1331,3 +1341,183 @@ def test_hostile_output(tmp_path, name):
     check_hostile_output(LocalSubprocessSandbox(
         root=tmp_path, store=store, config=SandboxConfig(timeout_s=3),
         limits=ControlPlaneLimits(max_spool_bytes=1_000_000)), store, name)
+
+
+# --- a sub-agent's write scope -------------------------------------------------------------------
+
+def _agent(path="a", write_to=()):
+    return AgentNode(name=path.rsplit("/", 1)[-1], path=path, depth=path.count("/") + 1,
+                     folder=f"agents/{path}", write_to=set(write_to))
+
+
+def test_write_scope_of_the_current_agent():
+    assert write_scope() is None                              # no agent
+    with as_agent(AgentNode(name="top", path="top", depth=0)):
+        assert write_scope() is None
+    with as_agent(_agent("a", {".", "outputs"})):
+        assert write_scope() is None                          # the whole workspace was granted
+    with as_agent(_agent("a", {"out/sub/x.md", "out", "out-b", "agents/a/deep", "b.csv"})):
+        assert write_scope() == ("agents/a", "b.csv", "out", "out-b")
+    with as_agent(AgentNode(name="a", path="a", depth=1)):
+        assert write_scope() == ()                            # nowhere, which is not anywhere
+
+
+@pytest.fixture
+def ws(tmp_path):
+    root = tmp_path.resolve() / "root"
+    root.mkdir()
+    workspace.ensure_layout(root)
+    return root
+
+
+def _tree(root):
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*")
+                  if p.relative_to(root).parts[0] not in workspace.PROTECTED_DIRS)
+
+
+def test_prepare_writable_makes_what_is_missing_and_removes_what_stays_empty(ws):
+    scope = ("agents/a", "new/deep/r.csv", "plain")
+    with workspace.prepare_writable(ws, scope, own="agents/a") as paths:
+        assert paths == scope
+        assert (ws / "agents/a").is_dir() and (ws / "plain").is_dir()
+        assert (ws / "new/deep/r.csv").is_file()
+    assert _tree(ws) == ["agents", "agents/a"]                # the agent's own folder stays
+
+
+def test_prepare_writable_keeps_what_was_written_or_was_there(ws):
+    (ws / "empty").mkdir()
+    (ws / "empty.csv").touch()
+    with workspace.prepare_writable(ws, ("empty", "empty.csv", "n/r.csv", "n/d")):
+        (ws / "n/r.csv").write_text("x")
+    assert _tree(ws) == ["empty", "empty.csv", "n", "n/r.csv"]
+
+
+def test_prepare_writable_cleans_up_when_the_run_raises(ws):
+    with pytest.raises(RuntimeError):
+        with workspace.prepare_writable(ws, ("n/r.csv",)):
+            raise RuntimeError
+    assert _tree(ws) == []
+
+
+@pytest.mark.parametrize("bad", ["a:b", "a,b", "a'b", 'a"b', "a\\b", "a\nb", "a\x7fb", "a\x85b", "a\ud800b",
+                                 "../up", "/etc", "a//b", "a/./b", "", "."])
+def test_prepare_writable_refuses_a_path_it_cannot_mount_safely(ws, bad):
+    with pytest.raises(ValueError):
+        with workspace.prepare_writable(ws, ("first", bad)):
+            pytest.fail("the run started")
+    assert _tree(ws) == []
+
+
+@pytest.mark.parametrize("rel", ["link", "link/x.csv", "d/link", "d/link/deep/x.csv"])
+@pytest.mark.parametrize("inside", [True, False])
+def test_prepare_writable_refuses_a_link_in_any_part(ws, rel, inside):
+    target = ws / "real" if inside else ws.parent / "host"
+    target.mkdir()
+    (ws / "d").mkdir()
+    (ws / rel[:rel.index("link") + 4]).symlink_to(target)
+    with pytest.raises(ValueError, match="link"):
+        with workspace.prepare_writable(ws, ("first", rel)):
+            pytest.fail("the run started")
+    assert list(target.iterdir()) == [] and not (ws / "first").exists()
+
+
+def test_prepare_writable_refuses_a_dangling_link(ws):
+    (ws / "r.csv").symlink_to(ws.parent / "made.csv")
+    with pytest.raises(ValueError, match="link"):
+        with workspace.prepare_writable(ws, ("r.csv",)):
+            pytest.fail("the run started")
+    assert not (ws.parent / "made.csv").exists()
+
+
+def test_prepare_writable_refuses_what_is_neither_file_nor_folder(ws):
+    os.mkfifo(ws / "pipe")
+    (ws / "file").touch()
+    for bad in ("pipe", "pipe/x", "file/x"):
+        with pytest.raises(ValueError, match="neither|not a folder"):
+            with workspace.prepare_writable(ws, (bad,)):
+                pytest.fail("the run started")
+
+
+def test_prepare_writable_leaves_out_protected_folders(ws):
+    (ws / "handles/h1.json").write_text("{}")
+    os.link(ws / "handles/h1.json", ws / "alias.json")        # the same file, another name
+    scope = ("alias.json", "handles", "inputs/new/x.csv", "ok", ".sheath/runs")
+    with workspace.prepare_writable(ws, scope) as paths:
+        assert paths == ("ok",)
+    assert not (ws / "inputs/new").exists()
+
+
+def test_prepare_writable_cleanup_follows_no_link(ws):
+    host = ws.parent / "host"
+    (host / "d").mkdir(parents=True)
+    (host / "r.csv").touch()
+    with workspace.prepare_writable(ws, ("n/r.csv", "n/d")):
+        os.rename(ws / "n", ws / "moved")                     # as a script left running might
+        (ws / "n").symlink_to(host)
+    assert (host / "d").is_dir() and (host / "r.csv").exists()
+
+
+class _Recorder(_OrchestratedSandbox):
+    """A sandbox that confines, and records what each run may write."""
+
+    def _launch(self, ctx):
+        self.seen = ctx.writable
+        self.locked = self.lock._is_owned()
+        self.there = [(self.root / p).exists() for p in ctx.writable or ()]
+        return _LaunchResult("", "", 0)
+
+
+def test_a_run_gets_the_write_scope_of_its_agent(tmp_path):
+    sb = _Recorder(tmp_path, HandleStore(tmp_path))
+    sb.run_code("1")
+    assert sb.seen is None
+    with as_agent(_agent("a", {"outputs/r.csv"})):
+        sb.run_code("1")
+    assert sb.seen == ("agents/a", "outputs/r.csv") and all(sb.there) and sb.locked
+    assert (tmp_path / "agents/a").is_dir() and not (tmp_path / "outputs").exists()
+    with as_agent(_agent("b")):
+        sb.run_code("1")
+    assert sb.seen == ("agents/b",)
+
+
+def test_a_scope_that_cannot_be_mounted_starts_nothing(tmp_path):
+    sb = _Recorder(tmp_path, HandleStore(tmp_path))
+    (tmp_path / "agents").symlink_to(tmp_path)
+    with as_agent(_agent("a")), pytest.raises(ValueError, match="agents"):
+        sb.run_code("1")
+    assert not hasattr(sb, "seen")
+    assert list((tmp_path / ".sheath/runs").iterdir()) == []
+
+
+def test_a_subagents_run_python_call_is_scoped(tmp_path):
+    """Through the real agent loop: the scope survives the thread the tool runs in."""
+    from sheath.testing import text, tool_call
+    from tests.test_spawn import spawn
+    from tests.test_spawn_nesting import Queue, run_tree
+    from tests.test_subagents import results, wait
+    import sheath.sandbox
+
+    seen = []
+
+    def launch(self, ctx):
+        seen.append(ctx.writable)
+        return _LaunchResult("", "", 0)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sheath.sandbox.LocalSubprocessSandbox, "_launch", launch)
+        mp.setattr(sheath.sandbox.LocalSubprocessSandbox, "confines_writes", True)
+        code = {"code": "1"}
+        script = [tool_call("run_python", code, "p1"), spawn("a", 1, write_to=["out"],
+                                                             bundles=["code"]),
+                  wait([1], 1), results(1, 1), tool_call("run_python", code, "p2"), text("done")]
+        run_tree(tmp_path, script, Queue([tool_call("run_python", code, "p3"), text("ok")]),
+                 bundles=("files", "code"))
+    assert seen == [None, ("agents/a", "out"), None]
+
+
+def test_local_sandbox_ignores_the_write_scope(tmp_path):
+    sb = LocalSubprocessSandbox(tmp_path, HandleStore(tmp_path))
+    with as_agent(_agent("a", {"odd:name", "outputs/r.csv"})):
+        res = sb.run_code("open('x.txt', 'w').write('x')\n1")
+    assert res.error is None and (tmp_path / "x.txt").exists()
+    assert not (tmp_path / "outputs").exists()

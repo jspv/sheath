@@ -4,15 +4,15 @@ import pytest
 
 from sheath.config import SandboxConfig
 from sheath.procio import BoundedRun
-from sheath.sandbox import _RunContext
+from sheath.sandbox import _RUNTIME_DIR, _RunContext
 from sheath.sandbox_container import ContainerSandbox
 
 
-def _ctx(tmp_path, config, publish_enabled=False):
+def _ctx(tmp_path, config, publish_enabled=False, writable=None):
     return _RunContext(
         script_rel=".scripts/inline_x.py", argv=["EU", "2025"], root=tmp_path,
         run_dir=tmp_path / ".sheath" / "runs" / "tok", config=config,
-        publish_enabled=publish_enabled,
+        publish_enabled=publish_enabled, writable=writable,
     )
 
 
@@ -98,6 +98,44 @@ def test_run_argv_mounts_protected_dirs_read_only(tmp_path):
         f"{tmp_path / 'handles'}:/workspace/handles:ro")
 
 
+def test_run_argv_with_a_write_scope_mounts_only_it_read_write(tmp_path):
+    cfg = SandboxConfig(backend="container")
+    sb = _sandbox(tmp_path, cfg)
+    scoped = sb._build_run_argv(_ctx(tmp_path, cfg, writable=("agents/a", "outputs/r.csv")),
+                                "img:abc", layer=None)
+    mounts = _mounts(scoped)
+    whole = mounts.index(f"{tmp_path}:/workspace:ro")
+    for name in ("handles", "inputs", ".scripts", ".sheath"):
+        assert mounts.index(f"{tmp_path / name}:/workspace/{name}:ro") > whole
+    for rel in ("agents/a", "outputs/r.csv"):
+        assert mounts.index(f"{tmp_path / rel}:/workspace/{rel}:rw") > whole
+    assert [m for m in mounts if m.endswith(":rw")] == [
+        f"{tmp_path / 'agents/a'}:/workspace/agents/a:rw",
+        f"{tmp_path / 'outputs/r.csv'}:/workspace/outputs/r.csv:rw",
+        f"{tmp_path / '.sheath/runs/tok'}:/sheath-run:rw"]
+    assert "HOME=/tmp" in scoped and "HOME=/workspace" not in scoped
+    assert scoped[scoped.index("-w") + 1] == "/workspace"
+
+
+def test_run_argv_with_an_empty_write_scope_is_read_only(tmp_path):
+    cfg = SandboxConfig(backend="container")
+    argv = _sandbox(tmp_path, cfg)._build_run_argv(_ctx(tmp_path, cfg, writable=()), "img:abc",
+                                                   layer=None)
+    assert [m for m in _mounts(argv) if m.endswith(":rw")] == [
+        f"{tmp_path / '.sheath/runs/tok'}:/sheath-run:rw"]
+
+
+def test_run_argv_without_a_write_scope_is_unchanged(tmp_path):
+    cfg = SandboxConfig(backend="container")
+    argv = _sandbox(tmp_path, cfg)._build_run_argv(_ctx(tmp_path, cfg), "img:abc", layer=None)
+    root = tmp_path
+    assert _mounts(argv) == [
+        f"{root}:/workspace:rw", f"{_RUNTIME_DIR}:/runtime:ro",
+        *(f"{root / n}:/workspace/{n}:ro" for n in ("handles", "inputs", ".scripts", ".sheath")),
+        f"{root / '.sheath/runs/tok'}:/sheath-run:rw"]
+    assert "HOME=/workspace" in argv
+
+
 def test_run_argv_passes_the_run_dir_protocol_env(tmp_path):
     cfg = SandboxConfig(backend="container")
     sb = _sandbox(tmp_path, cfg)
@@ -143,6 +181,7 @@ class _Podman:
         from sheath import container_runtime, sandbox_container
 
         self.fails, self.calls, self.failing = list(fails), [], None
+        self.says = _NO_MAP
         self.started = started or BoundedRun("ok", "", 0, False)
         monkeypatch.setattr("sheath.container_runtime.ensure_image", lambda *a, **k: None)
         monkeypatch.setattr(container_runtime.time, "sleep", lambda s: None)
@@ -154,7 +193,7 @@ class _Podman:
         if argv[1] == "create":
             self.failing = self.fails.pop(0) if self.fails else None
         if argv[1] == self.failing:
-            return subprocess.CompletedProcess(argv, 125, "", _NO_MAP)
+            return subprocess.CompletedProcess(argv, 125, "", self.says)
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     def bounded(self, argv, **kwargs):
@@ -166,10 +205,10 @@ class _Podman:
                 for c in self.calls if c[0] == command]
 
 
-def _launch(tmp_path, runtime="podman"):
+def _launch(tmp_path, runtime="podman", writable=None):
     cfg = SandboxConfig(backend="container")
     sb = ContainerSandbox(root=tmp_path, store=None, config=cfg, runtime=runtime)
-    return sb._launch(_ctx(tmp_path, cfg))
+    return sb._launch(_ctx(tmp_path, cfg, writable=writable))
 
 
 @pytest.mark.parametrize("step", ["create", "init"])
@@ -205,6 +244,27 @@ def test_a_script_is_started_once_whatever_it_prints(tmp_path, monkeypatch, code
     assert _launch(tmp_path).stderr == said
     assert len(podman.names("start")) == 1
     assert podman.names("rm") == podman.names("start")   # in case it did not start after all
+
+
+def test_a_path_podman_does_not_see_yet_is_waited_for(tmp_path, monkeypatch):
+    """Podman's machine on a Mac takes seconds to see a file replaced or made again."""
+    podman = _Podman(monkeypatch, ["create"] * 9)
+    podman.says = f"Error: statfs {tmp_path / 'r.csv'}: no such file or directory\n"
+    assert _launch(tmp_path, writable=("r.csv",)).stdout == "ok"
+    assert len(podman.names("create")) == 10 and len(podman.names("start")) == 1
+    assert podman.names("rm") == podman.names("create")[:9]
+
+
+def test_a_path_podman_never_sees_is_given_up_on(tmp_path, monkeypatch):
+    monkeypatch.setattr("sheath.sandbox_container._STALE_PATH_S", 0.05)
+    podman = _Podman(monkeypatch, ["create"] * 100_000)
+    podman.says = f"Error: statfs {tmp_path / 'r.csv'}: no such file or directory\n"
+    assert _launch(tmp_path, writable=("r.csv",)).exit_code == 125
+    assert podman.names("start") == []
+    podman.calls.clear()
+    podman.says = "Error: dial unix /run/podman.sock: no such file or directory\n"
+    assert _launch(tmp_path, writable=("r.csv",)).exit_code == 125
+    assert len(podman.names("create")) == 4          # not about that path: not waited for
 
 
 def test_docker_starts_in_one_step(tmp_path, monkeypatch):

@@ -286,6 +286,20 @@ def scope_text(node: AgentNode) -> str:
     return ", ".join(shown) or "nowhere"
 
 
+def write_scope() -> tuple[str, ...] | None:
+    """Where the current agent may write: its folder and grants, workspace-relative and sorted,
+    without those inside another one. ``None`` when it may write anywhere; an empty tuple means
+    nowhere."""
+    node = current_node()
+    if node is None or node.depth == 0 or "." in node.write_to:
+        return None
+    scope: list[str] = []
+    for path in sorted(node.write_to | ({node.folder} if node.folder else set())):
+        if not any(path.startswith(f"{kept}/") for kept in scope):
+            scope.append(path)
+    return tuple(scope)
+
+
 def check_write(rel: str) -> None:
     """Raise ``ValueError`` when the current agent may not write ``rel``."""
     node = current_node()

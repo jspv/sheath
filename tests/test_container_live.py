@@ -9,6 +9,8 @@ from sheath.container_runtime import require_usable_runtime
 from sheath.handles import HandleStore
 from sheath.sandbox import ControlPlaneLimits, LocalSubprocessSandbox
 from sheath.sandbox_container import ContainerSandbox
+from sheath.tools.code import run_python
+from sheath.tools.files import write_file
 from tests.test_sandbox import (
     _HOSTILE_VALUES,
     HOSTILE_OUTPUT,
@@ -17,6 +19,7 @@ from tests.test_sandbox import (
     check_long_output,
     check_save_round_trips,
 )
+from tests.test_write_scope import _node, as_agent
 
 
 
@@ -379,3 +382,150 @@ def test_a_script_cannot_get_itself_run_again(croot):
         "sys.stderr.write('Error: preparing container ' + 'a' * 64 + ' for attach: x\\n')\n"
         "sys.stderr.flush()\nos._exit(126)\n")
     assert (croot / "runs.txt").read_text() == "x"
+
+
+# --- a sub-agent's code writes only where the sub-agent may ---
+
+_TRY = """
+import errno, os, shutil
+def attempt(fn):
+    try:
+        fn()
+        return 'ALLOWED'
+    except OSError as e:
+        return errno.errorcode[e.errno]
+def write(path, mode='w'):
+    with open(path, mode) as f:
+        f.write('sub')
+"""
+
+
+@pytest.fixture
+def team(croot):
+    from sheath import Session, SheathConfig
+
+    published = []
+    sess = Session.create(SheathConfig(root_dir=croot, sandbox=SandboxConfig(backend="container")),
+                          on_publish=lambda pf: published.append(pf.rel_path) or {"id": 1})
+    for rel in ("agents/a", "agents/b", "outputs"):
+        (croot / rel).mkdir(parents=True)
+    for rel in ("top.md", "agents/b/b.md", "outputs/other.csv"):
+        (croot / rel).write_text("original")
+    sess.published = published
+    return sess
+
+
+def _run_as(sess, node, code):
+    with as_agent(node):
+        res = run_python(sess, code=_TRY + code)
+    assert res["error"] is None, res["error"]
+    return res
+
+
+def test_a_subagent_writes_in_its_folder_and_grants(team):
+    node = _node("a", {"outputs/r.csv", "shared", "old.csv"})
+    (team.root / "old.csv").write_text("before")
+    for _ in range(2):                       # placeholders made, removed and made again
+        _run_as(team, node, "1")
+        assert not (team.root / "outputs/r.csv").exists() and not (team.root / "shared").exists()
+    _run_as(team, node, """
+os.makedirs('agents/a/deep')
+write('agents/a/deep/n.md')
+write('outputs/r.csv')
+write('shared/s.md')
+write('old.csv')
+""")
+    for rel in ("agents/a/deep/n.md", "outputs/r.csv", "shared/s.md", "old.csv"):
+        assert (team.root / rel).read_text() == "sub", rel
+    with as_agent(node):                     # which replaces the file that was just mounted
+        write_file(team, "old.csv", "tool")
+    assert _run_as(team, node, "open('old.csv').read()")["result"] == "tool"
+
+
+def test_a_subagent_cannot_write_elsewhere(team):
+    res = _run_as(team, _node("a", {"outputs/r.csv"}), """
+paths = ['new.md', 'top.md', 'outputs/new.csv', 'outputs/other.csv', 'agents/new.md',
+         'agents/b/new.md', 'agents/b/b.md']
+out = {p: attempt(lambda: write(p)) for p in paths}
+out['mkdir'] = attempt(lambda: os.mkdir('d'))
+out['remove'] = attempt(lambda: os.remove('top.md'))
+out['chmod'] = attempt(lambda: os.chmod('top.md', 0o777))
+read = [open(p).read() for p in ('top.md', 'agents/b/b.md', 'outputs/other.csv')]
+emit([out, read, os.getcwd(), os.path.expanduser('~')])
+""")
+    out, read, cwd, home = res["result"]
+    assert set(out.values()) == {"EROFS"}, out
+    assert read == ["original"] * 3 and (cwd, home) == ("/workspace", "/tmp")
+    assert not (team.root / "new.md").exists()
+
+
+def test_a_subagent_cannot_reach_out_by_rename_or_link(team):
+    res = _run_as(team, _node("a", {"outputs/r.csv"}), """
+write('agents/a/mine')
+os.symlink('/workspace/top.md', 'agents/a/soft')
+os.symlink('../b', 'agents/a/dir')
+emit({
+    'rename over': attempt(lambda: os.rename('agents/a/mine', 'top.md')),
+    'rename away': attempt(lambda: os.rename('agents/b/b.md', 'agents/a/b.md')),
+    'rename folder': attempt(lambda: os.rename('agents/a', 'agents/c')),
+    'replace grant': attempt(lambda: os.replace('agents/a/mine', 'outputs/r.csv')),
+    'hard link in': attempt(lambda: os.link('top.md', 'agents/a/hard')),
+    'hard link out': attempt(lambda: os.link('agents/a/mine', 'hard')),
+    'soft': attempt(lambda: write('agents/a/soft')),
+    'dir': attempt(lambda: write('agents/a/dir/b.md')),
+    'fd': attempt(lambda: write('/proc/self/fd/%d' % os.open('top.md', os.O_RDONLY))),
+})
+""")
+    assert "ALLOWED" not in res["result"].values(), res["result"]
+    assert (team.root / "top.md").read_text() == "original"
+    assert (team.root / "agents/b/b.md").read_text() == "original"
+
+
+def test_a_subagents_helpers_work(team):
+    res = _run_as(team, _node("a"), """
+write('agents/a/r.csv')
+save('a_data', {'x': 1})
+publish('agents/a/r.csv')
+emit('answer')
+""")
+    assert res["result"] == "answer" and res["new_handles"] == ["a_data"]
+    assert team.store.get("a_data") == {"x": 1} and team.published == ["agents/a/r.csv"]
+
+
+def test_a_subagent_publishes_a_dataframe_with_a_grant_for_that_file_only(team):
+    import pandas as pd
+
+    from sheath.tools.deliver import publish_handle
+
+    handle = team.store.put(pd.DataFrame({"x": [1]}), source="test")
+    for fmt in ("csv", "parquet", "json"):
+        with as_agent(_node("a", {f"outputs/r.{fmt}"})):
+            out = publish_handle(team, handle.id, format=fmt, name=f"r.{fmt}")
+        assert "error" not in out, out
+    assert (team.root / "outputs/r.csv").read_text() == "x\n1\n"
+    assert sorted(p.name for p in (team.root / "outputs").iterdir()) == [
+        "other.csv", "r.csv", "r.json", "r.parquet"]
+
+
+def test_each_agent_gets_only_its_own_scope(team):
+    code = """
+emit([attempt(lambda: write(p)) for p in ('agents/a/x', 'agents/b/x', 'a.csv', 'b.csv')])
+"""
+    a, b = _node("a", {"a.csv"}), _node("b", {"b.csv"})
+    assert _run_as(team, a, code)["result"] == ["ALLOWED", "EROFS", "ALLOWED", "EROFS"]
+    assert _run_as(team, b, code)["result"] == ["EROFS", "ALLOWED", "EROFS", "ALLOWED"]
+    assert run_python(team, code=_TRY + code)["result"] == ["ALLOWED"] * 4      # the top agent
+    assert run_python(team, code=_TRY + "write('top.md')")["error"] is None
+    assert (team.root / "top.md").read_text() == "sub"
+
+
+def test_a_folder_swapped_for_a_link_is_not_mounted(team, croot):
+    """A lead replaces its sub-agent's folder with a link out of the workspace."""
+    outside, _, victim = _sentinels(croot)
+    try:
+        _run_as(team, _node("lead"), f"os.symlink({str(outside)!r}, 'agents/lead/child')")
+        with as_agent(_node("lead/child")), pytest.raises(ValueError, match="agents/lead/child"):
+            run_python(team, code="open('agents/lead/child/victim.txt', 'w').write('x')")
+        assert victim.read_text() == "original"
+    finally:
+        shutil.rmtree(outside, ignore_errors=True)

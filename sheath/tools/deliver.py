@@ -122,7 +122,8 @@ def _convert_in_sandbox(session: Session, handle_id: str, fmt: str, filename: st
     tmp = outputs / tmp_name
     try:
         res = session.sandbox.run_code(_CONVERT_SCRIPT,
-                                       [handle_id, fmt, f"{_OUTPUTS}/{tmp_name}"])
+                                       [handle_id, fmt, f"{_OUTPUTS}/{tmp_name}"],
+                                       writable=(f"{_OUTPUTS}/{tmp_name}",))
         if res.exit_code != 0:
             lines = [ln for ln in (res.error or "").splitlines() if ln.strip()]
             raise ValueError(lines[-1] if lines else f"conversion exited {res.exit_code}")

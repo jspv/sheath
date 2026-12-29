@@ -128,6 +128,9 @@ class _RunContext:
     config: SandboxConfig
     publish_enabled: bool = False
     spool_dir: Path | None = None   # parent-owned, for this run's long output
+    # What it may write, relative to root and prepared (``workspace.prepare_writable``), when
+    # that is not the whole workspace.
+    writable: tuple[str, ...] | None = None
 
 
 class _OrchestratedSandbox:
@@ -139,6 +142,8 @@ class _OrchestratedSandbox:
     it is the only place the parent reads sandbox-written data from, and every such read is
     no-follow, regular-file-only and size-capped (``workspace.read_control_file``).
     """
+
+    confines_writes = True   # ``_launch`` keeps a sub-agent's script to ``ctx.writable``
 
     def __init__(self, root: Path | str, store: HandleStore,
                  config: SandboxConfig | None = None,
@@ -157,7 +162,10 @@ class _OrchestratedSandbox:
         container backend overrides it. Call with ``self.lock`` held.
         """
 
-    def run_code(self, code: str, args: list[str] | None = None) -> ExecResult:
+    def run_code(self, code: str, args: list[str] | None = None, *,
+                 writable: tuple[str, ...] | None = None) -> ExecResult:
+        """Run ``code``. ``writable`` replaces where a sub-agent's run may write, for a script
+        of sheath's own; it changes nothing for an agent that may write anywhere."""
         with self.lock:
             self.check_quarantine()
             workspace.verify_layout(self.root)   # .scripts/ must be a real directory
@@ -168,18 +176,31 @@ class _OrchestratedSandbox:
                 f.write(code)
             os.chmod(abspath, 0o644)
             rel = str(Path(abspath).relative_to(self.root))
-            return self.run_script(rel, args)
+            return self._run_script(rel, args, writable)
 
     def run_script(self, path: str, args: list[str] | None = None) -> ExecResult:
         with self.lock:
             self.check_quarantine()
             return self._run_script(path, args)
 
-    def _run_script(self, path: str, args: list[str] | None) -> ExecResult:
+    def _run_script(self, path: str, args: list[str] | None,
+                    writable: tuple[str, ...] | None = None) -> ExecResult:
+        from . import delegation   # not at the top: it loads the agent framework
+
         script = safe_path(self.root, path)  # raises PathEscapesRootError if outside
         argv = [str(a) for a in (args or [])]  # coerce so non-str args fail clearly, not opaquely
 
         workspace.verify_layout(self.root)
+        scope = delegation.write_scope() if self.confines_writes else None
+        if scope is None:                      # the whole workspace
+            return self._run_prepared(script, argv, None)
+        node = delegation.current_node()
+        with workspace.prepare_writable(self.root, scope if writable is None else writable,
+                                        own=node.folder if node else None) as paths:
+            return self._run_prepared(script, argv, paths)
+
+    def _run_prepared(self, script: Path, argv: list[str],
+                      writable: tuple[str, ...] | None) -> ExecResult:
         run_dir = workspace.new_run_dir(self.root)
         # Under .sheath/tmp/, which is read-only in the container. A directory per run, so that
         # whatever happens nothing of it is left. If it can't be made, spooling fails and the
@@ -196,6 +217,7 @@ class _OrchestratedSandbox:
                 script_rel=str(script.relative_to(self.root)), argv=argv, root=self.root,
                 run_dir=run_dir, config=self.config,
                 publish_enabled=self.publisher is not None, spool_dir=spool_dir,
+                writable=writable,
             )
             launched = self._launch(ctx)
 
@@ -427,6 +449,8 @@ class LocalSubprocessSandbox(_OrchestratedSandbox):
     rlimits and timeout bound resource use, not privilege. Use the container backend for a
     real boundary.
     """
+
+    confines_writes = False
 
     def _launch(self, ctx: _RunContext) -> _LaunchResult:
         script_abs = ctx.root / ctx.script_rel

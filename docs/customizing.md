@@ -402,8 +402,8 @@ no behaviors, overrides, tools or MCP servers unless its own file declares them,
 files and their `<name>.md` prompts. `description` is what the top agent reads when choosing a
 role, so make each one distinct.
 
-A role writes only in its own folder `agents/<name>/` and its `write_to` paths, through the file
-tools; it reads the whole workspace. `run_python` is not confined that way (section 9).
+A role writes only in its own folder `agents/<name>/` and its `write_to` paths; it reads the
+whole workspace. The `local` sandbox does not hold `run_python` to that (section 9).
 
 **Runtime spawning.** A `[spawn]` table lets the agent create sub-agents itself with
 `spawn_subagent`, and turns on messaging (`send_message`, `wait_for_message`):
@@ -593,9 +593,10 @@ asyncio.run(main())
 
 Each of these is true today, whatever the profile says. Each comes with what to do about it.
 
-1. **`run_python` is not confined to a sub-agent's folder.** The sandbox mounts the whole
-   workspace read-write, so a sub-agent's code can write outside `agents/<name>/` and its
-   `write_to` paths. Withhold the `code` bundle from roles whose writes must be confined.
+1. **The `local` sandbox does not confine `run_python` to a sub-agent's folder.** There a
+   sub-agent's code can write outside `agents/<name>/` and its `write_to` paths; the `container`
+   sandbox refuses it. With `local`, withhold the `code` bundle from roles whose writes must be
+   confined.
 2. **An exception raised by a host tool reaches the model as an opaque failure.** Return an
    `Error: ...` string instead, naming only what the model passed in (never a path, a secret or
    internal state it did not supply).
