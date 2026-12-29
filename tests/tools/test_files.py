@@ -807,8 +807,9 @@ def test_list_files_opens_a_deep_folder_once_and_says_what_it_left_out(tmp_path,
     assert len(opened) < 5 * (64 + 52) + 50   # once per folder, not once per folder above it
     assert max(most) < before + 80
     assert listed[:-1] == [f"fine{i}/" + "n/" * 50 + "f.txt" for i in range(5)]
-    assert listed[-1] == ("... [5 folders or files not reached: too deep, or their path is too "
-                          "long; list a folder further down]")
+    assert listed[-1] == ("... [5 folders or files not reached. If they are too deep, list a folder "
+                          "further down; if their path is too long, first move them nearer to the "
+                          "workspace root with run_python]")
     assert list_files(sess, "deep0/" + "n/" * 150) == ["deep0/" + "n/" * 200 + "f.txt"]
 
 
@@ -819,6 +820,11 @@ def test_list_files_leaves_out_paths_too_long_to_use(tmp_path):
     listed = list_files(sess)
     assert listed[0] == "a.txt" and "1 folders or files not reached" in listed[1]
     assert len(listed) == 2
+    # What the note advises: listing further down does not help here, moving does.
+    deep = "long/" + "/".join(["\u00e9" * 60] * 7)
+    assert "not reached" in list_files(sess, deep)[-1]
+    (sess.root / deep).rename(sess.root / "near")
+    assert list_files(sess, "near") == ["near/" + "/".join(["\u00e9" * 60] * 2) + "/f.txt"]
 
 
 def test_list_files_does_not_mention_what_is_too_deep_in_its_own_state(tmp_path):

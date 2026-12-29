@@ -3,8 +3,8 @@ import os
 import pytest
 
 from sheath import nofollow
-from sheath.nofollow import folder_at, open_file, replace_file, walk_files
-from sheath.workspace import ensure_layout, prepare_writable
+from sheath.nofollow import folder_at, open_file, replace_file, walk, walk_files
+from sheath.workspace import ProtectedFiles, ensure_layout, prepare_writable
 
 
 @pytest.fixture
@@ -202,6 +202,45 @@ def test_walk_files_goes_on_in_the_folder_it_opened(root):
     (root / "a").rename(root / "moved")
     (root / "a").symlink_to(root.parent / "outside")
     assert list(walk) == [root / "a/c/g.txt"]
+
+
+def _long_file(root, *above):
+    """Make a file whose folder's path fits in a walk, but its own does not."""
+    parts = (*above, *("x" * 200 for _ in range(4)), "y" * 190)
+    with folder_at(root, parts, make=True) as folder:
+        os.close(os.open("z" * 60, os.O_CREAT | os.O_WRONLY, 0o600, dir_fd=folder))
+        os.close(os.open("short", os.O_CREAT | os.O_WRONLY, 0o600, dir_fd=folder))
+    return parts
+
+
+def test_walk_reports_a_file_whose_path_is_too_long(root):
+    parts = _long_file(root, "long")
+    missed = []
+    found = [path for path, _, _ in walk(root, ("long",), lambda *what: missed.append(what))]
+    assert found == [(*parts[1:], "short")]
+    assert missed == [((*parts[1:], "z" * 60), None)]
+
+
+def test_a_linked_file_is_protected_when_a_path_in_the_state_is_too_long(root):
+    ensure_layout(root)
+    os.link(root / "a/b/f.txt", root / "two")
+    linked = root / "two"
+    assert ProtectedFiles(root).holding(linked, os.stat(linked)) is None
+    _long_file(root, ".sheath", "runs")
+    assert ProtectedFiles(root).holding(linked, os.stat(linked)) == ".sheath"
+
+
+def test_a_folder_that_can_not_be_listed_is_closed(root, monkeypatch):
+    def fail(fd):
+        raise OSError("no memory")
+
+    before = len(os.listdir("/dev/fd"))
+    monkeypatch.setattr(os, "scandir", fail)
+    missed = []
+    assert list(walk(root, ("a",), lambda *what: missed.append(what))) == []
+    monkeypatch.undo()
+    assert [(path, str(error)) for path, error in missed] == [((), "no memory")]
+    assert len(os.listdir("/dev/fd")) == before
 
 
 def test_prepare_writable_cleans_up_when_a_folder_it_made_became_a_link(root):

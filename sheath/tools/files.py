@@ -240,8 +240,9 @@ def list_files(session: Session, path: str = ".", pattern: str | None = None) ->
         out.append(f"... [{extra} more files not shown; list a subdirectory or narrow the "
                    "pattern]")
     if unreached:
-        out.append(f"... [{unreached} folders or files not reached: too deep, or their path is "
-                   "too long; list a folder further down]")
+        out.append(f"... [{unreached} folders or files not reached. If they are too deep, list a "
+                   "folder further down; if their path is too long, first move them nearer to the "
+                   "workspace root with run_python]")
     return out
 
 
