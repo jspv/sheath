@@ -12,6 +12,9 @@ cd "$(dirname "$0")/.."
 export UV_PYTHON="${UV_PYTHON:-3.12}"
 # As pip does: a prerelease only where nothing else will do. pyproject.toml allows them all.
 export UV_PRERELEASE=if-necessary
+# Nothing of the caller's settings that could choose older versions (--no-config: nor uv.toml).
+unset UV_RESOLUTION UV_FORK_STRATEGY UV_EXCLUDE_NEWER UV_EXCLUDE_NEWER_PACKAGE UV_CONSTRAINT \
+    UV_OVERRIDE UV_OFFLINE UV_CONFIG_FILE
 
 show_versions='
 import sys
@@ -26,5 +29,6 @@ for name in ("openai", "httpx", "httpx2", "pandas", "pyarrow", "mcp", "agent-fra
         print(name, "not installed")
 '
 
-exec uv run --isolated --no-project --refresh --with-editable '.[agui]' --with pytest \
+exec uv run --no-config --resolution highest --isolated --no-project --refresh \
+    --with-editable '.[agui]' --with pytest \
     bash -c 'python -c "$1" && shift && exec python -m pytest "$@"' bash "$show_versions" "$@"

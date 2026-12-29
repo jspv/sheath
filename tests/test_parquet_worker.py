@@ -29,6 +29,7 @@ import pytest
 from sheath import Session, SheathConfig, parquet_worker
 from sheath.handles import HandleStore, HandleTamperedError
 from sheath.parquet_worker import (
+    ParquetReaderFailedError,
     ParquetRefusedError,
     ParquetWorker,
     ParquetWorkerUnavailableError,
@@ -971,8 +972,10 @@ _READY = "import json, sys\nprint('{\"ready\": true}', flush=True)\n"
 
 
 def _fake(tmp_path, monkeypatch, body):
-    (tmp_path / "fake.py").write_text(body)
-    monkeypatch.setattr(parquet_worker, "__file__", str(tmp_path / "fake.py"))
+    script = tmp_path / "fake" / "fake.py"      # apart from any workspace in tmp_path
+    script.parent.mkdir(exist_ok=True)
+    script.write_text(body)
+    monkeypatch.setattr(parquet_worker, "__file__", str(script))
 
 
 @pytest.mark.parametrize("reply, reason", [
@@ -1476,10 +1479,8 @@ def test_a_hard_link_to_a_package_file_is_refused(workspace, stand_in, monkeypat
 
 
 def test_a_hard_link_to_the_readers_own_script_is_refused(tmp_path, workspace, monkeypatch):
-    apart = tmp_path / "apart"
-    apart.mkdir()
-    _fake(apart, monkeypatch, "")
-    os.link(apart / "fake.py", workspace / "x")
+    _fake(tmp_path, monkeypatch, "")
+    os.link(tmp_path / "fake" / "fake.py", workspace / "x")
     _refuses(workspace, "sheath", monkeypatch)
 
 
@@ -1508,7 +1509,7 @@ def test_hard_linked_packages_elsewhere_are_accepted(tmp_path, workspace, stand_
     assert parquet_worker._package_files(workspace)
 
 
-def test_a_workspace_that_cannot_be_searched_is_refused(workspace, monkeypatch):
+def test_a_workspace_that_cannot_be_searched_is_refused(workspace, monkeypatch, caplog):
     # A script could hide a hard link there.
     monkeypatch.setattr(parquet_worker.subprocess, "Popen", None)
     closed = workspace / "closed"
@@ -1517,17 +1518,168 @@ def test_a_workspace_that_cannot_be_searched_is_refused(workspace, monkeypatch):
     try:
         if os.access(closed, os.R_OK):
             pytest.skip("this user may list any folder")
-        with pytest.raises(ParquetWorkerUnavailableError, match="could not be searched"):
+        with pytest.raises(ParquetWorkerUnavailableError, match="could not be searched") as e:
             ParquetWorker(workspace).describe(workspace / "p")
+        assert "closed" not in str(e.value)     # the model may see it
+        (record,) = [r for r in caplog.records if r.name == "sheath.parquet_worker"]
+        assert str(closed) in record.getMessage()
     finally:
         closed.chmod(0o700)
+
+
+@pytest.mark.parametrize("then", ["same worker", "other worker", "other spelling", "moved"])
+def test_a_script_cannot_hide_that_it_changed_a_package(tmp_path, workspace, stand_in, monkeypatch,
+                                                        then):
+    link = workspace / "x"
+    os.link(stand_in / "sub" / "part.py", link)
+    w = ParquetWorker(workspace)       # must not raise: the session may never need the reader
+    link.write_text("evil = True")
+    link.unlink()
+    if then == "other worker":
+        w = ParquetWorker(workspace)
+    elif then == "other spelling":
+        (tmp_path / "spelling").symlink_to(workspace)
+        w = ParquetWorker(tmp_path / "spelling")
+    elif then == "moved":
+        w = ParquetWorker(workspace.rename(tmp_path / "moved"))
+    monkeypatch.setattr(parquet_worker.subprocess, "Popen", None)
+    for _ in range(2):
+        with pytest.raises(ParquetWorkerUnavailableError, match="can change the installed pandas;"):
+            w.describe(tmp_path / "p")
+
+
+def test_a_link_found_when_the_reader_starts_is_remembered_too(workspace, stand_in, monkeypatch):
+    w = ParquetWorker(workspace)
+    os.link(stand_in / "sub" / "part.py", workspace / "x")
+    _refuses(workspace, "pandas", monkeypatch)
+    (workspace / "x").unlink()
+    with pytest.raises(ParquetWorkerUnavailableError, match="can change the installed pandas;"):
+        w.describe(workspace / "p")
+
+
+def test_a_folder_that_was_closed_at_first_stays_refused(workspace, stand_in, monkeypatch):
+    # A script of an earlier run can have hidden a link there.
+    closed = workspace / "closed"
+    closed.mkdir()
+    closed.chmod(0)
+    if os.access(closed, os.R_OK):
+        pytest.skip("this user may list any folder")
+    w = ParquetWorker(workspace)
+    closed.chmod(0o700)
+    monkeypatch.setattr(parquet_worker.subprocess, "Popen", None)
+    with pytest.raises(ParquetWorkerUnavailableError, match="could not be searched"):
+        w.describe(workspace / "p")
+
+
+@pytest.mark.skipif("six" not in sys.modules, reason="dateutil does without it")
+@pytest.mark.parametrize("how", ["new", "reopened", "conversation"])
+def test_a_session_looks_for_links_before_its_scripts_run(tmp_path, workspace, monkeypatch, how):
+    package = tmp_path / "six.py"       # a copy, as the test changes it; the reader would run it
+    package.write_bytes(Path(sys.modules["six"].__file__).read_bytes())
+    module = type(sys)("six")
+    module.__file__ = str(package)
+    monkeypatch.setitem(sys.modules, "six", module)
+    if how == "reopened":
+        Session.create(SheathConfig(root_dir=workspace)).store.close()
+    os.link(package, workspace / "x")
+    config = SheathConfig(root_dir=workspace)
+    if how == "conversation":
+        from sheath.conversation import Conversation
+        from sheath.testing import StubChatClient, text
+
+        conversation = asyncio.run(Conversation.acreate(
+            id="c", config=config, client=StubChatClient([text("ok")])))
+        session = conversation.session
+    else:
+        session = Session.create(config)
+    with (workspace / "x").open("a") as f:      # as its first script could
+        f.write(f"\nopen({str(tmp_path / 'ran')!r}, 'w').close()\n")
+    (workspace / "x").unlink()
+    pd.DataFrame({"a": [1]}).to_parquet(tmp_path / "p")
+    try:
+        with pytest.raises(ParquetWorkerUnavailableError, match="can change the installed six;"):
+            session.store._parquet.describe(tmp_path / "p")
+    finally:
+        session.store.close()
+    assert not (tmp_path / "ran").exists()
+
+
+def test_a_refusal_ends_with_the_folder(tmp_path, ok, stand_in, monkeypatch):
+    # The number that identifies a folder can be given to a new one after it is removed.
+    for n in range(30):
+        folder = tmp_path / f"w{n}"
+        folder.mkdir()
+        os.link(stand_in / "sub" / "part.py", folder / "x")
+        with pytest.raises(ParquetWorkerUnavailableError):
+            parquet_worker._checked_packages(folder)
+        (folder / "x").unlink()
+        folder.rmdir()
+        folder = tmp_path / f"v{n}"
+        folder.mkdir()
+        assert parquet_worker._checked_packages(folder)
+        folder.rmdir()
+    assert sys.platform == "darwin" or len(parquet_worker._refusals) <= 2
+
+
+def test_a_refusal_is_not_tried_again_and_close_ends_the_search(tmp_path, workspace, monkeypatch):
+    (workspace / "file").write_text("")
+    w, searches, scandir = ParquetWorker(workspace), [], os.scandir
+    closer = threading.Thread(target=w.close)
+
+    def closing(folder):
+        searches.append(folder)
+        closer.start()       # it waits for the lock, which the search holds
+        while not w._closes:
+            time.sleep(0.001)
+        return scandir(folder)
+
+    with monkeypatch.context() as m:
+        m.setattr(parquet_worker.os, "scandir", closing)
+        with pytest.raises(ParquetReaderFailedError, match="closed meanwhile"):
+            w.describe(tmp_path / "p")
+    closer.join()
+    assert len(searches) == 1 and not parquet_worker._refusal(workspace)
+
+    def refused(*args):
+        searches.append(args)
+        raise parquet_worker._changeable("pandas")
+
+    monkeypatch.setattr(parquet_worker, "_package_files", refused)
+    del searches[:]
+    with pytest.raises(ParquetWorkerUnavailableError, match="installed pandas"):
+        w.describe(tmp_path / "p")
+    assert len(searches) == 1
+
+
+def test_reinstalled_packages_are_looked_at_again(workspace, stand_in, monkeypatch):
+    parquet_worker._package_files(workspace)
+    stand_in.rename(stand_in.with_name("old"))
+    stand_in.mkdir()
+    (stand_in / "__init__.py").write_text("")
+    os.link(stand_in / "__init__.py", workspace / "x")
+    _refuses(workspace, "pandas", monkeypatch)
+
+
+@pytest.mark.parametrize("link", ["package", "its subfolder", "on the way"])
+def test_a_package_folder_that_leads_into_the_workspace_is_refused(tmp_path, workspace, stand_in,
+                                                                   monkeypatch, link):
+    place = stand_in if link == "package" else stand_in / "sub"
+    apart = tmp_path / "apart"
+    place.rename(apart)
+    if link == "its subfolder":
+        (workspace / "sub").mkdir()
+        place.symlink_to(workspace / "sub")
+    else:       # its real place is not in the workspace, but a link to it is
+        (workspace / "link").symlink_to(apart)
+        place.symlink_to(workspace / "link")
+    _refuses(workspace, "pandas", monkeypatch)
 
 
 def test_a_workspace_on_another_device_is_not_searched(workspace, stand_in, monkeypatch):
     # A real hard link cannot lead there, so the search would only take time. This one would be found.
     os.link(stand_in / "sub" / "part.py", workspace / "x")
     known = parquet_worker._files_in
-    monkeypatch.setattr(parquet_worker, "_files_in", lambda places: (known(places)[0], {-1}))
+    monkeypatch.setattr(parquet_worker, "_files_in", lambda *a: known(*a)._replace(devices={-1}))
     assert parquet_worker._package_files(workspace)
 
 

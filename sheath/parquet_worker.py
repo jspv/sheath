@@ -38,9 +38,9 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 MAX_SECONDS = 10.0
 MAX_MEMORY_BYTES = 1024 * 1024 * 1024
@@ -405,6 +405,14 @@ class ParquetWorkerUnavailableError(ParquetReaderFailedError):
     """The process that reads Parquet files could not be started; says nothing of the file."""
 
 
+class _WorkspaceRefusedError(ParquetWorkerUnavailableError):
+    """Scripts can, or may be able to, change what the process runs. ``detail`` is for the log."""
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(f"the Parquet reader could not start: {reason}")
+        self.reason, self.detail = reason, detail
+
+
 _CLOSED = "the store was closed meanwhile"
 
 
@@ -429,11 +437,65 @@ def load_packages() -> None:
         import pytz  # noqa: F401  (pyarrow uses it if it is there)
 
 
-def _package_files(workspace: Path | None) -> list[str]:
+class _Refusal(NamedTuple):
+    reason: str
+    detail: str
+    held: int | None
+
+
+# The workspaces refused so far, by the folder's identity. A script may have changed a package and
+# then deleted the hard link it did that through, so a refusal holds while this process lives.
+_refusals: dict[tuple[int, int], _Refusal] = {}
+_refusals_lock = threading.Lock()
+
+
+def _refusal(workspace: Path) -> _Refusal | None:
+    with _refusals_lock:
+        for key, known in list(_refusals.items()):
+            if known.held is not None and not os.fstat(known.held).st_nlink:   # it was removed
+                os.close(known.held)
+                del _refusals[key]
+        try:
+            st = os.stat(workspace)
+        except OSError:
+            return None
+        return _refusals.get((st.st_dev, st.st_ino))
+
+
+def _remember(workspace: Path, refused: _WorkspaceRefusedError) -> None:
+    held = None
+    with contextlib.suppress(OSError), _refusals_lock:
+        st = os.stat(workspace)
+        if (st.st_dev, st.st_ino) in _refusals:
+            return
+        if sys.platform != "darwin":
+            # Kept open so that no new folder is given the same number once this one is removed.
+            # macOS's filesystem never uses a number again.
+            with contextlib.suppress(OSError):
+                held = os.open(workspace, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY)
+        _refusals[st.st_dev, st.st_ino] = _Refusal(refused.reason, refused.detail, held)
+
+
+def _checked_packages(workspace: Path | None,
+                      stopped: Callable[[], bool] = lambda: False) -> list[str]:
+    """``_package_files()``, which also raises for a workspace it has refused before."""
+    if workspace is None:
+        return _package_files(None)
+    if known := _refusal(workspace):
+        raise _WorkspaceRefusedError(known.reason, known.detail)
+    try:
+        return _package_files(workspace, stopped)
+    except _WorkspaceRefusedError as e:
+        _remember(workspace, e)
+        raise
+
+
+def _package_files(workspace: Path | None,
+                   stopped: Callable[[], bool] = lambda: False) -> list[str]:
     """``name=file`` for each of ``_PACKAGES`` that the host has loaded, from the module itself.
     Raises if a script could change one, this script, the standard library or the Python program: if
-    it is in ``workspace``, or ``workspace`` is in it. For the program, a link on the way to it
-    counts too, and for all but the standard library, a hard link in ``workspace``."""
+    it, or a link on the way to it, is in ``workspace``, or ``workspace`` is in it. For all but the
+    standard library, a hard link in ``workspace`` counts too. ``stopped`` ends the search."""
     out = []
     places = []
     code = [("Python", os.__file__), ("sheath", __file__)]
@@ -447,7 +509,7 @@ def _package_files(workspace: Path | None) -> list[str]:
             alone = name in _PACKAGES and plain.stem != "__init__"   # a module, such as six.py
             homes = [p if alone else p.parent for p in (plain, real)]
             parts = [*homes, *(home.with_name(f"{name}.libs") for home in homes)]
-            if (any(_within(home, workspace) for home in homes)
+            if (_leads_through(plain, workspace)
                     or any(_within(workspace, part) for part in parts)):
                 raise _changeable(name)
             if name in _PACKAGES and not alone:
@@ -458,20 +520,24 @@ def _package_files(workspace: Path | None) -> list[str]:
             out.append(f"{name}={real}")
     if workspace is not None:
         if sys.executable:
-            if any(_same(folder, workspace) for folder in _folders_on_the_way(sys.executable)):
+            if _leads_through(Path(sys.executable), workspace):
                 raise _changeable("Python")
             places.append(("Python", Path(os.path.realpath(sys.executable))))
-        _refuse_hard_links(workspace, tuple(places))
+        _refuse_links(workspace, places, stopped)
     return out
 
 
-def _changeable(name: str) -> ParquetWorkerUnavailableError:
-    return ParquetWorkerUnavailableError(
-        f"the Parquet reader could not start: scripts in the workspace can change the "
-        f"installed {name}; set root_dir to a folder apart from it")
+def _changeable(name: str) -> _WorkspaceRefusedError:
+    return _WorkspaceRefusedError(f"scripts in the workspace can change the installed {name}; "
+                                  "set root_dir to a folder apart from it")
 
 
-def _folders_on_the_way(file: str) -> Iterator[Path]:
+def _leads_through(path: Path, workspace: Path) -> bool:
+    """Whether ``path``, or a link on the way to it, is in ``workspace``."""
+    return any(_same(folder, workspace) for folder in _folders_on_the_way(path))
+
+
+def _folders_on_the_way(file: Path) -> Iterator[Path]:
     """Every folder in which a name is looked up to open ``file``, those of links included."""
     folder, *names = Path(os.path.abspath(file)).parts
     folder, names = Path(folder), names[::-1]
@@ -496,57 +562,86 @@ def _folders_on_the_way(file: str) -> Iterator[Path]:
         names += target.parts[::-1]
 
 
-def _refuse_hard_links(workspace: Path, places: tuple[tuple[str, Path], ...]) -> None:
-    """Raise if a file in ``workspace`` is one of those in ``places``, under whatever name."""
-    ids, devices = _files_in(places)
+def _refuse_links(workspace: Path, places: list[tuple[str, Path]],
+                  stopped: Callable[[], bool]) -> None:
+    """Raise if a file in ``workspace`` is one of those in ``places``, under whatever name, or if a
+    folder of theirs is a link that leads there."""
+    known = _files_in(tuple((name, place, _version(place)) for name, place in places))
+    for name, link in known.links:
+        target = Path(os.path.realpath(link))
+        if (_leads_through(link, workspace) or _within(target, workspace)
+                or _within(workspace, target)):
+            raise _changeable(name)
     try:
-        if os.stat(workspace).st_dev not in devices:     # hard links don't lead to other devices
+        # Hard links don't lead to other devices. (One mounted inside the workspace is searched
+        # with it, but is not a reason to search.)
+        if os.stat(workspace).st_dev not in known.devices:
             return
     except OSError:      # it is gone
         return
     deadline = time.monotonic() + MAX_SEARCH_SECONDS
     waiting = [os.fspath(workspace)]
     while waiting:
+        folder = waiting.pop()
         try:
-            with os.scandir(waiting.pop()) as entries:
+            with os.scandir(folder) as entries:
                 for entry in entries:
+                    if stopped():
+                        raise _Broken(_CLOSED)
                     if time.monotonic() > deadline:
-                        raise ParquetWorkerUnavailableError(
-                            "the Parquet reader could not start: the workspace holds too many "
-                            "files to search")
+                        raise _WorkspaceRefusedError("the workspace holds too many files to search")
                     if entry.is_dir(follow_symlinks=False):
                         waiting.append(entry.path)
                         continue
                     with contextlib.suppress(FileNotFoundError):     # removed meanwhile
                         st = entry.stat(follow_symlinks=False)
-                        if name := ids.get((st.st_dev, st.st_ino)):
+                        if name := known.ids.get((st.st_dev, st.st_ino)):
                             raise _changeable(name)
         except (FileNotFoundError, NotADirectoryError):
             continue
-        except OSError:      # a script may have closed it, to hide a link
-            raise ParquetWorkerUnavailableError(
-                "the Parquet reader could not start: a folder in the workspace could not be "
-                "searched") from None
+        except OSError as e:      # a script may have closed it, to hide a link
+            raise _WorkspaceRefusedError(
+                "a folder in the workspace could not be searched",
+                f" ({ascii(folder[:1000])}: {type(e).__name__})") from None
+
+
+class _Files(NamedTuple):
+    ids: dict[tuple[int, int], str]     # the name each belongs to, by the file's identity
+    devices: set[int]
+    links: list[tuple[str, Path]]       # subfolders that are links; what they hold is not in ids
+
+
+def _version(place: Path) -> tuple[int, int, int] | None:
+    """Changes when a package is installed again, which makes its folder anew."""
+    try:
+        st = os.stat(place)
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino, st.st_mtime_ns
 
 
 @functools.lru_cache(maxsize=4)
-def _files_in(places: tuple[tuple[str, Path], ...]) -> tuple[dict[tuple[int, int], str], set[int]]:
-    """The files that ``places`` (a name, and a file or folder) hold, by identity, and the devices
-    they are on. Kept, as it takes a while; a file with one name now can get another later."""
-    ids: dict[tuple[int, int], str] = {}
-    devices = set()
-    for name, place in places:
+def _files_in(places: tuple[tuple[str, Path, Any], ...]) -> _Files:
+    """The files that ``places`` (a name, a file or folder, and its version) hold. Kept, as it takes
+    a while; a file with one name now can get another later. A file replaced on its own, deep in a
+    package, is not noticed."""
+    out = _Files({}, set(), [])
+    for name, place, _ in places:
         files = [place]
-        if place.is_dir():
-            files = [Path(folder, file) for folder, _, found in os.walk(place) for file in found]
+        if os.path.isdir(place):
+            files = []
+            for folder, folders, found in os.walk(place):
+                files += [Path(folder, file) for file in found]
+                out.links.extend((name, Path(folder, sub)) for sub in folders
+                                 if os.path.islink(os.path.join(folder, sub)))
         for file in files:
             with contextlib.suppress(OSError):
                 st = os.stat(file)       # of the file itself, where an installer left a link
                 if stat.S_ISREG(st.st_mode):
-                    ids[st.st_dev, st.st_ino] = name
+                    out.ids[st.st_dev, st.st_ino] = name
                     # The folder's too: an overlay filesystem gives its files other devices.
-                    devices |= {st.st_dev, os.stat(file.parent).st_dev}
-    return ids, devices
+                    out.devices.update((st.st_dev, os.stat(file.parent).st_dev))
+    return out
 
 
 def _same(path: Path, other: Path) -> bool:
@@ -595,7 +690,9 @@ class ParquetWorker:
     new one, so ``close()`` may be called at any time. Every path must already have been
     checked by the host. Raises ``ParquetRefusedError`` for a file that cannot be read.
 
-    ``workspace`` is the folder that scripts write to.
+    ``workspace`` is the folder that scripts write to. Make this before any of them runs: it looks
+    now for ways to change what the process will run, as a script could use one and then remove it.
+    What it finds is raised when the process is first needed.
     """
 
     def __init__(self, workspace: Path | None = None) -> None:
@@ -608,6 +705,8 @@ class ParquetWorker:
         self._idle: threading.Timer | None = None
         self._closes = 0
         weakref.finalize(self, _reap, self._running, self._owner)
+        with contextlib.suppress(_WorkspaceRefusedError):    # remembered
+            _checked_packages(workspace)
 
     def describe(self, path: Path) -> dict[str, Any]:
         """As ``describe()`` above. The reply is checked as strictly as sandbox metadata."""
@@ -741,21 +840,26 @@ class ParquetWorker:
         problem = None
         for _ in range(2):
             try:
-                proc = self._start()
+                proc = self._start(_checked_packages(self._workspace,
+                                                     lambda: closes != self._closes))
             except ParquetWorkerUnavailableError as e:
                 problem, proc = e, None
             if closes != self._closes:   # close() may have looked for the process too early
                 raise _Broken(_CLOSED)
             if proc is not None:
                 return proc
+            if isinstance(problem, _WorkspaceRefusedError):
+                break
         if not self._warned:
             self._warned = True
-            _log.warning("%s. Until that is fixed, dataframes that scripts save are not kept "
-                         "and dataframe handles cannot be read", problem)
+            detail, then = "", ""
+            if isinstance(problem, _WorkspaceRefusedError):
+                detail, then = problem.detail, " and this program started again"
+            _log.warning("%s%s. Until that is fixed%s, dataframes that scripts save are not kept "
+                         "and dataframe handles cannot be read", problem, detail, then)
         raise problem
 
-    def _start(self) -> subprocess.Popen:
-        packages = _package_files(self._workspace)
+    def _start(self, packages: list[str]) -> subprocess.Popen:
         try:
             proc = subprocess.Popen(
                 [sys.executable, "-I", "-S", "-X", "utf8", "-W", "ignore",
