@@ -7,6 +7,7 @@ and only differs in ``_launch``. Mounts:
   write mounted read-write on top);
 - the parent-owned trees ``handles/``, ``inputs/``, ``.scripts/`` and ``.sheath/`` overlaid on it
   read-only, so sandboxed code can neither write into them nor replace them;
+- an empty folder over ``.sheath/locks/``, which sandboxed code must not even read;
 - this run's exchange directory (``.sheath/runs/<token>``) at /sheath-run (read-write) -- the
   only place the parent reads sandbox-written data from;
 - the sheath runtime/ at /runtime (read-only).
@@ -111,6 +112,8 @@ class ContainerSandbox(_OrchestratedSandbox):
         # each is a real directory, so none of these mounts a link's target.
         for name in workspace.PROTECTED_DIRS:
             argv += ["-v", f"{ctx.root / name}:/workspace/{name}:ro"]
+        # A script that could open the locks could take them, and keep them if this process died.
+        argv += ["-v", f"{ctx.root / workspace.EMPTY_DIR}:/workspace/{workspace.LOCKS_DIR}:ro"]
         # Each is a mount of its own, so nothing can be renamed or hard-linked across its edge.
         # ``prepare_writable`` has checked that none is, or goes through, a link.
         for rel in ctx.writable or ():
@@ -175,9 +178,10 @@ class ContainerSandbox(_OrchestratedSandbox):
                 gone, detail = self._confirm_gone(name, _RM_TIMEOUT_S, runtime)
             if not gone:
                 raise WorkspaceBusyError(
-                    f"run_python did not run: container {name} of an earlier session may still "
-                    f"be writing in this workspace and could not be removed"
-                    f"{f' ({detail})' if detail else ''}")
+                    f"run_python did not run: {runtime[:100]!r} container {name} of an earlier "
+                    f"session may still be writing in this workspace and could not be removed"
+                    f"{f' ({detail})' if detail else ''}. Once it is known to be gone, delete "
+                    f"{workspace.LOCKS_DIR}/{name} in the workspace")
             forget_container(self.root, name)
 
     def _ready_image(self) -> tuple[str, Path | None]:

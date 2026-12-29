@@ -554,17 +554,85 @@ def test_a_confined_run_waits_for_another_sessions_script(team, croot):
     assert res["result"] > ended[0].result
 
 
-def test_the_lock_and_the_records_cannot_be_changed_by_a_script(team):
-    res = run_python(team, code=_TRY + """
-import fcntl
-lock = '.sheath/scripts.lock'
-out = [attempt(lambda: os.remove(lock)), attempt(lambda: os.rename('top.md', lock)),
-       attempt(lambda: write(lock)), attempt(lambda: os.rename('.sheath', 'x')),
-       attempt(lambda: os.remove('.sheath/containers/' + os.listdir('.sheath/containers')[0]))]
-fcntl.flock(os.open(lock, os.O_RDONLY), fcntl.LOCK_UN)
-emit(out)
-""")
-    assert res["error"] is None and "ALLOWED" not in res["result"], res
+_GRAB = """
+import fcntl, os
+def grab():
+    got = []
+    for folder in ('/workspace/.sheath/locks', '.sheath/locks'):
+        got += os.listdir(folder)
+        for name in ('scripts.lock', 'mounts.lock'):
+            try:
+                fd = os.open(folder + '/' + name, os.O_RDONLY)
+            except FileNotFoundError:
+                continue
+            got.append(name)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                pass
+    return got
+"""
+
+
+@pytest.mark.parametrize("confined", [True, False])
+def test_a_script_cannot_open_the_locks_or_the_records(team, confined):
+    """With one open it could lock it, and keep it if its own session died."""
+    code = _TRY + _GRAB + """
+found = grab()
+locks = '.sheath/locks'
+emit([found, attempt(lambda: write(locks + '/x')), attempt(lambda: os.rmdir(locks)),
+      attempt(lambda: os.rename(locks, 'x')), attempt(lambda: os.link(locks + '/scripts.lock', 'x'))])
+"""
+    if confined:
+        res = _run_as(team, _node("a"), code)
+    else:
+        res = run_python(team, code=code)
+    assert res["error"] is None, res["error"]
+    found, *changes = res["result"]
+    assert found == [] and "ALLOWED" not in changes, res["result"]
+    assert (team.root / ".sheath/locks/scripts.lock").exists()     # so there was one to find
+
+
+def test_a_killed_processs_container_holds_nobody_up(team):
+    """Its script goes on, trying to take the locks its session lost."""
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    assert run_python(team, code="1")["error"] is None     # so that the image is there
+    script = _GRAB + ("import time\nopen('started', 'w').close()\n"
+                      "while True:\n    grab(); time.sleep(0.01)\n")
+    host = ("import sys\nfrom sheath import Session, SheathConfig\n"
+            "from sheath.config import SandboxConfig\n"
+            "config = SheathConfig(root_dir=sys.argv[1], sandbox=SandboxConfig(backend='container'))\n"
+            "Session.create(config).sandbox.run_code(sys.argv[2])\n")
+    process = subprocess.Popen([sys.executable, "-c", host, str(team.root), script])
+    locks, name = team.root / ".sheath/locks", None
+    try:
+        until = time.monotonic() + 40
+        while not (team.root / "started").exists():
+            assert process.poll() is None and time.monotonic() < until
+            time.sleep(0.05)
+        (name,) = [p.name for p in locks.iterdir() if p.suffix != ".lock"]
+        process.send_signal(signal.SIGKILL)
+        process.wait()
+
+        def running():
+            return name in subprocess.run([_RUNTIME, "ps", "--format", "{{.Names}}"], check=True,
+                                          capture_output=True, text=True).stdout.split()
+
+        assert running()
+        start = time.monotonic()
+        assert run_python(team, code="7")["result"] == 7   # the top agent isn't held up by it
+        assert running() and time.monotonic() - start < 20
+        _run_as(team, _node("a"), "1")
+        assert not running() and not (locks / name).exists()
+    finally:
+        process.kill()
+        process.wait()
+        if name is not None:
+            subprocess.run([_RUNTIME, "rm", "-f", name], capture_output=True)
 
 
 def test_a_container_left_running_is_removed_before_a_confined_run(team):

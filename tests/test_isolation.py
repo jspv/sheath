@@ -85,7 +85,8 @@ def test_container_argv_hardening_flags(tmp_path):
 
 def test_container_mounts_only_root_inputs_and_runtime(tmp_path):
     # Exactly: the rw root, the ro runtime, the four parent-owned trees overlaid read-only
-    # (inputs/ among them), and this run's exchange directory. Nothing else of the host.
+    # (inputs/ among them), an empty folder that hides the locks, and this run's exchange
+    # directory. Nothing else of the host.
     mounts = _pairs(_argv(tmp_path), "-v")
     assert mounts == [
         f"{tmp_path}:/workspace:rw",
@@ -94,6 +95,7 @@ def test_container_mounts_only_root_inputs_and_runtime(tmp_path):
         f"{tmp_path / 'inputs'}:/workspace/inputs:ro",
         f"{tmp_path / '.scripts'}:/workspace/.scripts:ro",
         f"{tmp_path / '.sheath'}:/workspace/.sheath:ro",
+        f"{tmp_path / '.sheath' / 'empty'}:/workspace/.sheath/locks:ro",
         f"{tmp_path / '.sheath' / 'runs' / 'tok'}:/sheath-run:rw",
     ]
     assert mounts[1].endswith(":/runtime:ro")

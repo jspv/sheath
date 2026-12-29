@@ -1,4 +1,4 @@
-"""What sessions that share a root tell each other, in files under ``.sheath/``.
+"""What sessions that share a root tell each other, in files under ``.sheath/locks/``.
 
 Two sessions, in one process or several, can be pinned to the same root, and a sandboxed script
 can write in all of it. The mounts of a sub-agent's run are made by name, so a script of another
@@ -9,8 +9,9 @@ sub-agent's run holds it alone while its mounts are made.
 A process that dies loses its lock, but its container may go on. So each run also records its
 container, for the next sub-agent's run to remove.
 
-Sandboxed code can read these files, not write them. It can take the lock too, but only while
-its own container runs, when its session holds the lock anyway.
+Sandboxed code must not be able to open these files: on Linux a file opened for reading is
+enough to take a lock, and a script could then keep it after its own session died. So every
+container has an empty folder mounted over them.
 """
 
 from __future__ import annotations
@@ -42,11 +43,14 @@ class _NoLocksError(Exception):
     pass
 
 
-def _release(held: dict[str, int]) -> None:
+def _release(held: dict[str, int], owner: int) -> None:
     while held:
         _, fd = held.popitem()
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)   # a forked child may still have the file open
+            # Explicitly, since a forked child may still have the file open. In that child
+            # itself only close it: to unlock it there would unlock it for the owner too.
+            if os.getpid() == owner:
+                fcntl.flock(fd, fcntl.LOCK_UN)
         except OSError:
             pass
         finally:
@@ -57,9 +61,13 @@ class RootLock:
     """The lock on one root, for one session. Not thread-safe: use it under the sandbox lock."""
 
     def __init__(self, root: Path | str) -> None:
-        self._state = workspace.state_dir(root)
+        self._folder = workspace.state_dir(root).parent / workspace.LOCKS_DIR
+        self._start()
+
+    def _start(self) -> None:
+        self._owner = os.getpid()
         self._held: dict[str, int] = {}
-        self._finalizer = weakref.finalize(self, _release, self._held)
+        self._finalizer = weakref.finalize(self, _release, self._held, self._owner)
 
     def hold(self, *, alone: bool, wait_s: float) -> None:
         """Take the lock, waiting up to ``wait_s`` seconds, or raise ``WorkspaceBusyError``.
@@ -67,6 +75,9 @@ class RootLock:
         On a filesystem without locks, only a run that must be ``alone`` is refused.
         """
         self.release()
+        if self._owner != os.getpid():   # a forked child: what it takes from here on is its own
+            self._finalizer.detach()
+            self._start()
         deadline = time.monotonic() + wait_s
         try:
             if alone:
@@ -91,10 +102,10 @@ class RootLock:
         fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         mounts = self._held.pop(_MOUNTS, None)
         if mounts is not None:
-            _release({_MOUNTS: mounts})
+            _release({_MOUNTS: mounts}, self._owner)
 
     def release(self) -> None:
-        _release(self._held)
+        _release(self._held, self._owner)
 
     def _take(self, name: str, how: int, deadline: float) -> None:
         while True:
@@ -118,7 +129,7 @@ class RootLock:
             time.sleep(_POLL_S)
 
     def _open(self, name: str) -> int:
-        folder = os.open(self._state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        folder = os.open(self._folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
             for _ in range(20):
@@ -133,14 +144,14 @@ class RootLock:
             os.close(folder)
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             os.close(fd)
-            raise OSError(f"{workspace.STATE_DIR}/{name} is not a regular file")
+            raise OSError(f"{workspace.LOCKS_DIR}/{name} is not a regular file")
         return fd
 
     def _in_place(self, name: str, fd: int) -> bool:
         """Whether the file is still the one others would lock: a session may have removed the
         workspace and another made it again."""
         try:
-            return os.path.samestat(os.lstat(self._state / name), os.fstat(fd))
+            return os.path.samestat(os.lstat(self._folder / name), os.fstat(fd))
         except (FileNotFoundError, NotADirectoryError):
             return False
 
@@ -149,7 +160,7 @@ class RootLock:
 
 def record_container(root: Path, name: str, runtime: str) -> None:
     """Note that container ``name`` of ``runtime`` may run from now on."""
-    fd = os.open(workspace.containers_dir(root) / name,
+    fd = os.open(workspace.locks_dir(root) / name,
                  os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(runtime)
@@ -158,14 +169,14 @@ def record_container(root: Path, name: str, runtime: str) -> None:
 def forget_container(root: Path, name: str) -> None:
     """Container ``name`` is gone. One that stays recorded does no harm: it is looked for again."""
     try:
-        os.unlink(workspace.containers_dir(root) / name)
+        os.unlink(workspace.locks_dir(root) / name)
     except (OSError, workspace.WorkspaceTamperedError):
         pass
 
 
 def recorded_containers(root: Path) -> list[tuple[str, str]]:
     """The recorded containers, as (name, runtime). Names sheath does not give are left out."""
-    folder = workspace.containers_dir(root)
+    folder = workspace.locks_dir(root)
     found = []
     for name in sorted(os.listdir(folder)):
         if _CONTAINER_NAME.fullmatch(name):

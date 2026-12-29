@@ -23,7 +23,9 @@ from .paths import validate_segment
 
 PROTECTED_DIRS: tuple[str, ...] = ("handles", "inputs", ".scripts", ".sheath")
 STATE_DIR = ".sheath"   # sheath's own state, never shown to the model
-_STATE_SUBDIRS: tuple[str, ...] = ("tmp", "runs")
+LOCKS_DIR = f"{STATE_DIR}/locks"   # what sessions share (``root_lock``); hidden from sandboxed code
+EMPTY_DIR = f"{STATE_DIR}/empty"   # mounted over it
+_STATE_SUBDIRS: tuple[str, ...] = ("tmp", "runs", "locks", "empty")
 
 
 class WorkspaceTamperedError(RuntimeError):
@@ -96,8 +98,8 @@ def _require_real_dir(path: Path, shown: str, root: Path) -> None:
 
 
 def verify_layout(root: Path | str) -> None:
-    """Raise unless every protected directory, and the parent's own ``.sheath/tmp`` and
-    ``.sheath/runs``, is a real directory (never follows a link)."""
+    """Raise unless every protected directory, and each of the parent's own under ``.sheath/``,
+    is a real directory (never follows a link)."""
     root = Path(root)
     for name in PROTECTED_DIRS:
         _require_real_dir(root / name, name, root)
@@ -106,7 +108,7 @@ def verify_layout(root: Path | str) -> None:
 
 
 def ensure_layout(root: Path | str) -> None:
-    """Create the protected directories (and ``.sheath/tmp``, ``.sheath/runs``); refuse a
+    """Create the protected directories (and the parent's own under ``.sheath/``); refuse a
     root where one exists as anything else."""
     root = Path(root)
     for name in PROTECTED_DIRS:
@@ -117,7 +119,7 @@ def ensure_layout(root: Path | str) -> None:
         for sub in _STATE_SUBDIRS:
             path = root / STATE_DIR / sub
             if not os.path.lexists(path):
-                path.mkdir()          # no parents: .sheath was just proven a real directory
+                path.mkdir(exist_ok=True)   # no parents: .sheath was just proven a real directory
     verify_layout(root)
 
 
@@ -233,9 +235,9 @@ def scratch_dir(root: Path | str) -> Path:
     return _state_subdir(root, "tmp")
 
 
-def containers_dir(root: Path | str) -> Path:
-    """Records of the containers that may be running (``root_lock``). Created on demand."""
-    return _state_subdir(root, "containers")
+def locks_dir(root: Path | str) -> Path:
+    """The locks and container records of ``root_lock``. Created on demand."""
+    return _state_subdir(root, "locks")
 
 
 def new_run_dir(root: Path | str) -> Path:

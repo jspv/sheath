@@ -104,6 +104,30 @@ def test_a_dead_process_holds_nothing(root):
     assert _free(root, alone=True)
 
 
+def test_a_forked_child_does_not_drop_the_lock(root):
+    """It has the same open file, and unlocking that would unlock it for the parent."""
+    lock = RootLock(root)
+    lock.hold(alone=True, wait_s=0)
+    for way in ("release", "exit", "hold"):
+        child = os.fork()
+        if child == 0:
+            try:
+                if way == "hold":
+                    try:
+                        lock.hold(alone=False, wait_s=0)
+                    except WorkspaceBusyError:
+                        os._exit(0)
+                    os._exit(1)
+                lock.release() if way == "release" else lock._finalizer()
+                os._exit(0)
+            finally:
+                os._exit(2)
+        assert os.waitpid(child, 0)[1] == 0, way
+        assert not _free(root, alone=False), way
+    lock.release()
+    assert _free(root, alone=True)
+
+
 def test_a_dropped_lock_is_released(root):
     lock = RootLock(root)
     lock.hold(alone=True, wait_s=0)
@@ -122,14 +146,14 @@ def test_a_filesystem_without_locks(root, monkeypatch):
 
 
 def test_a_link_in_place_of_the_lock_is_refused(root, tmp_path):
-    (root / ".sheath/scripts.lock").symlink_to(tmp_path / "elsewhere")
+    (root / ".sheath/locks/scripts.lock").symlink_to(tmp_path / "elsewhere")
     with pytest.raises(OSError):
         RootLock(root).hold(alone=False, wait_s=0)
     assert not (tmp_path / "elsewhere").exists()
 
 
 def test_a_lock_file_replaced_meanwhile_does_not_count(root, monkeypatch):
-    path, real = root / ".sheath/scripts.lock", fcntl.flock
+    path, real = root / ".sheath/locks/scripts.lock", fcntl.flock
 
     def flock(fd, op):
         monkeypatch.setattr(root_lock.fcntl, "flock", real)
@@ -186,8 +210,7 @@ def _confined(box, write_to=()):
 
 
 def _records(root):
-    folder = root / ".sheath/containers"
-    return sorted(p.name for p in folder.iterdir()) if folder.exists() else []
+    return sorted(p.name for p in (root / ".sheath/locks").iterdir() if p.suffix != ".lock")
 
 
 def test_no_script_can_run_while_the_mounts_are_made(root, runtime):
@@ -311,8 +334,10 @@ def test_a_left_container_that_may_still_run_stops_a_confined_run(root, runtime,
     runtime.rm_ok = False
     name = "sheath-" + "ab" * 8
     root_lock.record_container(root, name, recorded)
-    with pytest.raises(WorkspaceBusyError, match=name):
+    with pytest.raises(WorkspaceBusyError) as e:
         _confined(_box(root))
+    assert f"{recorded!r} container {name}" in str(e.value)
+    assert f"delete .sheath/locks/{name}" in str(e.value)
     assert "create" not in runtime.steps() and _records(root) == [name]
     assert all(c[0] in ("podman", "") for c in runtime.calls)      # never the recorded program
     assert not (root / "agents").exists() and _free(root, alone=True)

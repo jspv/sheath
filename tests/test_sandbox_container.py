@@ -126,6 +126,15 @@ def test_run_argv_with_an_empty_write_scope_is_read_only(tmp_path):
         f"{tmp_path / '.sheath/runs/tok'}:/sheath-run:rw"]
 
 
+@pytest.mark.parametrize("writable", [None, ("agents/a",)])
+def test_run_argv_hides_the_locks(tmp_path, writable):
+    cfg = SandboxConfig(backend="container")
+    mounts = _mounts(_sandbox(tmp_path, cfg)._build_run_argv(
+        _ctx(tmp_path, cfg, writable=writable), "img:abc", layer=None))
+    mask = f"{tmp_path / '.sheath/empty'}:/workspace/.sheath/locks:ro"
+    assert mounts.index(mask) > mounts.index(f"{tmp_path / '.sheath'}:/workspace/.sheath:ro")
+
+
 def test_run_argv_without_a_write_scope_is_unchanged(tmp_path):
     cfg = SandboxConfig(backend="container")
     argv = _sandbox(tmp_path, cfg)._build_run_argv(_ctx(tmp_path, cfg), "img:abc", layer=None)
@@ -133,6 +142,7 @@ def test_run_argv_without_a_write_scope_is_unchanged(tmp_path):
     assert _mounts(argv) == [
         f"{root}:/workspace:rw", f"{_RUNTIME_DIR}:/runtime:ro",
         *(f"{root / n}:/workspace/{n}:ro" for n in ("handles", "inputs", ".scripts", ".sheath")),
+        f"{root / '.sheath/empty'}:/workspace/.sheath/locks:ro",
         f"{root / '.sheath/runs/tok'}:/sheath-run:rw"]
     assert "HOME=/workspace" in argv
 
