@@ -92,6 +92,20 @@ conversation and ignore the fresh (unconnected) object, which is just garbage-co
 Sharing one connected instance across threads would let the first thread to finish close
 the server out from under the others — so per-request construction is the correct seam.
 
+## Approving a tool call
+
+A tool with `approval_mode="always_require"` waits for the user, and the reply is a `resume` entry.
+This example has no such tool. In your own app:
+
+- **Newer CopilotKit (tested with 1.93.2):** `useInterrupt` from `@copilotkit/react-core/v2` shows
+  the request; call `resolve({ approved: true })` or `resolve({ approved: false })`.
+- **CopilotKit 1.60:** `useInterrupt` does not show these requests. Read
+  `agent.pendingInterrupts` from `useAgent()` (same package) and answer all of them at once:
+  `agent.runAgent({ resume: [{ interruptId, status: "resolved", payload: { approved: true } }] })`.
+
+A `useHumanInTheLoop` tool named `confirm_changes` does not work: the client refuses to send its
+result while an approval is pending.
+
 ## Files
 
 ```
@@ -116,10 +130,10 @@ fix ships in `app/providers.tsx`: a one-time `window.fetch = window.fetch.bind(w
 runs before CopilotKit mounts. If you remove that shim, use Chrome.
 
 **`INCOMPLETE_STREAM` / "terminated" / `No tool output found for function call …` on a turn
-that follows a tool call.** Cause: CopilotKit replays the conversation each turn but emits each
-backend tool *result* message **before** the assistant message that declared the calls, while
-the OpenAI API requires the assistant `tool_calls` message first, then its results — so a
-`function_call` looks like it has no output and the request 400s. The sheath fixes this in
+that follows a tool call.** Cause: CopilotKit replays the conversation each turn, and some versions
+put a tool *result* message out of place (1.60 puts an approved call's result after the reply that
+follows it), while the OpenAI API requires the assistant `tool_calls` message first, then its
+results — so a `function_call` looks like it has no output and the request 400s. The sheath fixes this in
 core: `agui_stream` reorders the replayed messages (`sheath.agui.repair_tool_message_order`)
 before running the agent, so **no action is needed** here. (If you build your own AG-UI backend
 without going through `agui_stream`, you must reorder the messages yourself.)
@@ -132,9 +146,8 @@ the session root in a temp dir (`server.py` sets `SheathConfig(root_dir=…)`), 
 writes never trigger a reload. More generally, for continuous threads, avoid losing the live
 conversation mid-thread (don't hot-reload; leave `idle_ttl_s` unset or generous).
 
-> **Versions:** `package.json` pins a known-good snapshot — `@copilotkit/* ^1.60` with
-> `@ag-ui/client 0.0.56` (the exact version `@copilotkit/runtime@1.60` depends on; keep
-> these aligned, or a build-time `HttpAgent`-type mismatch can appear). CopilotKit and AG-UI
-> move quickly; if `npm install` resolves something incompatible, check the
-> [CopilotKit AG-UI docs](https://docs.copilotkit.ai/) for wiring changes and re-align the
-> `@ag-ui/client` version with whatever `@copilotkit/runtime` pulls in.
+> **Versions:** `package-lock.json` holds a known-good set: CopilotKit 1.60.0 with
+> `@ag-ui/client` 0.0.56. `tests/integration/copilotkit/run.sh` drives this example with that set
+> (`locked`) or with the newest releases (`latest`; 1.93.2 with 1.0.9 passed on 2026-12-28).
+> CopilotKit and AG-UI move quickly; if a newer version fails, check the
+> [CopilotKit docs](https://docs.copilotkit.ai/) for wiring changes.

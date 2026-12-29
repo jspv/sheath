@@ -19,12 +19,16 @@ import { NextRequest } from "next/server";
 
 const serviceAdapter = new ExperimentalEmptyAdapter();
 
+const agent = new HttpAgent({
+  url: process.env.SHEATH_AGENT_URL ?? "http://localhost:8000/agent",
+});
+
 const runtime = new CopilotRuntime({
   agents: {
-    // This key must match the `agent` prop on <CopilotKit> in app/layout.tsx.
-    sheath: new HttpAgent({
-      url: process.env.SHEATH_AGENT_URL ?? "http://localhost:8000/agent",
-    }),
+    // This key must match the `agent` prop on <CopilotKit> in app/providers.tsx.
+    // The cast: @copilotkit/runtime can bring its own copy of @ag-ui/client, and TypeScript
+    // refuses an HttpAgent from another copy although it works.
+    sheath: agent as never,
   },
 });
 

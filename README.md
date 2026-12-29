@@ -940,6 +940,13 @@ With every extra installed, a few tests still skip: the three `search` tests tha
 
 CI (`.github/workflows/tests.yml`) runs lint and the suite, split into four parallel parts, on every push and pull request, and publishing requires it. The container-tier tests run there when a runtime is usable (ubuntu-latest has one) and build the sandbox image; they skip only when none is.
 
+**The CopilotKit example** has an end-to-end test that drives its built frontend with CopilotKit's own client and a scripted model. It needs Node and npm and installs packages from the public registry, but costs nothing. Run it with the versions in the example's `package-lock.json` and with the newest ones:
+
+```bash
+bash tests/integration/copilotkit/run.sh locked
+bash tests/integration/copilotkit/run.sh latest
+```
+
 Testing is a first-class principle: **tests are written before implementation for every unit** (TDD). The fast suite runs deterministically against a stub chat client (no API cost); live tests are opt-in and gated by environment variables. `safe_path` and the spill logic are held to the highest bar.
 
 **Live tests** run against real services and are skipped unless you opt in:
