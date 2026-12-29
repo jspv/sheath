@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Mapping
 
 from agent_framework import ChatMiddleware
 
+from .agui import AguiWrapper
 from .config import SheathConfig
 from .lock import SheathDriftWarning
 from .publish import OnPublish
@@ -157,6 +158,7 @@ class Conversation:
         self.redact: Callable[[str], str] | None = None
         self._tool_choices = _ToolChoices()
         self._tool_choices.watch(agent)
+        self._agui = AguiWrapper(agent)     # keeps the pending AG-UI approvals between turns
 
     @classmethod
     async def acreate(cls, *, id: str, config: SheathConfig, client: Any,
@@ -293,7 +295,7 @@ class Conversation:
                 try:
                     async with aclosing(agui.agui_event_stream(
                             self.agent, self.session.status_bus, input_data,
-                            **agui_kwargs)) as events:
+                            wrapper=self._agui, **agui_kwargs)) as events:
                         async for event in events:
                             yield event
                 finally:

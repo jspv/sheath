@@ -12,9 +12,12 @@ from __future__ import annotations
 import asyncio
 import contextvars
 from contextlib import aclosing
-from typing import Any, AsyncIterator, Callable
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable
 
 from .status import StatusBus, StatusEvent
+
+if TYPE_CHECKING:
+    from agent_framework_ag_ui import AgentFrameworkAgent
 
 
 def status_to_agui(event: StatusEvent) -> Any:
@@ -125,7 +128,28 @@ def _result_id(m: dict[str, Any]) -> str | None:
     return m.get("toolCallId") or m.get("tool_call_id")
 
 
-def repair_tool_message_order(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _resumes(input_data: dict[str, Any]) -> bool:
+    """Whether the request answers interrupts, in either place a client may put the answers."""
+    props = input_data.get("forwardedProps") or input_data.get("forwarded_props")
+    props = props if isinstance(props, dict) else {}
+    command = props.get("command")
+    places = (input_data, props, command if isinstance(command, dict) else {})
+    return any(p.get("resume") is not None for p in places)
+
+
+def _awaiting_ids(messages: list[dict[str, Any]]) -> set[str]:
+    """The calls of the last message that made any, which a resumed run gives their results.
+    Not ``confirm_changes``: that call is for the client only, and never gets one."""
+    for m in reversed(messages):
+        if m.get("role") == "assistant" and _call_ids(m):
+            return {tc["id"] for tc in (m.get("toolCalls") or m.get("tool_calls"))
+                    if tc.get("id")
+                    and (tc.get("function") or {}).get("name") != "confirm_changes"}
+    return set()
+
+
+def repair_tool_message_order(messages: list[dict[str, Any]], *,
+                              resuming: bool = False) -> list[dict[str, Any]]:
     """Reorder replayed AG-UI messages into a provider-valid tool-call/result sequence.
 
     Some AG-UI clients (e.g. CopilotKit) replay each backend tool *result* message *before* the
@@ -136,7 +160,11 @@ def repair_tool_message_order(messages: list[dict[str, Any]]) -> list[dict[str, 
     results (in call order). Tool calls with no matching result are dropped (and an assistant
     message that becomes empty is dropped); orphan tool-result messages are dropped. Non-tool
     messages keep their relative order. Handles both camelCase (AG-UI) and snake_case keys.
+
+    ``resuming`` is for a request that answers tool approvals: the last calls are kept without
+    their results, which the run adds.
     """
+    awaiting = _awaiting_ids(messages) if resuming else set()
     results_by_id: dict[str, list[dict[str, Any]]] = {}
     for m in messages:
         if m.get("role") == "tool" and _result_id(m):
@@ -149,7 +177,7 @@ def repair_tool_message_order(messages: list[dict[str, Any]]) -> list[dict[str, 
             continue                                       # re-emitted right after its assistant call
         if role == "assistant" and _call_ids(m):
             keep = [tc for tc in (m.get("toolCalls") or m.get("tool_calls"))
-                    if tc.get("id") in results_by_id]
+                    if tc.get("id") in results_by_id or tc.get("id") in awaiting]
             if not keep:
                 if not m.get("content"):
                     continue                               # assistant message was only orphan calls
@@ -158,36 +186,76 @@ def repair_tool_message_order(messages: list[dict[str, Any]]) -> list[dict[str, 
             m = {**m, ("toolCalls" if "toolCalls" in m else "tool_calls"): keep}
             out.append(m)
             for tc in keep:
-                out.extend(results_by_id[tc["id"]])        # results immediately after the call
+                out.extend(results_by_id.get(tc["id"], []))  # results immediately after the call
             continue
         out.append(m)
     return out
 
 
-async def agui_event_stream(agent: Any, bus: StatusBus, input_data: dict[str, Any],
+class AguiWrapper:
+    """Keeps one ``AgentFrameworkAgent`` for ``agent`` between requests.
+
+    The pending tool approvals live on that object, so a reply is only known to the one that
+    sent the request. One ``AguiWrapper`` belongs to one conversation.
+    """
+
+    def __init__(self, agent: Any) -> None:
+        self._agent = agent
+        self._options: dict[str, Any] = {}
+        self._kept: Any = None
+
+    def get(self, **agui_kwargs: Any) -> AgentFrameworkAgent:
+        """The ``AgentFrameworkAgent`` for these options: the kept one while they are the same,
+        else a new one that takes over the pending approvals. Raises a clear error if the agui
+        extra is missing."""
+        try:
+            from agent_framework_ag_ui import AgentFrameworkAgent
+        except ImportError as e:
+            raise RuntimeError(
+                "AG-UI support unavailable: install the 'agui' extra (e.g. `uv sync --extra agui`)"
+            ) from e
+
+        if self._kept is None or agui_kwargs != self._options:
+            new = AgentFrameworkAgent(self._agent, **agui_kwargs)
+            # Private to the framework: without it a change of options loses the approvals.
+            if hasattr(self._kept, "_approval_state_store"):
+                new._approval_state_store = self._kept._approval_state_store
+            self._kept, self._options = new, agui_kwargs
+        self._ungroup_approvals()
+        return self._kept
+
+    def _ungroup_approvals(self) -> None:
+        """Let approvals asked for together be answered differently.
+
+        agent-framework-core holds back such a group until it has every answer, but
+        agent-framework-ag-ui 1.9.0 settles a rejection itself and never passes it on: approving
+        one call and rejecting another then ran neither and asked again. The group is not
+        needed here, since the AG-UI side already insists on an answer to every pending approval.
+        """
+        store = getattr(self._kept, "_approval_state_store", None)
+        for state in getattr(store, "_tool_approval_states", {}).values():
+            state.pop("already_approved_approval_request_groups", None)
+
+
+async def agui_event_stream(agent: Any, bus: StatusBus, input_data: dict[str, Any], *,
+                            wrapper: AguiWrapper | None = None,
                             **agui_kwargs: Any) -> AsyncIterator[Any]:
     """Run ``agent`` via ``AgentFrameworkAgent(**agui_kwargs)`` and overlay ``bus``'s status.
 
     ``**agui_kwargs`` (e.g. ``state_schema``, ``predict_state_config``, ``require_confirmation``,
     ``name``, ``description``) pass straight to ``AgentFrameworkAgent``, and ``input_data``
     (messages, ``tools``, ``state``) passes to its ``.run`` -- so frontend tools, shared state
-    and multi-turn all work. Resuming a tool approval does not: the pending approval is kept on
-    the ``AgentFrameworkAgent``, and each request gets a new one (docs/ROADMAP.md). The replayed
-    messages are first run through ``repair_tool_message_order`` so a client that emits tool
-    results before their tool-call message does not 400 the provider. Raises a clear error if the
-    agui extra is missing.
+    and multi-turn all work. To resume a tool approval, pass the same ``wrapper`` on every request
+    of a conversation: it keeps the pending approvals. Without one, each request starts with
+    none. The replayed messages are first run through ``repair_tool_message_order`` so a client
+    that emits tool results before their tool-call message does not 400 the provider. Raises a
+    clear error if the agui extra is missing.
     """
-    try:
-        from agent_framework_ag_ui import AgentFrameworkAgent
-    except ImportError as e:
-        raise RuntimeError(
-            "AG-UI support unavailable: install the 'agui' extra (e.g. `uv sync --extra agui`)"
-        ) from e
-
+    afa = (wrapper or AguiWrapper(agent)).get(**agui_kwargs)
     messages = input_data.get("messages")
     if messages:
-        input_data = {**input_data, "messages": repair_tool_message_order(messages)}
-    afa = AgentFrameworkAgent(agent, **agui_kwargs)
+        input_data = {**input_data, "messages": repair_tool_message_order(
+            messages, resuming=_resumes(input_data))}
     async with aclosing(merge_status(afa.run(input_data), bus, status_to_agui)) as merged:
         async for event in merged:
             yield event

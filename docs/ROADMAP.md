@@ -70,6 +70,10 @@ On each later framework upgrade:
   stream that takes no more hooks (`test_a_stream_that_takes_no_hook_is_passed_on`).
   `_APPROVAL_REJECTION_RESULT_KEY` marks a call the user rejected
   (`test_an_approval_decision_is_recorded`). All are in `tests/test_transcript_runs.py`.
+- Check the private names `AguiWrapper` (`sheath/agui.py`) uses: `_approval_state_store`, its
+  `_tool_approval_states`, and the `already_approved_approval_request_groups` key. The tests are in
+  `tests/test_agui_approvals.py`. See whether `test_two_approvals_at_once` passes without
+  `_ungroup_approvals`, which works around a framework bug.
 
 ### Sub-agents, runtime spawn and messaging (0.4.0, 0.4.1)
 Designs in `docs/superpowers/specs/2026-11-04-subagents-design.md` and
@@ -150,12 +154,6 @@ Cross-session memory. Core 1.26 deprecated `MemoryContextProvider`, `MemoryStore
 session-scoped by default, does not extract memories automatically and keeps no transcript
 history. Target that API, not the deprecated one. Memory text the model wrote is untrusted
 under the threat model, and a store must live under `safe_path`.
-
-### AG-UI tool approvals
-A tool with `approval_mode="always_require"` asks for approval through `Sheath.agui_stream`, but
-the user's reply fails with "No pending approval interrupt found". `sheath/agui.py` builds a new
-`AgentFrameworkAgent` for each request, and the pending approval is kept in memory on the old one.
-Fix: keep one per conversation, or keep its approval state. Frontend tools are not affected.
 
 ### Graded evals
 The evals grade nothing, and `sheath test` checks an answer's text. Grade answers on real
