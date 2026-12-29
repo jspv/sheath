@@ -16,7 +16,7 @@ Next.js runtime route               app/api/copilotkit/route.ts
   │  AG-UI RunAgentInput over HTTP/SSE   (HttpAgent → the Python backend)
   ▼
 FastAPI  POST /agent                backend/server.py
-  │  sheath.agui_stream(input_data, tools=[sales_mcp])
+  │  sheath.agui_stream(input_data, tools=[sales_mcp, save_note])
   ▼
 sheath agent  ──(stdio MCP)──▶     backend/mcp_server.py   (sales_rows tool)
   │
@@ -94,29 +94,38 @@ the server out from under the others — so per-request construction is the corr
 
 ## Approving a tool call
 
-A tool with `approval_mode="always_require"` waits for the user, and the reply is a `resume` entry.
-This example has no such tool. In your own app:
+A tool with `approval_mode="always_require"` waits for the user. The example has one,
+`save_note(text)`: ask *“Save a note: check the invalid EU rows.”* and the page shows the tool and its
+arguments with Approve and Reject buttons. An approved note is appended to `notes.txt` in the
+example's session folder (`sheath-copilotkit-sessions` in the system's temp directory).
 
-- **Newer CopilotKit (tested with 1.93.2):** `useInterrupt` from `@copilotkit/react-core/v2` shows
-  the request; call `resolve({ approved: true })` or `resolve({ approved: false })`.
-- **CopilotKit 1.60:** `useInterrupt` does not show these requests. Read
-  `agent.pendingInterrupts` from `useAgent()` (same package) and answer all of them at once:
-  `agent.runAgent({ resume: [{ interruptId, status: "resolved", payload: { approved: true } }] })`.
+The prompt is `app/approvals.tsx`. It reads `agent.pendingInterrupts` from `useAgent()`
+(`@copilotkit/react-core/v2`) and answers with `agent.runAgent({ resume: [{ interruptId, status:
+"resolved", payload: { approved: true } }] })`. When several calls wait, one request has to answer
+all of them, so nothing is sent until each has an answer.
 
-A `useHumanInTheLoop` tool named `confirm_changes` does not work: the client refuses to send its
-result while an approval is pending.
+It does not use CopilotKit's own hooks:
+
+- `useInterrupt` does not show these requests in CopilotKit 1.60. It does in newer versions (tested
+  with 1.93.2): call `resolve({ approved: true })` or `resolve({ approved: false })`.
+- A `useHumanInTheLoop` tool named `confirm_changes` does not work in either: the client refuses to
+  send its result while an approval is pending.
+
+**Closing the page does not stop a run.** CopilotKit's runtime keeps it going, sheath never sees the
+disconnect, and that thread can't be used until the run ends. The chat's Stop button does stop it.
 
 ## Files
 
 ```
 backend/
-  server.py       FastAPI AG-UI endpoint → sheath.agui_stream (attaches the MCP per request)
+  server.py       FastAPI AG-UI endpoint → sheath.agui_stream (attaches the MCP per request), save_note
   mcp_server.py   self-contained stdio MCP server: sales_rows(region) demo tool
 frontend/
   app/api/copilotkit/route.ts   CopilotKit runtime route → AG-UI HttpAgent
   app/providers.tsx             <CopilotKit …> + the Safari fetch-bind shim (see Troubleshooting)
   app/layout.tsx                renders <Providers>
   app/page.tsx                  the page + <CopilotSidebar>
+  app/approvals.tsx             asks before a tool that needs approval runs
   package.json, tsconfig.json, next.config.mjs
 ```
 

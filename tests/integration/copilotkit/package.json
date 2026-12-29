@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "What browser.mjs needs. browser.sh installs it into a temporary folder.",
+  "dependencies": {
+    "playwright": "1.62.0"
+  }
+}

@@ -21,7 +21,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from ag_ui.encoder import EventEncoder
-from agent_framework import MCPStdioTool
+from agent_framework import MCPStdioTool, tool
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 
@@ -47,6 +47,16 @@ def _sales_mcp() -> MCPStdioTool:
     would let the first thread to finish close the server out from under the others.
     """
     return MCPStdioTool(name="sales", command=sys.executable, args=[str(_MCP_SERVER)])
+
+
+@tool(approval_mode="always_require")
+def save_note(text: str) -> str:
+    """Save a short note for the user, who is asked before it is saved."""
+    # The model chooses only the text, never the path.
+    _SESSIONS.mkdir(parents=True, exist_ok=True)
+    with open(_SESSIONS / "notes.txt", "a", encoding="utf-8") as notes:
+        notes.write(text + "\n")
+    return "saved"
 
 
 def create_app(sheath: Sheath, tools: Callable[[], list]) -> FastAPI:
@@ -77,4 +87,4 @@ def create_app(sheath: Sheath, tools: Callable[[], list]) -> FastAPI:
 
 
 # The default OpenAI client is built on the first request, which is when OPENAI_API_KEY is needed.
-app = create_app(Sheath(SheathConfig(root_dir=_SESSIONS)), tools=lambda: [_sales_mcp()])
+app = create_app(Sheath(SheathConfig(root_dir=_SESSIONS)), tools=lambda: [_sales_mcp(), save_note])

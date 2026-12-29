@@ -1,4 +1,4 @@
-"""The CopilotKit example's backend with a scripted model, for ``run.mjs``.
+"""The CopilotKit example's backend with a scripted model, for ``run.mjs`` and ``browser.mjs``.
 
 The last user message decides the answer, so the checks do not depend on each other. Listens on
 127.0.0.1, on the port in ``PORT``. ``GET /ran`` returns the names ``delete_report`` was called
@@ -67,6 +67,9 @@ def _answer(messages: list[Message]) -> tuple[list, float]:
     match word:
         case "delete":
             return [tool_call("delete_report", {"name": rest}, call_id)], 0
+        case "notes":   # one call for each word
+            return [tool_call("save_note", {"text": note}, f"{call_id}_{note}")
+                    for note in rest.split()], 0
         case "title":
             return [tool_call("get_page_title", {"page": "Sales"}, call_id)], 0
         case "count":
@@ -108,7 +111,9 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
         config = SheathConfig(root_dir=Path(root), sandbox=SandboxConfig(backend="local"))
         sheath = Sheath(config, client=ScriptedClient(), bundles=())
-        app = _example_server().create_app(sheath, tools=lambda: [delete_report, count_rows])
+        server = _example_server()
+        app = server.create_app(
+            sheath, tools=lambda: [delete_report, count_rows, server.save_note])
 
         @app.get("/ran")
         def get_ran() -> list[str]:

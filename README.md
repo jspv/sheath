@@ -947,6 +947,13 @@ bash tests/integration/copilotkit/run.sh locked
 bash tests/integration/copilotkit/run.sh latest
 ```
 
+`browser.sh`, beside it, uses the example's page in a headless browser (Playwright's, which it downloads), approval prompt included. Run `live` before a release:
+
+```bash
+bash tests/integration/copilotkit/browser.sh scripted   # a scripted model; add `latest` for the newest versions
+bash tests/integration/copilotkit/browser.sh live       # the real model: costs money, needs OPENAI_API_KEY and a container runtime
+```
+
 Testing is a first-class principle: **tests are written before implementation for every unit** (TDD). The fast suite runs deterministically against a stub chat client (no API cost); live tests are opt-in and gated by environment variables. `safe_path` and the spill logic are held to the highest bar.
 
 **Live tests** run against real services and are skipped unless you opt in:
