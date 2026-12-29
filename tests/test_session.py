@@ -126,8 +126,9 @@ def test_session_selects_container_backend(tmp_path, monkeypatch):
     s_local = Session.create(SheathConfig(root_dir=tmp_path / "a"))
     assert isinstance(s_local.sandbox, LocalSubprocessSandbox)
 
-    # backend="container" -> ContainerSandbox (patch detect_runtime so no podman/docker needed)
+    # backend="container" -> ContainerSandbox (both checks stubbed, so no podman/docker needed)
     import sheath.container_runtime as cr
+    monkeypatch.setattr(cr, "require_usable_runtime", lambda override, **kw: "podman")
     monkeypatch.setattr(cr, "detect_runtime", lambda override, **kw: "podman")
     cfg = SheathConfig(root_dir=tmp_path / "b", sandbox=SandboxConfig(backend="container"))
     s_cont = Session.create(cfg)

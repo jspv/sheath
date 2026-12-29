@@ -293,7 +293,8 @@ def test_live_two_roles_in_parallel(croot):  # noqa: F811
     _parallel_roles(croot)
 
 
-@live("test_subagents.py::test_every_subagent_tool_call_reports_activity")
+@live("test_subagents.py::test_every_subagent_tool_call_reports_activity (in part: a path that "
+      "write_file refuses, not a tool of the role's own that raises)")
 def test_live_role_whose_tool_raises(tmp_path):
     _tool_that_raises(tmp_path / "r")
 
