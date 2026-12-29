@@ -12,8 +12,8 @@
 >   `useAgent`, since `useInterrupt` does not show the requests in CopilotKit 1.60.
 > - **Sub-agents (Task 8):** the real-model runs showed that an agent was never told where its
 >   sub-agents may write. Now it is.
-> - **CI (Task 9):** a fourth job tests the container sandbox with Docker, since the others use
->   Podman.
+> - **CI (Task 9):** two more jobs: the container sandbox with Docker, since the suite's jobs use
+>   Podman, and the example's page in a headless browser with a scripted model.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 

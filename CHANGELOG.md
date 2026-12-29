@@ -43,7 +43,9 @@ When upgrading:
   [Runtime sub-agents and messaging](README.md#runtime-sub-agents-and-messaging-experimental).
 - **Behavior change:** when several sessions share one `root_dir`, a sub-agent's `run_python`
   waits for the other sessions' scripts to end. After `sandbox.timeout_s` plus 30 seconds it gives
-  up with an error that says another session is running there. Conversations each have a workspace
+  up with an error that says another session is running there. The other sessions' scripts wait
+  for the sub-agent's in turn, with the same limit and error: with Podman while its container is
+  set up, with Docker until its script ends. Conversations each have a workspace
   of their own, so this concerns only one-shot runs and `Session`s that you give the same root.
 - **Behavior change:** an agent is now told where each of its sub-agents may write, and to give
   them full paths from the workspace root.

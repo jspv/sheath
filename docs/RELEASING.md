@@ -12,18 +12,20 @@ stands in for the real one.
 
 | Job | What it tests |
 |---|---|
-| `test` | Lint and the whole suite on Python 3.12 and 3.13, with the versions in `uv.lock`; the container sandbox with Podman |
+| `test` | Lint, and the suite without its live tests (real Docling is one of them), on Python 3.12 and 3.13, with the versions in `uv.lock`; the container sandbox with Podman |
 | `copilotkit` | The CopilotKit example, built and driven by CopilotKit's own client: streaming, a second turn, a frontend tool, approvals, status, a dropped request. With the locked versions and the newest |
+| `browser` | The example's page in a headless browser: approving and rejecting, two calls at once, hidden characters in the prompt. With the locked versions and the newest |
 | `mcp` | The official MCP test server, over stdio and HTTP |
-| `newest` | The whole suite with the newest packages `pyproject.toml` allows, on Python 3.13 |
+| `newest` | The same suite with the newest packages `pyproject.toml` allows, on Python 3.13 |
 | `docker` | The container sandbox with Docker |
 
-`copilotkit (latest)` and `newest` install what was published that day, so they can fail without a
+The `latest` runs of `copilotkit` and `browser`, and `newest`, install what was published that day, so they can fail without a
 change in sheath. Find out why before releasing: new users get those versions.
 
 ## What to run by hand
 
-CI can't cover a real model, a real browser, document parsing, or a Mac. Run these on the commit
+CI doesn't cover the real model (in the browser or without it), document parsing with Docling, or
+a Mac. Run these on the commit
 to be released, from the repository, with `OPENAI_API_KEY` and `TAVILY_API_KEY` in `.env` and a
 container runtime running.
 

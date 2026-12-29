@@ -955,7 +955,7 @@ uv run ruff check .
 
 With every extra installed, a few tests still skip: the three `search` tests that exercise ripgrep skip when `rg` is not on `PATH`, and the container-tier tests skip when no container runtime is usable. Without the `agui` extra the AG-UI tests skip too.
 
-CI (`.github/workflows/tests.yml`) runs lint and the suite, split into four parallel parts, on every push and pull request. It also runs the three checks below that need no API key (the newest packages, the MCP test server, `run.sh`) and the container-tier tests with Docker; the suite's own jobs run those with Podman. Publishing requires all of it. [`docs/RELEASING.md`](docs/RELEASING.md) lists what CI can't cover and has to be run by hand before a release.
+CI (`.github/workflows/tests.yml`) runs lint and the suite, split into four parallel parts, on every push and pull request. It also runs the checks below that need no API key (the newest packages, the MCP test server, `run.sh` and `browser.sh scripted`) and the container-tier tests with Docker; the suite's own jobs run those with Podman. Publishing requires all of it. [`docs/RELEASING.md`](docs/RELEASING.md) lists what CI can't cover and has to be run by hand before a release.
 
 **The newest packages.** `uv.lock` pins what the suite runs with, but a new install gets the newest versions that `pyproject.toml` allows. This runs the suite with those, in a temporary environment; it needs the network to install them, and takes `SHEATH_TEST_PART` and pytest arguments:
 

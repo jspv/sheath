@@ -11,7 +11,7 @@ Last reviewed: 2026-12-29 (against agent-framework-core 1.29.0).
 ### Core integrations, tested before every release (unreleased)
 Design: [`2026-12-28-core-integrations-design.md`](superpowers/specs/2026-12-28-core-integrations-design.md).
 Plan: [`2026-12-28-core-integrations.md`](superpowers/plans/2026-12-28-core-integrations.md).
-AG-UI tool approvals resume. The CopilotKit example, the official MCP test server, the newest
+AG-UI tool approvals resume. The CopilotKit example (in a browser too), the official MCP test server, the newest
 allowed packages and the Docker sandbox are tested in CI, and publishing waits for them;
 [`RELEASING.md`](RELEASING.md) lists what is run by hand. In the container sandbox, `run_python`
 keeps to a sub-agent's folder and grants. The Parquet reader refuses a workspace through which a
@@ -136,8 +136,8 @@ folder and grants in the container sandbox, the agent above is told where each o
 five checks with a real model passed (parallel work, a failing tool, a time limit,
 `continue_task`, a role with its own MCP server). What remains, because changing it later would
 break users:
-- `can_spawn=True` without a `SpawnPolicy` is silently ignored, while `message_to` without one is
-  an error.
+- In the Python API, `can_spawn=True` without a `SpawnPolicy` is silently ignored, while
+  `message_to` without one is an error. (A profile reports it.)
 - There is no time limit per role, only `subagent_task_timeout_s` for all of them.
 - Some bad values are accepted: an empty `description`, `max_round_trips=2.5`,
   `subagent_task_timeout_s=nan`, `subagent_max_concurrent=1.5`.
