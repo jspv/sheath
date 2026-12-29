@@ -123,8 +123,8 @@ When upgrading:
 - **Fix:** interrupting a run, for example with Ctrl-C, removes its container. Before, the script
   could go on running in it.
 - **Fix:** a script that fails without writing to stderr, as with `sys.exit(1)`, now has an `error`
-  with its exit code. Before, `error` was empty. It also says so if the script's output could not be
-  read in full.
+  with its exit code. Before, `error` was empty. That message also says so if the script's output
+  could not be read in full; the one for a script that crashed or was killed does not.
 - **Behavior change (security):** a workspace that holds a hard link to the Python program itself, or
   to a file of sheath or of a package that reads dataframes (pandas, pyarrow and what they need), is
   refused: a one-shot run, a `Session` or a conversation raises `UnsafeRootError`. A script could
