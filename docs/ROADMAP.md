@@ -82,9 +82,13 @@ On each later framework upgrade:
   `_APPROVAL_REJECTION_RESULT_KEY` marks a call the user rejected
   (`test_an_approval_decision_is_recorded`). All are in `tests/test_transcript_runs.py`.
 - Check the private names `sheath/agui.py` uses: `_approval_state_store` with its
-  `_tool_approval_states` and `lifecycle`, the `already_approved_approval_request_groups` key,
-  `approval_state_thread_id`, `_extract_resume_payload` and `_strict_resume_entries`. The tests are
-  in `tests/test_agui_approvals.py`. See whether `test_two_approvals_at_once` passes without
+  `_tool_approval_states` and `lifecycle` (its records' `already_approved_requests` too), the
+  `already_approved_approval_request_groups` key, `approval_state_thread_id`,
+  `_extract_resume_payload`, `_strict_resume_entries`, the `confirmation_tool_call_id` of an
+  interrupt and the `__ag_ui_` input keys. Look for new ways to approve a call without `resume`:
+  `_reads_as_approval` must match what the framework's `_message_adapters.py` and
+  `_legacy_tool_message_approval_resume` take for an answer. The tests are in
+  `tests/test_agui_approvals.py`. See whether `test_two_approvals_at_once` passes without
   `_ungroup_approvals`, which works around a framework bug.
 
 ### Sub-agents, runtime spawn and messaging (0.4.0, 0.4.1)

@@ -56,10 +56,13 @@ When upgrading:
 ### AG-UI and CopilotKit
 - **Fix:** tool approvals work over AG-UI. For a tool with `approval_mode="always_require"`, the
   user's reply used to fail with "No pending approval interrupt found". Now a `resume` entry
-  approves, rejects or cancels the call, and can change its arguments. A tool result
-  `{"accepted": true}` or `{"accepted": false}` for the call itself works too; one for the
-  `confirm_changes` call does not. Pending approvals are lost when the conversation closes or the
-  program restarts. See [AG-UI and CopilotKit](README.md#ag-ui-and-copilotkit).
+  approves, rejects or cancels the call, and can change its arguments. Only `resume` approves; a
+  tool result does not. A new user message without `resume` cancels what is pending. Pending
+  approvals are lost when the conversation closes or the program restarts. See [AG-UI and CopilotKit](README.md#ag-ui-and-copilotkit).
+- **Fix:** a tool output with a top-level `accepted` key no longer gets lost on the next turn. The
+  model sees it as `{"result": <output>}`.
+- **Behavior change:** a replayed tool result goes to the nearest call before it with its id, and
+  is dropped if there is none. Before, it could go to a later call.
 - **Fix:** the CopilotKit example runs again: its MCP server did not start with MCP SDK 2.x.
 - **New:** the example has a tool that needs approval, and a prompt with Approve and Reject.
 - **Behavior change:** the `agui` extra requires `agent-framework-ag-ui` below 1.10. sheath uses

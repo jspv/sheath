@@ -161,23 +161,48 @@ def test_agui_stream_reuses_workspace_per_thread(tmp_path):
     assert asyncio.run(run())
 
 
-def test_repair_reorders_results_after_their_tool_call():
-    # CopilotKit replays tool RESULTS before the assistant message that declared the calls;
-    # OpenAI requires the reverse. repair_tool_message_order must rebuild a valid order.
+def test_repair_moves_a_late_result_back_to_its_call():
+    # CopilotKit 1.60 puts an approved call's result after the reply that followed it.
     from sheath.agui import repair_tool_message_order
 
     msgs = [
         {"role": "user", "content": "q"},
-        {"role": "tool", "toolCallId": "c1", "content": "r1"},
-        {"role": "tool", "toolCallId": "c2", "content": "r2"},
         {"role": "assistant", "toolCalls": [{"id": "c1"}, {"id": "c2"}], "content": None},
         {"role": "assistant", "content": "the answer"},
+        {"role": "tool", "toolCallId": "c2", "content": "r2"},
+        {"role": "tool", "toolCallId": "c1", "content": "r1"},
         {"role": "user", "content": "q2"},
     ]
     out = repair_tool_message_order(msgs)
     assert [m["role"] for m in out] == ["user", "assistant", "tool", "tool", "assistant", "user"]
     assert out[1].get("toolCalls")                      # tool-call assistant comes first
     assert out[2]["toolCallId"] == "c1" and out[3]["toolCallId"] == "c2"  # then its results, in order
+
+
+def test_repair_never_gives_a_result_to_a_later_call():
+    from sheath.agui import repair_tool_message_order
+
+    msgs = [
+        {"role": "tool", "toolCallId": "c1", "content": "r1"},
+        {"role": "assistant", "toolCalls": [{"id": "c1"}], "content": None},
+        {"role": "assistant", "content": "done"},
+    ]
+    assert repair_tool_message_order(msgs) == [msgs[2]]
+    assert repair_tool_message_order(msgs, awaiting={"c1"}) == msgs[1:]
+
+
+def test_repair_gives_a_result_to_the_nearest_earlier_call_only():
+    from sheath.agui import repair_tool_message_order
+
+    def call(name):
+        return {"role": "assistant", "toolCalls": [{"id": "c1", "function": {"name": name}}]}
+    one, two = ({"role": "tool", "toolCallId": "c1", "content": r} for r in ("r1", "r2"))
+    msgs = [call("a"), one, call("b"), two]
+    assert repair_tool_message_order(msgs) == msgs
+    assert repair_tool_message_order(msgs[:3]) == msgs[:2]
+    assert repair_tool_message_order([call("a"), call("b"), two]) == [call("b"), two]
+    # Only the latest call with an awaited id is the one that waits.
+    assert repair_tool_message_order([call("a"), call("b")], awaiting={"c1"}) == [call("b")]
 
 
 def test_repair_drops_orphan_call_but_keeps_final_answer():

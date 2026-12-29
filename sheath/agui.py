@@ -13,7 +13,7 @@ import asyncio
 import contextvars
 import json
 from contextlib import aclosing
-from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Collection
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Collection, Mapping
 
 from .status import StatusBus, StatusEvent
 
@@ -121,51 +121,63 @@ async def _cancel(task: asyncio.Future[Any] | None) -> None:
         task.exception()                # retrieved, so it is never reported as unhandled
 
 
-def _call_ids(m: dict[str, Any]) -> list[str]:
-    return [tc.get("id") for tc in (m.get("toolCalls") or m.get("tool_calls") or []) if tc.get("id")]
+def _role(m: dict[str, Any]) -> str:
+    return str(m.get("role", "")).lower()       # as the framework reads it
+
+
+def _calls(m: dict[str, Any]) -> dict[str, str]:
+    """The ids of the tool calls in an assistant message, each with the tool's name."""
+    if _role(m) != "assistant":
+        return {}
+    return {tc["id"]: (tc.get("function") or {}).get("name", "")
+            for tc in (m.get("toolCalls") or m.get("tool_calls") or []) if tc.get("id")}
 
 
 def _result_id(m: dict[str, Any]) -> str | None:
-    return m.get("toolCallId") or m.get("tool_call_id")
+    """The id of the call that a tool message is the result of; None for other messages."""
+    return (m.get("tool_call_id") or m.get("toolCallId")) if _role(m) == "tool" else None
 
 
 def repair_tool_message_order(messages: list[dict[str, Any]], *,
                               awaiting: Collection[str] = ()) -> list[dict[str, Any]]:
-    """Reorder replayed AG-UI messages into a provider-valid tool-call/result sequence.
+    """Put replayed AG-UI messages into a provider-valid tool-call/result sequence.
 
-    Some AG-UI clients (e.g. CopilotKit) replay each backend tool *result* message *before* the
-    assistant message that declared the calls. The OpenAI Responses/Chat APIs require the
-    assistant ``tool_calls`` message first, immediately followed by its ``tool`` results -- the
-    inverted order makes a ``function_call`` look like it has "no tool output" and the request
-    400s. This rebuilds a valid ordering: each assistant tool-call message is emitted, then its
-    results (in call order). Tool calls with no matching result are dropped (and an assistant
-    message that becomes empty is dropped); orphan tool-result messages are dropped. Non-tool
-    messages keep their relative order. Handles both camelCase (AG-UI) and snake_case keys.
+    Some AG-UI clients (e.g. CopilotKit 1.60) replay the result of an approved call after the
+    reply that followed it. Providers want each ``tool_calls`` message followed at once by its
+    results. A result goes to one call only: the nearest one before it with its id, and never
+    one that comes after it, which would make an earlier call's output pass for the result of a
+    later call. Tool calls with no result are dropped (and an assistant message that becomes
+    empty is dropped); results with no call before them are dropped. Non-tool messages keep
+    their relative order. Handles both camelCase (AG-UI) and snake_case keys.
 
-    ``awaiting`` are the ids of calls to keep without a result, because this run adds it.
+    ``awaiting`` are the ids of calls to keep without a result, because this run adds it. Where
+    an id was used more than once, that is the latest call with it.
     """
-    results_by_id: dict[str, list[dict[str, Any]]] = {}
-    for m in messages:
-        if m.get("role") == "tool" and _result_id(m):
-            results_by_id.setdefault(_result_id(m), []).append(m)  # type: ignore[arg-type]
+    results: list[dict[str, list[dict[str, Any]]]] = []    # for each message, by call id
+    latest: dict[str, int] = {}                            # call id -> index of its message
+    for i, m in enumerate(messages):
+        results.append({call_id: [] for call_id in _calls(m)})
+        latest.update(dict.fromkeys(results[i], i))
+        call_id = _result_id(m)
+        if call_id in latest:
+            results[latest[call_id]][call_id].append(m)
 
     out: list[dict[str, Any]] = []
-    for m in messages:
-        role = m.get("role")
-        if role == "tool":
-            continue                                       # re-emitted right after its assistant call
-        if role == "assistant" and _call_ids(m):
-            keep = [tc for tc in (m.get("toolCalls") or m.get("tool_calls"))
-                    if tc.get("id") in results_by_id or tc.get("id") in awaiting]
+    for i, m in enumerate(messages):
+        if _role(m) == "tool":
+            continue                                       # re-emitted right after its call
+        if results[i]:
+            keep = {call_id for call_id, found in results[i].items()
+                    if found or (call_id in awaiting and latest[call_id] == i)}
             if not keep:
                 if not m.get("content"):
                     continue                               # assistant message was only orphan calls
                 out.append({k: v for k, v in m.items() if k not in ("toolCalls", "tool_calls")})
                 continue
-            m = {**m, ("toolCalls" if "toolCalls" in m else "tool_calls"): keep}
-            out.append(m)
-            for tc in keep:
-                out.extend(results_by_id.get(tc["id"], []))  # results immediately after the call
+            key = "toolCalls" if m.get("toolCalls") else "tool_calls"
+            out.append({**m, key: [tc for tc in m[key] if tc.get("id") in keep]})
+            for found in results[i].values():
+                out.extend(found)                          # results immediately after the call
             continue
         out.append(m)
     return out
@@ -182,6 +194,10 @@ class AguiWrapper:
         self._agent = agent
         self._options: dict[str, Any] = {}
         self._kept: Any = None
+        # The framework's own confirm_changes calls for a predicted state change.
+        self.state_confirmations: set[str] = set()
+        # For each thread with a pending approval, the user messages of the request that asked.
+        self.asked_with: dict[str, list[Any]] = {}
 
     def get(self, **agui_kwargs: Any) -> AgentFrameworkAgent:
         """The ``AgentFrameworkAgent`` for these options: the kept one while they are the same,
@@ -222,15 +238,50 @@ def _ungroup_approvals(afa: AgentFrameworkAgent) -> None:
 _CANCELLED = "Error: Tool call invocation was cancelled by user."
 
 
-def _is_approval_reply(m: dict[str, Any]) -> bool:
-    """Whether a tool message is the user's decision (``{"accepted": ...}``), not a result."""
-    content = m.get("content")
-    if isinstance(content, str):
-        try:
-            content = json.loads(content)
-        except ValueError:
-            return False
-    return isinstance(content, dict) and "accepted" in content
+def _resume_entries(input_data: dict[str, Any]) -> dict[str, str] | None:
+    """The status of each entry of the request's ``resume``, by interrupt id; None without one."""
+    from agent_framework_ag_ui._run_common import _extract_resume_payload, _strict_resume_entries
+
+    payload = _extract_resume_payload(input_data)
+    if not payload:
+        return None
+    return {e["interrupt_id"]: e["status"] for e in _strict_resume_entries(payload)[0]}
+
+
+def _gated_calls(afa: AgentFrameworkAgent, input_data: dict[str, Any]) -> tuple[Any, ...]:
+    """The framework's records of the thread's gated calls, oldest first: pending, and settled
+    ones for a while."""
+    from agent_framework_ag_ui._approval_state import approval_state_thread_id
+
+    store = getattr(afa, "_approval_state_store", None)
+    thread_id = _thread_id(input_data)
+    if store is None or not thread_id:
+        return ()
+    return store.lifecycle.occurrences_for_thread(
+        thread_id=approval_state_thread_id(scope=None, thread_id=thread_id))
+
+
+def _pending(afa: AgentFrameworkAgent, input_data: dict[str, Any]) -> dict[str, Any]:
+    """The gated calls that wait for the user, by interrupt id."""
+    return {call.active_interrupt_id: call for call in _gated_calls(afa, input_data)
+            if call.status == "pending" and call.requires_client_resume}
+
+
+def _thread_id(input_data: dict[str, Any]) -> str | None:
+    return input_data.get("thread_id") or input_data.get("threadId")
+
+
+def _user_ids(messages: list[dict[str, Any]]) -> list[Any]:
+    return [m.get("id") for m in messages if _role(m) == "user"]
+
+
+def _ends_with_new_message(messages: list[dict[str, Any]], known: list[Any]) -> bool:
+    """Whether the last message is the user's and not one of ``known`` (``_user_ids`` of an
+    earlier request). Without ids, one more user message than before makes it new."""
+    if not messages or _role(messages[-1]) != "user":
+        return False
+    ids = _user_ids(messages)
+    return ids[-1] not in known if ids[-1] else len(ids) > len(known)
 
 
 def _settle_gated_calls(afa: AgentFrameworkAgent, input_data: dict[str, Any],
@@ -238,39 +289,103 @@ def _settle_gated_calls(afa: AgentFrameworkAgent, input_data: dict[str, Any],
     """``messages`` with the known result of every gated call that already has one, and the ids
     of the calls this run will answer. Any other call without a result must not reach the
     model: a provider refuses the request."""
-    store = getattr(afa, "_approval_state_store", None)
-    thread_id = input_data.get("thread_id") or input_data.get("threadId")
-    if store is None or not thread_id:
-        return messages, set()
-    from agent_framework_ag_ui._approval_state import approval_state_thread_id
-    from agent_framework_ag_ui._run_common import _extract_resume_payload, _strict_resume_entries
+    latest: dict[str, tuple[int, str]] = {}     # call id -> where its latest call is, and its tool
+    for i, m in enumerate(messages):
+        latest.update({call_id: (i, name) for call_id, name in _calls(m).items()})
 
-    entries, _ = _strict_resume_entries(_extract_resume_payload(input_data))
-    status = {e["interrupt_id"]: e["status"] for e in entries}
-    replied = {_result_id(m) for m in messages if m.get("role") == "tool" and _is_approval_reply(m)}
+    status = _resume_entries(input_data) or {}
     known: dict[str, str] = {}                  # call id -> result
     awaiting: set[str] = set()
-    for call in store.lifecycle.occurrences_for_thread(
-            thread_id=approval_state_thread_id(scope=None, thread_id=thread_id)):
+    not_run: set[str] = set()                   # a result the client has for these is not theirs
+    for call in _gated_calls(afa, input_data):
         call_id = call.identity.call_id
         known.pop(call_id, None)                # an id used again: only the latest call counts
-        if call.status == "cancelled" or (
-                call.status == "pending" and status.get(call.active_interrupt_id) == "cancelled"):
+        awaiting.discard(call_id)
+        not_run.discard(call_id)
+        if latest.get(call_id, (0, ""))[1] != call.name:
+            continue                            # the client dropped it: the id is another call's
+        answer = status.get(call.active_interrupt_id) if call.status == "pending" else None
+        if call.status == "pending":
+            not_run.add(call_id)
+        if call.status == "cancelled" or answer == "cancelled":
             known[call_id] = _CANCELLED
-        elif call.status == "pending":
-            if call.active_interrupt_id in status or (not status and call_id in replied):
-                # The ungated calls that came with it run now too.
-                awaiting |= {call_id, *(r["function_call"]["call_id"]
-                                        for r in call.already_approved_requests)}
+            not_run.add(call_id)
+        elif answer:
+            # The ungated calls that came with it run now too.
+            ids = {call_id, *(r["function_call"]["call_id"]
+                              for r in call.already_approved_requests)}
+            awaiting |= ids
+            not_run |= ids
         elif call.outcome is not None and call.outcome.replayable_results:
             known[call_id] = str(call.outcome.replayable_results[0].content.result)
 
-    messages = [m for m in messages if not (
-        m.get("role") == "tool" and _result_id(m) in known and _is_approval_reply(m))]
-    have = {_result_id(m) for m in messages if m.get("role") == "tool"}
-    messages += [{"id": f"settled-{i}", "role": "tool", "toolCallId": i, "content": result}
-                 for i, result in known.items() if i not in have]
-    return messages, awaiting
+    kept: list[dict[str, Any]] = []
+    have: set[str] = set()
+    for i, m in enumerate(messages):
+        call_id = _result_id(m)
+        if call_id in latest and i > latest[call_id][0]:
+            if call_id in not_run or (call_id in known and _reads_as_approval(_output(m))):
+                continue
+            have.add(call_id)
+        kept.append(m)
+    kept += [{"id": f"settled-{i}", "role": "tool", "toolCallId": i, "content": result}
+             for i, result in known.items() if i not in have]
+    return kept, awaiting
+
+
+def _output(m: dict[str, Any]) -> Any:
+    """The output in a tool message, where the framework looks for it."""
+    return m.get("result") if m.get("content") is None else m["content"]
+
+
+def _reads_as_approval(output: Any) -> bool:
+    """Whether the framework could take ``output`` for the user's answer to an approval: an
+    object, or JSON text of one, with the key ``accepted``."""
+    if isinstance(output, str):
+        try:
+            output = json.loads(output)
+        except json.JSONDecodeError:
+            return False
+        except (ValueError, RecursionError):    # too large to read here; perhaps not there
+            return True
+    return isinstance(output, Mapping) and "accepted" in output
+
+
+def _wrap_outputs(messages: list[dict[str, Any]],
+                  state_confirmations: Collection[str]) -> list[dict[str, Any]]:
+    """``messages`` (repaired) with every tool output that reads as an approval put under a key
+    ``result``. The framework takes such a tool message for the user's answer, but a tool, and
+    so the model or a web page, can write one: only ``resume`` may approve. It also drops the
+    output, which leaves the call without a result.
+
+    ``state_confirmations`` are the calls that the framework itself made to confirm a predicted
+    state change. Their results stay as they are: it reads the answer from them.
+    """
+    out = []
+    calls: dict[str, str] = {}                  # of the last message with calls
+    for m in messages:
+        calls = _calls(m) or calls
+        if _role(m) == "tool" and _reads_as_approval(_output(m)) and not (
+                _result_id(m) in state_confirmations
+                and calls.get(_result_id(m)) == "confirm_changes"):
+            output = _output(m)
+            if isinstance(output, str):
+                try:
+                    output = json.loads(output)
+                except (ValueError, RecursionError):
+                    pass                        # stays text
+            m = {**{k: v for k, v in m.items() if k != "result"},
+                 "content": json.dumps({"result": output})}
+        out.append(m)
+    return out
+
+
+def _state_confirmation(event: Any) -> list[str]:
+    """The ids of the framework's own ``confirm_changes`` calls that a finished run asks for.
+    Read from its interrupts, which neither the model nor a tool can write."""
+    interrupts = getattr(getattr(event, "outcome", None), "interrupts", None) or []
+    data = [(i.metadata or {}).get("agent_framework") or {} for i in interrupts]
+    return [d["confirmation_tool_call_id"] for d in data if d.get("confirmation_tool_call_id")]
 
 
 async def agui_event_stream(agent: Any, bus: StatusBus, input_data: dict[str, Any], *,
@@ -283,17 +398,47 @@ async def agui_event_stream(agent: Any, bus: StatusBus, input_data: dict[str, An
     (messages, ``tools``, ``state``) passes to its ``.run`` -- so frontend tools, shared state
     and multi-turn all work. To resume a tool approval, pass the same ``wrapper`` on every request
     of a conversation: it keeps the pending approvals. Without one, each request starts with
-    none. The replayed messages are first run through ``repair_tool_message_order`` so a client
-    that emits tool results before their tool-call message does not 400 the provider. Raises a
-    clear error if the agui extra is missing.
+    none. Only a ``resume`` entry approves a call. A request without one that ends with a new user
+    message cancels what is pending and goes on. The replayed messages are first run through
+    ``repair_tool_message_order`` so a client that puts tool results out of place does not 400 the
+    provider. Raises a clear error if the agui extra is missing.
     """
-    afa = (wrapper or AguiWrapper(agent)).get(**agui_kwargs)
+    wrapper = wrapper or AguiWrapper(agent)
+    afa = wrapper.get(**agui_kwargs)
     _ungroup_approvals(afa)
-    messages = input_data.get("messages")
+    # The framework's endpoint sets these keys itself. From a client they would bring in stored
+    # messages, and hide approvals, behind the checks below.
+    input_data = {k: v for k, v in input_data.items() if not str(k).startswith("__ag_ui_")}
+    messages = input_data.get("messages") or []
+    thread_id = _thread_id(input_data)
+    pending = _pending(afa, input_data)
+    if pending and _resume_entries(input_data) is None and _ends_with_new_message(
+            messages, wrapper.asked_with.get(thread_id, [])):
+        cancel = [{"interruptId": i, "status": "cancelled"} for i in sorted(pending)]
+        # A run of its own, since the framework ends a run that only cancels. The client asked
+        # for one run, so it sees the events of the second one only.
+        events = [e async for e in afa.run({**input_data, "messages": [], "resume": cancel})]
+        if any(e.type == "RUN_ERROR" for e in events):
+            for event in events:
+                yield event
+            return
+        for call in pending.values():
+            # The framework raises on a late answer to a cancelled call that still lists these.
+            call.already_approved_requests = ()
+        pending = {}
     if messages:
-        messages, awaiting = _settle_gated_calls(afa, input_data, messages)
+        repaired, awaiting = _settle_gated_calls(afa, input_data, messages)
+        repaired = repair_tool_message_order(repaired, awaiting=awaiting)
         input_data = {**input_data,
-                      "messages": repair_tool_message_order(messages, awaiting=awaiting)}
-    async with aclosing(merge_status(afa.run(input_data), bus, status_to_agui)) as merged:
-        async for event in merged:
-            yield event
+                      "messages": _wrap_outputs(repaired, wrapper.state_confirmations)}
+    try:
+        async with aclosing(merge_status(afa.run(input_data), bus, status_to_agui)) as merged:
+            async for event in merged:
+                wrapper.state_confirmations.update(_state_confirmation(event))
+                yield event
+    finally:
+        now = _pending(afa, input_data)
+        if now.keys() - pending.keys():
+            wrapper.asked_with[thread_id] = _user_ids(messages)
+        elif not now:
+            wrapper.asked_with.pop(thread_id, None)

@@ -37,10 +37,10 @@ function expect(what, got, wanted) {
 
 // One chat thread. `events` holds what the last request streamed.
 class Chat {
-  constructor() {
+  constructor(threadId = crypto.randomUUID(), messages = []) {
     this.agent = core.getAgent("sheath").clone();
-    this.agent.threadId = crypto.randomUUID();
-    this.agent.setMessages([]);
+    this.agent.threadId = threadId;
+    this.agent.setMessages(messages);
     this.events = [];
     this.agent.subscribe({ onEvent: ({ event }) => void this.events.push(event) });
   }
@@ -130,6 +130,21 @@ const checks = {
       throw new Error(`reply to reject: got ${JSON.stringify(rejected.reply)}`);
     }
     expect("deleted at the end", await ran(), [...before, "approved", "hook"]);
+  },
+
+  // The client itself refuses to send a message while it lists a pending approval. A page that was
+  // loaded again no longer lists it, and must not be locked out of its thread.
+  async "a new message instead of an answer"() {
+    const before = await ran();
+    const first = new Chat();
+    await first.say("delete unanswered");
+    expect("pending approvals", first.agent.pendingInterrupts.length, 1);
+    const reloaded = new Chat(first.agent.threadId, first.agent.messages);
+    await reloaded.say("hello");
+    expect("reply", reloaded.reply, "one two three");
+    await reloaded.say("hello"); // replays the cancelled call
+    expect("second reply", reloaded.reply, "one two three");
+    expect("deleted", await ran(), before);
   },
 
   async "status events"() {
