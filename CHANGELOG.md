@@ -43,8 +43,8 @@ When upgrading:
   [Runtime sub-agents and messaging](README.md#runtime-sub-agents-and-messaging-experimental).
 - **Behavior change:** when several sessions share one `root_dir`, a sub-agent's `run_python`
   waits for the other sessions' scripts to end. After `sandbox.timeout_s` plus 30 seconds it gives
-  up with an error that says another session is running there. The other sessions' scripts wait
-  for the sub-agent's in turn, with the same limit and error: with Podman while its container is
+  up with an error that says another session is running there. The other sessions' scripts that
+  start after it wait in turn, with the same limit and error: with Podman until its container is
   set up, with Docker until its script ends. Conversations each have a workspace
   of their own, so this concerns only one-shot runs and `Session`s that you give the same root.
 - **Behavior change:** an agent is now told where each of its sub-agents may write, and to give
@@ -82,7 +82,10 @@ When upgrading:
   those packages through hard links. The session still works, but dataframes from its scripts are
   not kept, and a log warning says why. The usual cause is a virtual environment that `uv` made
   inside the workspace. Use another `root_dir`, or install that environment again with
-  `UV_LINK_MODE=copy` and `--reinstall`, and restart the program.
+  `UV_LINK_MODE=copy` and `--reinstall`, and restart the program. A workspace so large that the
+  search takes over 10 s is refused too, until the program ends.
+- **Fix:** two sessions that open the same new `root_dir` at the same time no longer fail, and
+  one that can't open does not remove a root that another session uses.
 
 ## 0.6.0 — 2026-12-28
 

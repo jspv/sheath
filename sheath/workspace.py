@@ -112,14 +112,12 @@ def ensure_layout(root: Path | str) -> None:
     root where one exists as anything else."""
     root = Path(root)
     for name in PROTECTED_DIRS:
-        path = root / name
-        if not os.path.lexists(path):
-            path.mkdir()
+        with suppress(FileExistsError):   # also when another session makes it just now
+            (root / name).mkdir()
     if _is_real_dir(root / STATE_DIR):
         for sub in _STATE_SUBDIRS:
-            path = root / STATE_DIR / sub
-            if not os.path.lexists(path):
-                path.mkdir(exist_ok=True)   # no parents: .sheath was just proven a real directory
+            with suppress(FileExistsError):
+                (root / STATE_DIR / sub).mkdir()   # no parents: .sheath is a real directory
     verify_layout(root)
 
 

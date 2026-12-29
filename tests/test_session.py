@@ -1,4 +1,8 @@
 import asyncio
+import threading
+from pathlib import Path
+
+import pytest
 
 from sheath.config import SheathConfig
 from sheath.session import Session
@@ -220,3 +224,64 @@ def test_artifacts_exclude_internal_trees_and_links(tmp_path):
     (s.root / "outputs" / "a.csv").write_text("1\n")
     (s.root / "link.txt").symlink_to(s.root / "outputs" / "a.csv")
     assert s.artifacts == ["outputs/a.csv"]
+
+
+def test_sessions_that_open_a_new_root_at_once_share_it(tmp_path):
+    """One makes the root, and only that one may remove it."""
+    for i in range(20):
+        config = SheathConfig(root_dir=tmp_path / f"r{i}", transcript="off")
+        start, opened = threading.Barrier(4, timeout=10), []
+
+        def create():
+            start.wait()
+            opened.append(Session.create(config))
+
+        threads = [threading.Thread(target=create) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert len(opened) == 4
+        assert sorted(s.root_pre_existing for s in opened) == [False, True, True, True]
+
+
+@pytest.mark.parametrize("written", [True, False])
+@pytest.mark.parametrize("ahead", [True, False])
+def test_a_session_that_cannot_open_keeps_a_root_another_uses(tmp_path, monkeypatch, ahead,
+                                                              written):
+    """``ahead``: the one that fails made the root, and the other joined it since."""
+    from sheath import session as module
+
+    config, others = SheathConfig(root_dir=tmp_path / "r"), []
+    build = module._build_sandbox
+
+    def other():
+        monkeypatch.setattr(module, "_build_sandbox", build)
+        others.append(Session.create(config))
+        if written:
+            others[0].store.put({"a": 1}, source="test")
+
+    def fail(*args):
+        if ahead:
+            other()
+        raise RuntimeError("no container runtime")
+
+    if not ahead:                                 # just after the look, before the making
+        real = Path.mkdir
+
+        def mkdir(self, *args, **kwargs):
+            if self == config.root_dir.resolve() and not others:
+                monkeypatch.setattr(Path, "mkdir", real)
+                other()
+                monkeypatch.setattr(module, "_build_sandbox", fail)
+            return real(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "mkdir", mkdir)
+    monkeypatch.setattr(module, "_build_sandbox", fail)
+    with pytest.raises(RuntimeError, match="no container runtime"):
+        Session.create(config)
+    [session] = others
+    assert session.root_pre_existing is ahead
+    if written:
+        assert session.store.get("h1") == {"a": 1}
+    assert session.sandbox.run_code("emit(1)").result == 1

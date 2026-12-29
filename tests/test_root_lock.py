@@ -79,14 +79,73 @@ def test_sharing_never_lets_in_one_that_waits_to_be_alone(root):
         b.release()
 
 
-def test_the_wait_has_a_limit(root):
+@pytest.mark.parametrize("first, second", [(False, True), (True, False), (True, True)])
+def test_the_wait_has_a_limit(root, first, second):
     a = RootLock(root)
-    a.hold(alone=False, wait_s=0)
+    a.hold(alone=first, wait_s=0)
     start = time.monotonic()
     with pytest.raises(WorkspaceBusyError, match="another session"):
-        RootLock(root).hold(alone=True, wait_s=0.2)
+        RootLock(root).hold(alone=second, wait_s=0.2)
     assert 0.2 <= time.monotonic() - start < 2
     a.release()
+    assert _free(root, alone=True)                       # the one that gave up left nothing
+
+
+def test_one_that_waits_to_be_alone_goes_before_later_ones(root):
+    a, b, order = RootLock(root), RootLock(root), []
+    a.hold(alone=False, wait_s=0)
+
+    def alone():
+        b.hold(alone=True, wait_s=10)
+        order.append("alone")
+        b.release()
+
+    def shared():
+        c = RootLock(root)
+        c.hold(alone=False, wait_s=10)
+        order.append("shared")
+        c.release()
+
+    threads = [threading.Thread(target=alone)]
+    threads[0].start()
+    time.sleep(0.2)                                      # it waits now
+    threads += [threading.Thread(target=shared) for _ in range(3)]
+    for t in threads[1:]:
+        t.start()
+    time.sleep(0.2)
+    before = list(order)
+    a.release()
+    for t in threads:
+        t.join()
+    assert before == [] and order == ["alone", "shared", "shared", "shared"]
+
+
+def test_overlapping_scripts_do_not_starve_a_confined_run(root):
+    """Two sessions whose scripts always overlap: there is never a moment without one."""
+    done = threading.Event()
+
+    def scripts(delay):
+        time.sleep(delay)
+        lock = RootLock(root)
+        while not done.is_set():
+            lock.hold(alone=False, wait_s=10)
+            time.sleep(0.2)
+            lock.release()
+
+    threads = [threading.Thread(target=scripts, args=(d,)) for d in (0, 0.1)]
+    for t in threads:
+        t.start()
+    time.sleep(0.15)
+    try:
+        for _ in range(3):
+            lock = RootLock(root)
+            lock.hold(alone=True, wait_s=5)
+            lock.share()
+            lock.release()
+    finally:
+        done.set()
+        for t in threads:
+            t.join()
 
 
 def test_a_dead_process_holds_nothing(root):
@@ -152,10 +211,15 @@ def test_a_link_in_place_of_the_lock_is_refused(root, tmp_path):
     assert not (tmp_path / "elsewhere").exists()
 
 
-def test_a_lock_file_replaced_meanwhile_does_not_count(root, monkeypatch):
-    path, real = root / ".sheath/locks/scripts.lock", fcntl.flock
+@pytest.mark.parametrize("name", ["scripts.lock", "mounts.lock"])
+@pytest.mark.parametrize("alone", [False, True])
+def test_a_lock_file_replaced_meanwhile_does_not_count(root, monkeypatch, name, alone):
+    path, real, replaced = root / ".sheath/locks" / name, fcntl.flock, []
 
     def flock(fd, op):
+        if not path.exists() or not os.path.samestat(path.stat(), os.fstat(fd)):
+            return real(fd, op)                          # the other lock file
+        replaced.append(name)
         monkeypatch.setattr(root_lock.fcntl, "flock", real)
         path.unlink()                                    # the workspace was made again
         path.touch()
@@ -163,9 +227,11 @@ def test_a_lock_file_replaced_meanwhile_does_not_count(root, monkeypatch):
 
     monkeypatch.setattr(root_lock.fcntl, "flock", flock)
     lock = RootLock(root)
-    lock.hold(alone=False, wait_s=5)
-    assert not _free(root, alone=True)
+    lock.hold(alone=alone, wait_s=5)
+    assert replaced == [name]
+    assert not _free(root, alone=True) and _free(root, alone=False) is not alone
     lock.release()
+    assert _free(root, alone=True)
 
 
 # --- runs --------------------------------------------------------------------------------------

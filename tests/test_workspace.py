@@ -5,8 +5,8 @@ import pytest
 
 from sheath import workspace
 from sheath.workspace import (ControlFileError, ProtectedFiles, WorkspaceTamperedError,
-                              ensure_layout, is_protected, iter_bounded_lines, new_run_dir,
-                              read_control_file, require_regular, scratch_dir, verify_layout)
+                              ensure_layout, is_protected, iter_bounded_lines, locks_dir,
+                              new_run_dir, read_control_file, require_regular, scratch_dir, verify_layout)
 
 
 def test_ensure_layout_creates_real_protected_dirs(tmp_path):
@@ -158,14 +158,32 @@ def test_iter_bounded_lines_mixed_endings():
     assert list(iter_bounded_lines(f, max_line_chars=10)) == ["a\r\n", "b\r", "c\n", "d"]
 
 
+STATE_SUBDIRS = ("tmp", "runs", "locks", "empty")
+
+
 def test_ensure_layout_creates_real_state_subdirs(tmp_path):
     ensure_layout(tmp_path)
-    for sub in ("tmp", "runs"):
+    for sub in STATE_SUBDIRS:
         p = tmp_path / ".sheath" / sub
         assert p.is_dir() and not p.is_symlink()
 
 
-@pytest.mark.parametrize("sub", ["tmp", "runs"])
+def test_ensure_layout_while_another_session_makes_it(tmp_path, monkeypatch):
+    """Even if it looks first, another session may make them all before it does."""
+    ensure_layout(tmp_path)
+    monkeypatch.setattr("sheath.workspace.os.path.lexists", lambda path: False)
+    ensure_layout(tmp_path)
+    (tmp_path / "handles").rmdir()
+    (tmp_path / "handles").symlink_to(tmp_path / "inputs")
+    with pytest.raises(WorkspaceTamperedError):
+        ensure_layout(tmp_path)
+    (tmp_path / "handles").unlink()
+    (tmp_path / "handles").write_text("x")
+    with pytest.raises(WorkspaceTamperedError):
+        ensure_layout(tmp_path)
+
+
+@pytest.mark.parametrize("sub", STATE_SUBDIRS)
 def test_layout_refuses_a_planted_state_subdir_link(tmp_path, sub):
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
@@ -177,11 +195,12 @@ def test_layout_refuses_a_planted_state_subdir_link(tmp_path, sub):
     with pytest.raises(WorkspaceTamperedError):
         verify_layout(root)
     with pytest.raises(WorkspaceTamperedError):
-        scratch_dir(root) if sub == "tmp" else new_run_dir(root)
+        {"tmp": scratch_dir, "runs": new_run_dir, "locks": locks_dir,
+         "empty": verify_layout}[sub](root)
     assert list(elsewhere.iterdir()) == []
 
 
-@pytest.mark.parametrize("sub", ["tmp", "runs"])
+@pytest.mark.parametrize("sub", STATE_SUBDIRS)
 def test_verify_layout_refuses_a_file_state_subdir(tmp_path, sub):
     ensure_layout(tmp_path)
     (tmp_path / ".sheath" / sub).rmdir()

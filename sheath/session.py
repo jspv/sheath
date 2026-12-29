@@ -16,13 +16,14 @@ import tempfile
 import threading
 import warnings
 from collections.abc import Iterable, Iterator, Mapping
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Callable
 
 from . import bundles as _bundles
 from . import input_trees as _input_trees
+from . import root_lock
 from .config import SheathConfig, SandboxConfig
 from .handles import Handle, HandleStore
 from .parquet_worker import load_packages
@@ -209,13 +210,16 @@ class Session:
         # root_dir, a resumed thread) is never touched: it is not ours to delete.
         try:
             store = HandleStore(root)
+            if pre_existing:
+                root_lock.join(root)
             limits = ControlPlaneLimits(max_emit_bytes=config.max_emit_bytes,
                                         max_control_bytes=config.max_control_bytes,
                                         max_new_handles=config.max_new_handles,
                                         max_spool_bytes=config.max_spill_bytes)
             sandbox = _build_sandbox(root, store, config.sandbox, limits)
         except BaseException:
-            if not pre_existing:
+            # Not if it holds a file: another session has joined it since (root_lock.join).
+            if not pre_existing and not any(files for _, _, files in os.walk(root)):
                 shutil.rmtree(root, ignore_errors=True)
             raise
         session = cls(root=root, store=store, sandbox=sandbox, config=config,
@@ -1052,14 +1056,21 @@ def _resolve_root(config: SheathConfig) -> tuple[Path, bool]:
     """
     if config.root_dir is not None:
         root = Path(config.root_dir).resolve()
-        pre_existing = root.exists()
-        root.mkdir(parents=True, exist_ok=True)
+        root.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            root.mkdir()   # of several sessions that open it at once, one makes it
+            pre_existing = False
+        except OSError:
+            if not root.is_dir():
+                raise
+            pre_existing = True
         if not config.allow_importable_root:
             try:
                 refuse_host_code(root)
             except BaseException:
                 if not pre_existing:
-                    root.rmdir()
+                    with suppress(OSError):   # another session uses it by now
+                        root.rmdir()
                 raise
         return root, pre_existing
     base = Path.cwd() / ".sheath" / "runs"

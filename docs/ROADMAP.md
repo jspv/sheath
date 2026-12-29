@@ -148,6 +148,13 @@ break users:
 
 Runtime sub-agents and messaging stay experimental whatever is decided here.
 
+### File tools that never follow a link
+`write_file`, `edit_file` and the publish tools check a path and then open it, under their own
+session's lock only. A script of another session on the same root can swap a folder for a link in
+between, and make the host write outside the workspace. Planned: open and create each part
+through the folder's descriptor without following links, as `workspace._folder_at` does. Until
+then the README says not to share a root between sessions whose scripts you don't trust.
+
 ### IP pinning (full DNS-rebinding closure)
 The egress guard resolves a host to validate it and the HTTP client resolves it again, so a
 DNS entry that changes in between is not caught. Closing it needs connect-to-validated-IP with

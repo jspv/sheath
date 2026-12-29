@@ -23,12 +23,13 @@ import re
 import stat
 import time
 import weakref
+from contextlib import suppress
 from pathlib import Path
 
 from . import workspace
 
 _RUNS = "scripts.lock"      # shared by scripts that run; held alone while mounts are made
-_MOUNTS = "mounts.lock"     # held by the one that is, or waits to be, alone
+_MOUNTS = "mounts.lock"     # held by the one that is, or waits to be, alone; taken before the other
 _POLL_S = 0.05
 _NO_LOCKS = {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.ENOLCK}
 _CONTAINER_NAME = re.compile(r"sheath-[0-9a-f]{16}")
@@ -73,6 +74,10 @@ class RootLock:
         """Take the lock, waiting up to ``wait_s`` seconds, or raise ``WorkspaceBusyError``.
 
         On a filesystem without locks, only a run that must be ``alone`` is refused.
+
+        Everyone takes the two locks in the same order. One that shares lets go of the first when
+        it has the second. So it queues behind one that waits to be alone, which scripts that
+        always overlap could otherwise keep waiting.
         """
         self.release()
         if self._owner != os.getpid():   # a forked child: what it takes from here on is its own
@@ -80,9 +85,11 @@ class RootLock:
             self._start()
         deadline = time.monotonic() + wait_s
         try:
-            if alone:
-                self._take(_MOUNTS, fcntl.LOCK_EX, deadline)
-            self._take(_RUNS, fcntl.LOCK_EX if alone else fcntl.LOCK_SH, deadline)
+            how = fcntl.LOCK_EX if alone else fcntl.LOCK_SH
+            self._take(_MOUNTS, how, deadline)
+            self._take(_RUNS, how, deadline)
+            if not alone:
+                self._let_go(_MOUNTS)
         except _NoLocksError:
             self.release()
             if alone:
@@ -100,12 +107,14 @@ class RootLock:
         if fd is None:
             return
         fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        mounts = self._held.pop(_MOUNTS, None)
-        if mounts is not None:
-            _release({_MOUNTS: mounts}, self._owner)
+        self._let_go(_MOUNTS)
 
     def release(self) -> None:
         _release(self._held, self._owner)
+
+    def _let_go(self, name: str) -> None:
+        if name in self._held:
+            _release({name: self._held.pop(name)}, self._owner)
 
     def _take(self, name: str, how: int, deadline: float) -> None:
         while True:
@@ -154,6 +163,14 @@ class RootLock:
             return os.path.samestat(os.lstat(self._folder / name), os.fstat(fd))
         except (FileNotFoundError, NotADirectoryError):
             return False
+
+
+def join(root: Path | str) -> None:
+    """Leave a file in a root that was there already, so that the session that made it does not
+    take it for unused and remove it. Best effort: a root that can't be written has no such file."""
+    lock = RootLock(root)
+    with suppress(OSError):
+        os.close(lock._open(_RUNS))
 
 
 # --- containers that may be running ----------------------------------------------------------------
