@@ -615,9 +615,12 @@ Each of these is true today, whatever the profile says. Each comes with what to 
    `read_document`) out of agents that handle them.
 6. **`skills_provider` passed through `agent_kwargs` is a raw passthrough**: skill scripts are
    not sandboxed by sheath. Pass one only with skills you would run on the host.
-7. **There is no tool-approval step.** A side-effecting tool runs when the model calls it. Add
-   middleware in the host (`agent_kwargs={"middleware": [...]}` and `subagent_middleware=`) to
-   gate it, or do not give such a tool to the agent; point it at a test system while testing.
+7. **Nobody is asked before a tool runs, except over AG-UI.** A side-effecting tool runs when the
+   model calls it. A tool with `approval_mode="always_require"` waits for the user only when the
+   host serves the agent with `agui_stream`; in `sheath run` and `solve()` it never runs, and the
+   run ends with an empty answer. Elsewhere, add middleware in the host
+   (`agent_kwargs={"middleware": [...]}` and `subagent_middleware=`) to gate it, or do not give
+   such a tool to the agent; point it at a test system while testing.
 8. **Behavior limits from planning and overrides** (section 5 and 3): the verify gate is
    bounded and is a nudge, not a guarantee; todo lists live in memory and are lost on restart;
    an override of a protective fragment removes a safety statement from the prompt (the code
@@ -669,8 +672,9 @@ What has **no sheath equivalent yet**:
 - **An unsandboxed shell.** sheath has no shell tool, by design: it would bypass `safe_path` and
   the sandbox. Run data work in `run_python`, and wrap each command you truly need on the host
   as a narrow host tool (section 9, items 2 and 3).
-- **Interactive approval.** Nobody is asked before a tool runs. Gate side-effecting tools with
-  host middleware, or leave them out (section 9, item 7).
+- **Interactive approval in the terminal.** `sheath run` asks nobody before a tool runs; only an
+  AG-UI client can approve a call. Gate side-effecting tools with host middleware, or leave them
+  out (section 9, item 7).
 
 **The session's transcript is untrusted data and may contain secrets.** This holds for a coding
 agent's and for sheath's own. It can include fetched content written to steer an agent, and tokens, keys or personal data that passed through the

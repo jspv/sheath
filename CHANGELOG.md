@@ -27,6 +27,55 @@ results of any type, and a session transcript that is **on by default**. When up
 - `SpillLimitExceeded` is gone: read `Result.warnings`. An unfinished run now sets `Result.error`.
 - If the transcript must not hold content, set `SheathConfig(transcript="metadata")` or `"off"`.
 
+## Unreleased
+
+When upgrading:
+- Stop programs that still use sheath 0.6.0 on a workspace, and remove any `sheath-...` container
+  they left running there. Sub-agents' runs can't detect those containers or keep them out.
+- If a profile with sub-agent roles or `[spawn]` has a `sheath.lock`, run `sheath lock <dir>`
+  again: sheath's own instructions to the agent changed, so the old lock reports drift.
+
+### Sub-agents
+- **Behavior change:** with the `container` sandbox, code that a sub-agent runs with `run_python`
+  can write only in its own folder and the paths granted with `write_to`, as its file tools
+  already did. The rest of the workspace is read-only to it, and `HOME` is `/tmp`. If a sub-agent's
+  scripts write elsewhere, grant those paths. The `local` sandbox does not enforce this. See
+  [Runtime sub-agents and messaging](README.md#runtime-sub-agents-and-messaging-experimental).
+- **Behavior change:** when several sessions share one `root_dir`, a sub-agent's `run_python`
+  waits for the other sessions' scripts to end. After `sandbox.timeout_s` plus 30 seconds it gives
+  up with an error that says another session is running there. Conversations each have a workspace
+  of their own, so this concerns only one-shot runs and `Session`s that you give the same root.
+- **Behavior change:** an agent is now told where each of its sub-agents may write, and to give
+  them full paths from the workspace root.
+- **Behavior change:** a sandbox of your own (`SandboxExecutor`) must accept a keyword argument
+  `writable` in `run_code`: sheath passes it when a sub-agent that may not write everywhere calls
+  `publish_handle`. To confine sub-agents' code, it must also apply `delegation.write_scope()`.
+
+### AG-UI and CopilotKit
+- **Fix:** tool approvals work over AG-UI. For a tool with `approval_mode="always_require"`, the
+  user's reply used to fail with "No pending approval interrupt found". Now a `resume` entry
+  approves, rejects or cancels the call, and can change its arguments. A tool result
+  `{"accepted": true}` or `{"accepted": false}` for the call itself works too; one for the
+  `confirm_changes` call does not. Pending approvals are lost when the conversation closes or the
+  program restarts. See [AG-UI and CopilotKit](README.md#ag-ui-and-copilotkit).
+- **Fix:** the CopilotKit example runs again: its MCP server did not start with MCP SDK 2.x.
+- **New:** the example has a tool that needs approval, and a prompt with Approve and Reject.
+- **Behavior change:** the `agui` extra requires `agent-framework-ag-ui` below 1.10. sheath uses
+  private parts of it, so each new minor version is tested first.
+
+### MCP, containers and dataframes
+- **Fix:** the error for an MCP server that can't be connected gives the server's name (before,
+  only a Python object's address).
+- **Fix:** interrupting a run, for example with Ctrl-C, removes its container. Before, the script
+  could go on running in it.
+- **Behavior change (security):** the host no longer reads dataframes from a workspace through
+  which a script could change Python, sheath or the packages that read them. That now includes a
+  workspace that holds the Python program or a link on the way to it, or that shares files with
+  those packages through hard links. The session still works, but dataframes from its scripts are
+  not kept, and a log warning says why. The usual cause is a virtual environment that `uv` made
+  inside the workspace. Use another `root_dir`, or install that environment again with
+  `UV_LINK_MODE=copy` and `--reinstall`, and restart the program.
+
 ## 0.6.0 — 2026-12-28
 
 ### Large results, incomplete runs and the session transcript

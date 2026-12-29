@@ -46,3 +46,111 @@ jobs:
         env:
           SHEATH_TEST_PART: ${{ matrix.part }}
         run: uv run pytest -p no:warnings --durations=10
+
+  # The jobs below test what sheath is most used with, end to end. They need no secrets: the model
+  # is scripted. publish.yml waits for all of them. docs/RELEASING.md lists what they can't cover.
+  copilotkit:
+    name: CopilotKit example (${{ matrix.versions }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The versions in the example's package-lock.json, and the newest ones published.
+        versions: [locked, latest]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+
+      - name: Test
+        run: bash tests/integration/copilotkit/run.sh ${{ matrix.versions }}
+
+  mcp:
+    name: Official MCP test server
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+
+      - name: Install the server
+        working-directory: tests/integration/mcp
+        run: npm ci --ignore-scripts
+
+      - name: Sync
+        run: uv sync --locked --prerelease=allow --extra agui
+
+      # With the variable set, a server that is not there fails the tests instead of skipping them.
+      - name: Test
+        env:
+          SHEATH_REQUIRE_INTEGRATION: "1"
+        run: uv run pytest -p no:warnings tests/test_mcp_everything.py
+
+  newest:
+    name: Newest packages (part ${{ matrix.part }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["1/4", "2/4", "3/4", "4/4"]
+    steps:
+      - uses: actions/checkout@v5
+
+      # The Python version reaches the script as UV_PYTHON.
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.13"
+
+      # What a new install gets, not what uv.lock pins.
+      - name: Test
+        env:
+          SHEATH_TEST_PART: ${{ matrix.part }}
+        run: bash scripts/test-newest.sh -p no:warnings --durations=10
+
+  docker:
+    name: Container sandbox with Docker
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+
+      - name: Sync
+        run: uv sync --locked --prerelease=allow --extra agui
+
+      # ubuntu-latest has both runtimes and sheath prefers Podman, so the suite's jobs use that.
+      # Without this check the tests would skip if Docker did not work.
+      - name: Leave only Docker
+        run: |
+          sudo rm -f "$(command -v podman)"
+          uv run python -c '
+          from sheath.container_runtime import require_usable_runtime
+          runtime = require_usable_runtime(None)
+          assert runtime == "docker", runtime'
+
+      - name: Test
+        run: uv run pytest -p no:warnings --durations=10 tests/test_container_live.py tests/test_subagents_live.py
