@@ -79,9 +79,9 @@ def _remove_root_locked(root: Path, lock: Any,
 
     Best effort: sandboxed code can ``chmod 000`` a directory in the root, so every real
     directory under it is first made listable and writable (everything in the root is owned by
-    the host user, so the reset can always succeed). That follows no link, whatever else writes in the root meanwhile. Under a
-    quarantined sandbox (a timed-out container that may still be running), which
-    ``check_quarantine`` (the sandbox's, called with the lock held) detects, it is skipped;
+    the host user, so the reset can always succeed). That follows no link, whatever else writes
+    in the root meanwhile. Under a quarantined sandbox (a timed-out container that may still be
+    running), which ``check_quarantine`` (the sandbox's, called with the lock held) detects, it is skipped;
     a check that fails any other way is treated the same (logged, never raised).
     An entry that still cannot be removed does not stop the walk; everything else goes, and
     a root left behind is logged as a warning rather than raised.
@@ -1116,7 +1116,7 @@ def _holds_a_file(root: Path) -> bool:
     unlisted: list[Exception] = []
     return (any(not is_folder for *_, is_folder in
                 walk_everything(root, lambda below, error: unlisted.append(error)))
-            or any(not isinstance(e, FileNotFoundError) for e in unlisted))
+            or bool(unlisted))
 
 
 def _make_tree_writable(top: Path) -> None:

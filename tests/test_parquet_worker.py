@@ -6,6 +6,7 @@ open one therefore run in a process of their own, with a timeout.
 
 import asyncio
 import base64
+import contextlib
 import datetime
 import decimal
 import errno
@@ -13,6 +14,7 @@ import gc
 import json
 import os
 import resource
+import shutil
 import signal
 import subprocess
 import sys
@@ -1789,6 +1791,95 @@ def test_folders_far_down_are_no_reason_to_refuse(workspace, tmp_path):
 def test_a_link_is_found_however_long_its_path_is(workspace, stand_in, monkeypatch):
     _below(workspace, *["n" * 200] * 25, link=stand_in / "sub" / "part.py")
     _refuses(workspace, "pandas", monkeypatch)
+
+
+@contextlib.contextmanager
+def _when_listed(folder, act):
+    """Call ``act`` just before ``folder`` is listed."""
+    real, wanted, done = os.scandir, folder.stat().st_ino, []
+
+    def scandir(path):
+        if not done and os.stat(path).st_ino == wanted:
+            done.append(True)
+            act()
+        return real(path)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "scandir", scandir)
+        yield
+    assert done
+
+
+@pytest.mark.parametrize("how", ["deleted", "moved"])
+def test_a_link_is_found_though_a_deep_folder_goes_meanwhile(tmp_path, workspace, stand_in,
+                                                             monkeypatch, how):
+    names, real, gone = ["n"] * 80, os.scandir, []
+    chains = {}
+    for chain in (workspace / f"m{n}" for n in range(3)):
+        _below(workspace, chain.name, *names, link=stand_in / "sub" / "part.py")
+        chains[chain.joinpath(*names).stat().st_ino] = chain
+
+    def scandir(path):      # the first that the search comes to the end of goes, with its link
+        if not gone and (chain := chains.get(os.stat(path).st_ino)):
+            gone.append(chain)
+            chain.joinpath(*names, "x").unlink()
+            chain.rename(tmp_path / "gone")
+            if how == "deleted":
+                shutil.rmtree(tmp_path / "gone")
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    with pytest.raises(ParquetWorkerUnavailableError, match="can change the installed pandas;"):
+        parquet_worker._package_files(workspace)
+    assert gone
+
+
+def test_a_deep_folder_that_was_moved_is_held_against_a_workspace(tmp_path, workspace, monkeypatch):
+    # Its other folders can't be looked into then, and a script did it.
+    monkeypatch.setattr(parquet_worker.subprocess, "Popen", None)
+    ends = [workspace / "p/q" / f"m{n}" / "/".join(["n"] * 80) for n in range(3)]
+    for end in ends:
+        end.mkdir(parents=True)
+    inodes, real, moved = {end.stat().st_ino for end in ends}, os.scandir, []
+
+    def scandir(path):
+        if not moved and os.stat(path).st_ino in inodes:
+            moved.append((workspace / "p/q").rename(tmp_path / "q"))
+        return real(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "scandir", scandir)
+        first = ParquetWorker(workspace)
+    assert moved
+    moved[0].rename(workspace / "p/q")
+    for w in (first, ParquetWorker(workspace)):
+        with pytest.raises(ParquetWorkerUnavailableError, match="could not be searched"):
+            w.describe(workspace / "p")
+
+
+@pytest.mark.parametrize("why", ["closed", "too late"])
+@pytest.mark.parametrize("beside", [False, True])
+def test_the_way_back_up_counts_too(workspace, stand_in, monkeypatch, why, beside):
+    end = workspace / "/".join(["n"] * 400)
+    end.mkdir(parents=True)
+    if beside:
+        (workspace / "b").mkdir()
+        (workspace / "n/b").mkdir()
+    over, opened, now, real = [], [], time.monotonic, os.open
+
+    def opening(*args, **kwargs):
+        opened.extend(over)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(parquet_worker.time, "monotonic",
+                        lambda: now() + 100 * (why == "too late" and bool(over)))
+    monkeypatch.setattr(os, "open", opening)
+    expected = (parquet_worker._Broken, "closed") if why == "closed" else (
+        ParquetWorkerUnavailableError, "too many files")
+    with _when_listed(end, lambda: over.append(True)), pytest.raises(expected[0], match=expected[1]):
+        parquet_worker._refuse_links(workspace, [("pandas", stand_in)],
+                                     lambda: why == "closed" and bool(over))
+    assert len(opened) < 5
 
 
 def test_the_time_limit_also_holds_for_folders_without_files(workspace, monkeypatch):

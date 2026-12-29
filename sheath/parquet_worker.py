@@ -545,7 +545,11 @@ def _refuse_links(workspace: Path, places: list[tuple[str, Path]],
     there = _status(workspace)
     if there and there.st_dev not in known.devices:
         return
-    from .nofollow import LinkedPathError, walk_everything   # not in the process, which has no package
+    from .nofollow import (  # not in the process, which has no package
+        LinkedPathError,
+        LostFolderError,
+        walk_everything,
+    )
 
     def missed(below: list[str], error: Exception) -> None:
         if isinstance(error, (FileNotFoundError, NotADirectoryError, LinkedPathError)):
@@ -553,15 +557,19 @@ def _refuse_links(workspace: Path, places: list[tuple[str, Path]],
         folder = os.path.join(workspace, *below)
         raise _WorkspaceRefusedError(
             "a folder in the workspace could not be searched",
-            f" ({ascii(folder[:1000])}: {error.strerror})", error.errno in _CAUSED) from None
+            f" ({ascii(folder[:1000])}: {error.strerror})",
+            isinstance(error, LostFolderError) or error.errno in _CAUSED) from None
 
-    deadline = time.monotonic() + MAX_SEARCH_SECONDS
-    for below, name, folder, is_folder in walk_everything(
-            Path(os.path.realpath(workspace)), missed):
+    def go_on() -> None:
         if stopped():
             raise _Broken(_CLOSED)
         if time.monotonic() > deadline:
             raise _WorkspaceRefusedError("the workspace holds too many files to search")
+
+    deadline = time.monotonic() + MAX_SEARCH_SECONDS
+    for below, name, folder, is_folder in walk_everything(
+            Path(os.path.realpath(workspace)), missed, before_open=go_on):
+        go_on()
         if is_folder:
             continue
         try:
@@ -573,6 +581,7 @@ def _refuse_links(workspace: Path, places: list[tuple[str, Path]],
             continue
         if owner := known.ids.get((st.st_dev, st.st_ino)):
             raise _changeable(owner)
+    go_on()
 
 
 class _Files(NamedTuple):

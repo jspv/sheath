@@ -1,12 +1,13 @@
-import errno
 import os
-from pathlib import Path
+import shutil
+from contextlib import contextmanager
 
 import pytest
 
 from sheath import nofollow
 from sheath.nofollow import (
     LinkedPathError,
+    LostFolderError,
     folder_at,
     make_real_folder,
     open_file,
@@ -15,6 +16,7 @@ from sheath.nofollow import (
     walk_everything,
     walk_files,
 )
+from sheath.session import _holds_a_file
 from sheath.workspace import ProtectedFiles, ensure_layout, prepare_writable
 
 
@@ -337,19 +339,121 @@ def test_walk_everything_has_no_limits_but_opens_few_folders(root):
     assert most <= before + 66 and len(os.listdir("/dev/fd")) == before
 
 
-def test_walk_everything_ends_when_the_way_back_was_moved(root):
-    # From n/n/..., 80 deep, ".." of the moved folder is another one than the walk came through.
-    parts = ("n",) * 80
-    with folder_at(root, (*parts, "x"), make=True):
-        pass
+def _chains(root, *above, count=3, depth=80):
+    """``count`` chains of folders below ``above``, each with a file at its end. Which of them a
+    walk enters first depends on the file system."""
+    for number in range(count):
+        with folder_at(root, (*above, f"m{number}", *["n"] * depth), make=True) as folder:
+            os.close(os.open("end", os.O_CREAT | os.O_WRONLY, 0o600, dir_fd=folder))
+
+
+@contextmanager
+def _at_the_first_end(act):
+    """Call ``act`` when the end of one of the ``_chains`` is about to be listed."""
+    real, done = os.scandir, []
+
+    def scandir(fd):
+        if not done and isinstance(fd, int) and "end" in os.listdir(fd):
+            done.append(True)
+            act()
+        return real(fd)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "scandir", scandir)
+        yield done
+    assert done
+
+
+@pytest.mark.parametrize("how", ["deleted", "moved"])
+def test_walk_everything_goes_on_when_the_way_back_is_gone(root, how):
+    _chains(root, count=1)
+    for name in ("b", "c", "y", "z"):
+        (root / name).mkdir()
+        (root / name / "here").write_text("")
     before, missed, seen = len(os.listdir("/dev/fd")), [], []
-    for below, name, _, _ in walk_everything(root, lambda *what: missed.append(what)):
-        seen.append(name)
-        if name == "x":
-            (root / Path(*parts[:10])).rename(root.parent / "outside/n")
-    assert [(path, error.errno) for path, error in missed] == [(["n"] * 9, errno.ESTALE)]
-    assert "f.txt" not in seen[seen.index("x"):]
+
+    def act():
+        if how == "deleted":
+            shutil.rmtree(root / "m0")
+        else:
+            (root / "m0").rename(root.parent / "m0")
+
+    with _at_the_first_end(act):
+        for below, name, _, _ in walk_everything(root, lambda *what: missed.append(what)):
+            seen.append((*below, name))
+    assert {(name, "here") for name in "bcyz"} < set(seen) and ("a", "b", "f.txt") in seen
+    assert missed == []     # nothing in the chain was left to look into
     assert len(os.listdir("/dev/fd")) == before
+
+
+@pytest.mark.parametrize("how", ["deleted", "moved", "replaced", "a link"])
+def test_walk_everything_reports_what_it_can_not_come_back_to(root, how):
+    _chains(root, "p", "q")
+    before, missed, seen = len(os.listdir("/dev/fd")), [], []
+
+    def act():
+        (root / "p/q").rename(root.parent / "q")
+        if how == "replaced":
+            _chains(root, "p", "q")
+        elif how == "a link":
+            (root / "p/q").symlink_to(root.parent / "q")
+        elif how == "deleted":
+            shutil.rmtree(root.parent / "q")
+
+    with _at_the_first_end(act):
+        for below, name, _, _ in walk_everything(root, lambda *what: missed.append(what)):
+            seen.append((*below, name))
+    assert [(path, type(error)) for path, error in missed] == [(["p", "q"], LostFolderError)]
+    assert ("a", "b", "f.txt") in seen
+    assert len(os.listdir("/dev/fd")) == before
+
+
+@pytest.mark.parametrize("how", ["deleted", "moved"])
+def test_a_root_may_hold_a_file_when_a_folder_is_lost(tmp_path, how):
+    root = tmp_path.resolve() / "root"
+    root.mkdir()
+    _chains(root)
+    (root / "b").mkdir()
+
+    def act():      # the one being listed is not known: put a new file in place of all three
+        for number in range(3):
+            chain = root / f"m{number}"
+            if how == "deleted":
+                shutil.rmtree(chain)
+            else:
+                chain.rename(tmp_path / f"m{number}")
+            chain.mkdir()
+            (chain / "f").write_text("")
+
+    with _at_the_first_end(act):
+        assert _holds_a_file(root)
+
+
+def test_a_root_may_hold_a_file_in_a_folder_that_can_not_be_reached_again(root):
+    shutil.rmtree(root / "a")
+    _chains(root, "p", "q")
+    with _at_the_first_end(lambda: shutil.rmtree(root / "p")):
+        assert _holds_a_file(root)
+
+
+def test_walk_everything_can_be_ended_on_the_way_back(root):
+    _chains(root, *["n"] * 100)
+    ended, opened, real = [], [], os.open
+
+    def opening(*args, **kwargs):
+        opened.extend(ended)
+        return real(*args, **kwargs)
+
+    def before_open():
+        if ended:
+            raise RuntimeError("ended")
+
+    with _at_the_first_end(lambda: ended.append(True)), pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "open", opening)
+        with pytest.raises(RuntimeError, match="ended"):
+            for _ in walk_everything(root, lambda *what: None, before_open=before_open):
+                pass
+    assert len(opened) < 5
 
 
 def test_walk_everything_passes_over_a_folder_that_became_a_link(root):
