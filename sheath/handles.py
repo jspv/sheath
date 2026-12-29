@@ -738,6 +738,16 @@ class HandleStore:
         if hid[:1] in ("h", "H") and hid[1:].isdigit():
             self._counter = max(self._counter, int(hid[1:]))
 
+    def _refuse_elsewhere(self, path: str) -> None:
+        """Raise unless ``path`` is in one of the two folders for the files of handles, which
+        scripts can't change, and leads there through no link or ``..``. A script may have written
+        the record of another file in an older version's manifest. It could swap that one for a
+        link or a FIFO at any moment, so it is not even looked at."""
+        folder = Path(path).parent
+        if (Path(path).parts[:1] not in (("handles",), ("inputs",))
+                or safe_path(self.root, str(folder)) != self.root / folder):
+            raise ValueError(f"a handle's file must be in handles/ or inputs/: {path!r}")
+
     def _from_record(self, record: dict[str, Any]) -> Handle:
         """The handle for a file that already exists (manifest rehydration, or ``register``).
 
@@ -767,6 +777,7 @@ class HandleStore:
             resolved = safe_path(self.root, path)
         except PathEscapesRootError as e:
             raise ValueError(f"handle record path escapes root: {record!r}") from e
+        self._refuse_elsewhere(path)
         # safe_path already resolved symlinks, so compare the unresolved path to catch them.
         if not resolved.is_file() or (self.root / path).is_symlink():
             raise ValueError(f"handle record path is not a regular file: {record!r}")
@@ -842,6 +853,7 @@ class HandleStore:
                 if kind not in self._DESCRIBERS:
                     raise ValueError(f"unknown handle kind: {kind!r}")
                 resolved = safe_path(self.root, path)  # PathEscapesRootError is a ValueError
+                self._refuse_elsewhere(path)
                 # A directory, symlink, FIFO or device would hang or mislead the describer.
                 # safe_path already resolved symlinks, so compare against the unresolved path to
                 # catch them.
@@ -958,6 +970,7 @@ class HandleStore:
                 resolved = safe_path(self.root, path)
             except PathEscapesRootError as e:
                 raise ValueError(f"input path escapes root: {path!r}") from e
+            self._refuse_elsewhere(path)
             hid = existing.id if existing is not None else self._new_id()
             handle = Handle(id=hid, kind="binary", path=path, source=source, input_id=input_id,
                             description=description,
@@ -1063,12 +1076,6 @@ class HandleStore:
             started = time.monotonic()
             try:
                 handle = self._from_record(record)
-                # sheath keeps them in these two, which scripts can't change. A script may have
-                # written the record of another in an older version's manifest, and could swap
-                # that file for a link after its digest is checked.
-                kept_in = safe_path(self.root, handle.path).relative_to(self.root).parts[0]
-                if kept_in not in ("handles", "inputs"):
-                    continue
                 self._handles[handle.id] = handle
                 self._advance_counter(handle.id)
             except ParquetWorkerUnavailableError as e:

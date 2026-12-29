@@ -84,9 +84,13 @@ When upgrading:
   the workspace, or where file locks don't work. While ripgrep runs, a script of another session
   that is to start waits. Without ripgrep, a `glob` that ends in `**` now finds files.
 - **Behavior change:** `list_files`, `Result.files` and the Python scan of `search` go 64 folders
-  deep and leave out paths over 1024 bytes. The two tools say how many they left out.
-- **Behavior change:** a handle recorded in a workspace's manifest with a file outside `handles/`
-  and `inputs/`, which sheath itself never writes, is not restored.
+  deep and leave out paths over 1024 bytes. The two tools say how many they left out;
+  `Result.files` leaves out the deeper ones without saying so.
+- **Behavior change (security):** a handle's file must be in `handles/` or `inputs/`, as sheath's
+  own are. A manifest record with another file is not restored, and that file is not looked at.
+  `HandleStore.register`, `adopt` and `put_input` raise `ValueError` for one.
+- **Fix (security):** `search` ignores the host's ripgrep settings file (`RIPGREP_CONFIG_PATH`).
+  With `--follow` in it, a link in the workspace led the search outside.
 
 ### MCP, containers and dataframes
 - **Fix:** the error for an MCP server that can't be connected gives the server's name (before,

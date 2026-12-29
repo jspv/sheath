@@ -742,6 +742,46 @@ def test_a_manifest_can_not_make_a_handle_of_another_file(tmp_path, manifest, pa
     assert list(HandleStore(tmp_path).manifest()) == (["x"] if path == "handles/x.txt" else [])
 
 
+_ELSEWHERE = ["d/x.txt", "handles/../d/x.txt", "d/../handles/x.txt", "handles/link/x.txt",
+              ".sheath/x.txt"]
+
+
+def _files_elsewhere(root):
+    for folder in ("d", "handles", ".sheath"):
+        (root / folder).mkdir(exist_ok=True)
+        (root / folder / "x.txt").write_text("x")
+    (root / "handles/link").symlink_to(root / "d")
+
+
+@pytest.mark.parametrize("path", _ELSEWHERE)
+@pytest.mark.parametrize("manifest", ["handles/_manifest.json", ".sheath/manifest.json"])
+def test_a_record_of_a_file_elsewhere_is_dropped_before_the_file_is_read(tmp_path, monkeypatch,
+                                                                         manifest, path):
+    _files_elsewhere(tmp_path)
+    (tmp_path / manifest).write_text(json.dumps(
+        {"x": {"id": "x", "kind": "text", "path": path, "source": "s"}}))
+    read = []
+    monkeypatch.setattr(HandleStore, "_describe", lambda self, *a, **k: read.append(a) or {})
+    assert HandleStore(tmp_path).manifest() == {} and read == []
+
+
+@pytest.mark.parametrize("path", _ELSEWHERE)
+@pytest.mark.parametrize("how", ["register", "adopt", "put_input"])
+def test_a_file_elsewhere_can_not_become_a_handle(tmp_path, how, path):
+    # A store opened later would drop it.
+    store = HandleStore(tmp_path)
+    _files_elsewhere(tmp_path)
+    record = {"id": "x", "kind": "text", "path": path, "source": "s"}
+    with pytest.raises(ValueError, match="handles/ or inputs/"):
+        if how == "register":
+            store.register(record)
+        elif how == "adopt":
+            store.adopt(**record)
+        else:
+            store.put_input(path=path, source="s", input_id="i")
+    assert store.manifest() == {}
+
+
 def test_store_refuses_a_symlinked_handles_dir(tmp_path):
     import pytest
     from sheath.workspace import WorkspaceTamperedError
