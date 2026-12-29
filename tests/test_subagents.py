@@ -512,6 +512,12 @@ def test_own_timeout_longer_than_the_sessions(tmp_path):
     assert (limit, result) == (30, "report-a")
 
 
+def test_own_timeout_equal_to_the_sessions_is_named_as_its_own(tmp_path):
+    limit, result = _run_one(tmp_path, 0.05, timeout_s=0.05)
+    assert limit == 0.05
+    assert "ran past timeout_s (0.05s)" in result
+
+
 def test_no_own_timeout_uses_the_sessions(tmp_path):
     limit, result = _run_one(tmp_path, 0.05)
     assert limit == 0.05

@@ -30,7 +30,8 @@ async def _build(sess, a_tool, b_tool=None):
         b = AgentNode(name="b", path="a/b", depth=2, creator=a,
                       limits=Limits(timeout_s=sess.config.subagent_task_timeout_s,
                                     max_round_trips=None, subtree_allowance=None,
-                                    remaining_depth=0))
+                                    remaining_depth=0,
+                                    timeout_name="subagent_task_timeout_s"))
         b.agent = ConfinedSubagent(inner, node=b, session=sess)
         d.add_node(b)
     return a

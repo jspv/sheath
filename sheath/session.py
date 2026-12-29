@@ -81,8 +81,8 @@ def _remove_root_locked(root: Path, lock: Any,
     directory under it is first made listable and writable (everything in the root is owned by
     the host user, so the reset can always succeed). That follows no link, whatever else writes
     in the root meanwhile. Under a quarantined sandbox (a timed-out container that may still be
-    running), which ``check_quarantine`` (the sandbox's, called with the lock held) detects, it is skipped;
-    a check that fails any other way is treated the same (logged, never raised).
+    running), which ``check_quarantine`` (the sandbox's, called with the lock held) detects, it is
+    skipped; a check that fails any other way is treated the same (logged, never raised).
     An entry that still cannot be removed does not stop the walk; everything else goes, and
     a root left behind is logged as a warning rather than raised.
     """
@@ -776,7 +776,8 @@ class Session:
                 top.limits = Limits(timeout_s=self.config.subagent_task_timeout_s,
                                     max_round_trips=_round_trips(client),
                                     subtree_allowance=spawn.max_subagents,
-                                    remaining_depth=spawn.max_depth)
+                                    remaining_depth=spawn.max_depth,
+                                    timeout_name="subagent_task_timeout_s")
         # Announce staged input trees on every run (a tree staged between turns included).
         maf_kwargs["context_providers"] = [*(maf_kwargs.get("context_providers") or []),
                                            _input_trees.context_provider(self, prompt_overrides),
@@ -899,7 +900,10 @@ class Session:
                                                       else spec.timeout_s),
                                            max_round_trips=spec.max_round_trips,
                                            subtree_allowance=None,
-                                           remaining_depth=depth_left if can_spawn else 0),
+                                           remaining_depth=depth_left if can_spawn else 0,
+                                           timeout_name=("subagent_task_timeout_s"
+                                                         if spec.timeout_s is None
+                                                         else "timeout_s")),
                              declared=True, client=sub_client, folder=f"agents/{sub_name}",
                              message_to=set(spec.message_to), write_to=set(grants[sub_name]),
                              # Its own, from its spec: nothing from the top agent.

@@ -311,10 +311,10 @@ class ConfinedSubagent:
     Each run is registered with the session (so it can be cancelled, queued or running), waits
     for one of the session's ``subagent_max_concurrent`` slots, is tagged with the sub-agent's
     path for status, is bounded by its node's effective ``timeout_s`` (the host's
-    ``subagent_task_timeout_s``, unless its spec set its own or its creator a lower one), and has its report spilled
-    to a handle when it is large. While it waits on its own sub-agents (``AgentNode.waiting``)
-    it gives its slot back and its clock stops. When it ends, for any reason, every task it
-    started that is still running is cancelled and awaited (the cascade).
+    ``subagent_task_timeout_s``, unless its spec set its own or its creator a lower one), and has
+    its report spilled to a handle when it is large. While it waits on its own sub-agents
+    (``AgentNode.waiting``) it gives its slot back and its clock stops. When it ends, for any
+    reason, every task it started that is still running is cancelled and awaited (the cascade).
     """
 
     def __init__(self, inner: Any, *, node: Any, session: Any) -> None:
@@ -383,8 +383,6 @@ class ConfinedSubagent:
         sess.status_bus.emit(StatusEvent(tool="sheath", message="started", agent=self.name))
         try:
             timeout = self._node.limits.timeout_s   # fixed when the node was created
-            limit_name = ("subagent_task_timeout_s"
-                          if timeout == sess.config.subagent_task_timeout_s else "timeout_s")
             bound = asyncio.timeout(timeout)   # None: no bound
             run.bound = bound                  # waiting() pauses it
             try:
@@ -397,7 +395,8 @@ class ConfinedSubagent:
                 if not bound.expired():
                     raise   # the agent's own TimeoutError, not our bound
                 raise TimeoutError(
-                    f"sub-agent {self.name!r} ran past {limit_name} ({timeout:g}s)"
+                    f"sub-agent {self.name!r} ran past {self._node.limits.timeout_name} "
+                    f"({timeout:g}s)"
                 ) from None
             if needed := approval_needed(response):
                 raise RuntimeError(f"incomplete: {needed}, which a sub-agent cannot get")

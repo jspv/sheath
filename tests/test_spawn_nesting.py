@@ -697,3 +697,42 @@ def test_a_roles_own_timeout_caps_what_it_creates(tmp_path):
     assert lead_got["sp1"].startswith("Error: ") and "timeout_s" in lead_got["sp1"]
     assert "50" in lead_got["sp1"]
     assert sess.delegation.node("child").limits.timeout_s == 50
+
+
+@pytest.mark.parametrize("roles, childs, named", [
+    (None, None, "subagent_task_timeout_s"),       # the session's, through the role
+    (0.2, None, "the timeout_s of 'lead'"),
+    (0.2, 0.2, "timeout_s"),                       # its own, though equal
+])
+def test_a_timeout_error_names_where_the_limit_came_from(tmp_path, roles, childs, named):
+    lead_got: dict = {}
+
+    async def slow() -> str:
+        """Slow."""
+        await asyncio.sleep(3)
+        return "late"
+
+    limit = {} if childs is None else {"timeout_s": childs}
+    lead = [spawn("child", 1, tools=["slow"], **limit), wait([2], 1), results(2, 1),
+            record(lead_got, lambda m: text("lead-report"))]
+    factory = Queue([tool_call("slow", call_id="s"), text("never")])
+    subs = {"lead": SubagentSpec(description="d", client=Rec(lead), can_spawn=True,
+                                 tools=[slow], timeout_s=roles)}
+    script = [start("lead", 1), wait([1], 1), results(1, 1), text("done")]
+    run_tree(tmp_path, script, factory, cfg={"subagent_task_timeout_s": 0.2}, subagents=subs)
+    assert f"sub-agent 'lead/child' ran past {named} (0.2s)" in lead_got["r1"]
+
+
+def test_a_grandchild_names_the_agent_that_set_its_timeout():
+    from sheath.delegation import AgentNode, Limits, effective_limits
+
+    def node(path, limits):
+        return AgentNode(name=path[-1], path=path, depth=1, creator=None, limits=limits)
+
+    top = Limits(timeout_s=9, max_round_trips=None, subtree_allowance=5, remaining_depth=5,
+                 timeout_name="subagent_task_timeout_s")
+    a = effective_limits(node("top", top), {"timeout_s": 9})
+    b = effective_limits(node("a", a), {})
+    c = effective_limits(node("a/b", b), {})
+    assert [x.timeout_name for x in (a, b, c)] == [
+        "timeout_s", "the timeout_s of 'a'", "the timeout_s of 'a'"]

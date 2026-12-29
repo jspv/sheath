@@ -63,6 +63,7 @@ class Limits:
     subtree_allowance: int | None    # spawns it and everything beneath it may make; None: none
                                      # of its own (bounded by its ancestors and the total)
     remaining_depth: int             # levels of nesting that may exist beneath it
+    timeout_name: str = "timeout_s"  # what set timeout_s, as the timeout error names it
 
 
 @dataclass
@@ -79,7 +80,7 @@ class RunState:
     node: AgentNode
     slots: asyncio.Semaphore | None = None
     held: bool = False                       # True while this run holds one of ``slots``
-    bound: asyncio.Timeout | None = None     # the run's subagent_task_timeout_s bound
+    bound: asyncio.Timeout | None = None     # the bound of its node's limits.timeout_s
     _waiters: int = field(default=0, repr=False)           # waits in progress in this run
     _paused: bool = field(default=False, repr=False)       # in a waiting interval
     _began: float = field(default=0.0, repr=False)         # loop time the interval began
@@ -209,7 +210,7 @@ class AgentNode:
         """Wrap time this agent spends blocked on its own sub-agents.
 
         In a ``ConfinedSubagent`` run of this node, entering gives back the run's concurrency
-        slot and pauses its ``subagent_task_timeout_s`` clock; leaving takes a slot again
+        slot and pauses the clock of its ``limits.timeout_s``; leaving takes a slot again
         (queueing if none is free) and moves the deadline later by the whole time spent
         waiting, queueing included. For the top agent, or outside a run of this node, it does
         nothing. Nested or parallel waits in one run share one interval: the first in releases,
@@ -1315,7 +1316,10 @@ def effective_limits(creator: AgentNode, args: Mapping[str, Any]) -> Limits | st
         timeout_s=timeout_s if timeout_s is not None else lim.timeout_s,
         max_round_trips=max_round_trips if max_round_trips is not None else lim.max_round_trips,
         subtree_allowance=max_subagents if max_subagents is not None else max(allowance, 0),
-        remaining_depth=max_depth if max_depth is not None else max(depth, 0))
+        remaining_depth=max_depth if max_depth is not None else max(depth, 0),
+        timeout_name=("timeout_s" if timeout_s is not None
+                      else f"the timeout_s of {creator.path!r}"
+                      if lim.timeout_name == "timeout_s" else lim.timeout_name))
 
 
 def _short(value: Any, limit: int = 80) -> str:
