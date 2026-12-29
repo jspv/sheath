@@ -138,6 +138,9 @@ Safari rejects (Chrome tolerates it — the classic "works in Chrome, breaks in 
 fix ships in `app/providers.tsx`: a one-time `window.fetch = window.fetch.bind(window)` that
 runs before CopilotKit mounts. If you remove that shim, use Chrome.
 
+**A message disappears just after the page opens.** A message sent while the page is still connecting
+can be lost (seen once, with CopilotKit 1.60.0; cause unknown). Send it again.
+
 **`INCOMPLETE_STREAM` / "terminated" / `No tool output found for function call …` on a turn
 that follows a tool call.** Cause: CopilotKit replays the conversation each turn, and some versions
 put a tool *result* message out of place (1.60 puts an approved call's result after the reply that

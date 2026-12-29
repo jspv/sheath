@@ -67,8 +67,9 @@ async function answer(before = "") {
     if (text && text !== before && (await ready.isVisible())) {
       await sleep(500); // a sidebar that closes has moved by then
       const box = await ready.boundingBox();
+      if (!box) continue; // the agent goes on
       if (box.x >= page.viewportSize().width) throw new Error("the chat is closed");
-      return text;
+      return replies(); // the page may have shown more of the text since
     }
     await sleep(100);
   }
@@ -129,6 +130,39 @@ if (live) {
     await sleep(500);
     expect("notes after one answer", await notes(), ["approved-note"]);
     await button("Reject").last().click();
+    await answer();
+    expect("notes", await notes(), ["approved-note", "first"]);
+  };
+
+  checks["the prompt shows hidden characters"] = async () => {
+    await say("hidden");
+    await button("Approve").waitFor();
+    const shown = await prompt.innerText();
+    const codes = ["202e", "2066", "200b", "2028", "85", "3164", "fe0f", "a0", "2800", "e0041"];
+    const escaped = [...codes, ...Array(9).fill("20")].map((code) => `\\u{${code}}`).join("");
+    if (!shown.includes(`"a${escaped}end"`)) throw new Error(`shown: ${JSON.stringify(shown)}`);
+    // JavaScript has already rounded it.
+    if (/\d{15}/.test(shown)) throw new Error(`a rounded number is shown: ${shown}`);
+    await button("Reject").click();
+    await answer();
+  };
+
+  checks["a call without details can only be rejected"] = async () => {
+    const api = "**/api/copilotkit";
+    await page.route(api, async (route) => {
+      const response = await route.fetch();
+      const body = (await response.text())
+        .replaceAll('"function_call":', '"other":')
+        .replaceAll("Approve running", "Approve \\u202erunning");
+      await route.fulfill({ response, body });
+    });
+    await say("notes unknown");
+    await button("Reject").waitFor();
+    await page.unroute(api);
+    const shown = await prompt.innerText();
+    if (!shown.includes("Approve \\u{202e}running save_note")) throw new Error(`shown: ${shown}`);
+    expect("Approve buttons", await button("Approve").count(), 0);
+    await button("Reject").click();
     await answer();
     expect("notes", await notes(), ["approved-note", "first"]);
   };
