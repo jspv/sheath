@@ -67,6 +67,14 @@ def test_runs_code_and_captures_result(croot):
     assert res.result == 42
 
 
+@pytest.mark.parametrize("ends", ["sys.exit(1)", "os._exit(1)"])
+def test_a_failure_without_a_message_is_reported(croot, ends):
+    sb, _ = _container(croot)
+    res = sb.run_code(f"import os, sys\n{ends}\n")
+    assert res.error == "sheath: the script failed with exit code 1 and no error message"
+    assert (res.exit_code, res.killed_by) == (1, None)
+
+
 def test_network_is_blocked_by_default(croot):
     sb, _ = _container(croot)
     res = sb.run_code(

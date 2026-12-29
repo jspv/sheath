@@ -185,6 +185,7 @@ class BoundedRun:
     stderr_spool: Path | None = None
     spool_cut: tuple[str, ...] = ()      # streams whose file holds only their start
     spool_failed: tuple[str, ...] = ()   # streams over the cap that could not be written
+    unread: tuple[str, ...] = ()         # streams still open when the wait for them ended
 
 
 def _drain(stream, buf: _HeadTail) -> None:
@@ -255,6 +256,8 @@ def _run(argv: list[str], *, timeout: float, cap: int, cwd: Path | str | None,
             proc.wait()
     for t in threads:
         t.join(timeout=_JOIN_TIMEOUT_S)
+    # Before the texts: a reader that ends in between has only added to its text.
+    unread = tuple(n for n, t in zip(("stdout", "stderr"), threads) if t.is_alive())
     texts = out.text(), err.text()
     # A reader still running (a background process holds the pipe) must not write to the file
     # any more once the caller has it.
@@ -263,4 +266,4 @@ def _run(argv: list[str], *, timeout: float, cap: int, cwd: Path | str | None,
     return BoundedRun(*texts, proc.returncode, timed_out,
                       stdout_spool=paths[0], stderr_spool=paths[1],
                       spool_cut=tuple(n for n, s in named if s.cut),
-                      spool_failed=tuple(n for n, s in named if s.failed))
+                      spool_failed=tuple(n for n, s in named if s.failed), unread=unread)

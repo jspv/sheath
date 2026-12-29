@@ -987,6 +987,50 @@ def test_a_crash_without_output_is_reported(tmp_path):
     assert res.error == "sheath: the script crashed or was killed (exit code -9)"
 
 
+@pytest.mark.parametrize("ends", ["sys.exit(1)", "os._exit(1)"])
+def test_a_failure_without_a_message_is_reported(tmp_path, ends):
+    sb, _ = _sandbox(tmp_path)
+    res = sb.run_code(f"import os, sys\nprint('partial', flush=True)\n{ends}\n")
+    assert res.error == "sheath: the script failed with exit code 1 and no error message"
+    assert (res.exit_code, res.stdout, res.killed_by) == (1, "partial\n", None)
+
+
+def test_a_failures_own_message_is_kept_as_it_is(tmp_path):
+    sb, _ = _sandbox(tmp_path)
+    assert sb.run_code("import sys\nsys.exit('no such column')\n").error == "no such column"
+
+
+@pytest.mark.parametrize("late", ["stdout", "stderr"])
+def test_a_failure_whose_output_was_not_read_in_time_says_so(tmp_path, monkeypatch, late):
+    import threading
+
+    from sheath import procio
+
+    real, go, bufs = procio._drain, threading.Event(), []
+
+    class Buffer(procio._HeadTail):
+        def __init__(self, *args):
+            super().__init__(*args)
+            bufs.append(self)                # stdout's, then stderr's
+
+    def drain(stream, buf):
+        if buf is bufs[late == "stderr"]:
+            go.wait(20)
+        real(stream, buf)
+
+    monkeypatch.setattr(procio, "_HeadTail", Buffer)
+    monkeypatch.setattr(procio, "_drain", drain)
+    monkeypatch.setattr(procio, "_JOIN_TIMEOUT_S", 0.2)
+    sb, _ = _sandbox(tmp_path)
+    try:
+        res = sb.run_code(f"import sys\nprint('lost', file=sys.{late}, flush=True)\n"
+                          "sys.exit(3)\n")
+    finally:
+        go.set()
+    assert res.error == ("sheath: the script failed with exit code 3 and no error message; "
+                         f"its {late} could not be read in full")
+
+
 def test_text_loads_exactly_as_saved(tmp_path):
     sb, store = _sandbox(tmp_path)
     res = sb.run_code("save('t', 'a\\r\\nb\\rc\\n')\n")
@@ -1166,7 +1210,8 @@ def check_long_output(sb, store, stream, ending):
         assert res.result == (text if stream == "stdout" else None)
     elif ending == "fails":
         assert res.exit_code == 3 and res.result is None
-        assert res.error == (text if stream == "stderr" else None)
+        assert res.error == (text if stream == "stderr" else
+                             "sheath: the script failed with exit code 3 and no error message")
     else:
         assert res.killed_by == "timeout" and "sheath: killed (timeout)" in res.stderr
     # The script can read it back, whole.

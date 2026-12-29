@@ -234,6 +234,11 @@ def test_a_container_podman_could_not_prepare_is_made_again(tmp_path, monkeypatc
     assert podman.names("start") == names[2:]
 
 
+def test_a_container_run_says_which_output_was_not_read_in_full(tmp_path, monkeypatch):
+    _Podman(monkeypatch, started=BoundedRun("", "", 1, False, unread=("stderr",)))
+    assert _launch(tmp_path).unread == ("stderr",)
+
+
 def test_podman_kills_a_container_it_removes_at_once(tmp_path, monkeypatch):
     # By default it first waits 10 s for the script to stop when asked.
     podman = _Podman(monkeypatch)

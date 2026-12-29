@@ -118,11 +118,12 @@ class _LaunchResult:
     stderr_spool: Path | None = None
     spool_cut: tuple[str, ...] = ()
     spool_failed: tuple[str, ...] = ()
+    unread: tuple[str, ...] = ()
 
 
 def _spooled(run: BoundedRun) -> dict[str, Any]:
     return {"stdout_spool": run.stdout_spool, "stderr_spool": run.stderr_spool,
-            "spool_cut": run.spool_cut, "spool_failed": run.spool_failed}
+            "spool_cut": run.spool_cut, "spool_failed": run.spool_failed, "unread": run.unread}
 
 
 @dataclass
@@ -264,6 +265,10 @@ class _OrchestratedSandbox:
             base_error = (launched.stderr.strip() or None) if code != 0 else None
             if base_error is None and (code < 0 or code > 128):   # by a signal, e.g. no memory
                 base_error = f"sheath: the script crashed or was killed (exit code {code})"
+            elif base_error is None and code != 0:   # e.g. sys.exit(1)
+                base_error = f"sheath: the script failed with exit code {code} and no error message"
+                if launched.unread:
+                    base_error += f"; its {' and '.join(launched.unread)} could not be read in full"
             error = "\n".join(p for p in (base_error, emit_error, ingest_error, publish_error)
                                if p) or None
 
