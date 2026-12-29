@@ -618,7 +618,7 @@ Each of these is true today, whatever the profile says. Each comes with what to 
 7. **Nobody is asked before a tool runs, except over AG-UI.** A side-effecting tool runs when the
    model calls it. A tool with `approval_mode="always_require"` waits for the user only when the
    host serves the agent with `agui_stream`; in `sheath run` and `solve()` it never runs, and the
-   run ends with an empty answer. Elsewhere, add middleware in the host
+   run ends with a `Result.error` that names it. Elsewhere, add middleware in the host
    (`agent_kwargs={"middleware": [...]}` and `subagent_middleware=`) to gate it, or do not give
    such a tool to the agent; point it at a test system while testing.
 8. **Behavior limits from planning and overrides** (section 5 and 3): the verify gate is

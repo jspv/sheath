@@ -59,6 +59,9 @@ When upgrading:
   approves, rejects or cancels the call, and can change its arguments. Only `resume` approves; a
   tool result does not. A new user message without `resume` cancels what is pending. Pending
   approvals are lost when the conversation closes or the program restarts. See [AG-UI and CopilotKit](README.md#ag-ui-and-copilotkit).
+- **Behavior change:** outside AG-UI, a run that calls a tool with `approval_mode="always_require"`
+  has a `Result.error` that names the tool. Before, it ended with an empty answer and no error. When
+  a sub-agent calls such a tool, its task fails, and its parent is told why.
 - **Fix:** a tool output with a top-level `accepted` key no longer gets lost on the next turn. The
   model sees it as `{"result": <output>}`.
 - **Behavior change:** a replayed tool result goes to the nearest call before it with its id, and

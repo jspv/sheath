@@ -69,6 +69,22 @@ def final_text(response: Any) -> str:
     return "\n".join(parts)
 
 
+def approval_needed(response: Any) -> str | None:
+    """What a run that stopped at tools with ``approval_mode="always_require"`` needs, or None:
+    ``tool 'pay' needs approval``."""
+    contents = [c for m in getattr(response, "messages", None) or [] for c in m.contents]
+    answered = {c.call_id for c in contents if str(c.type) == "function_result"}
+    names = list(dict.fromkeys(
+        c.function_call.name for c in contents
+        if str(c.type) == "function_approval_request" and c.function_call is not None
+        and c.function_call.call_id not in answered))
+    if not names:
+        return None
+    if len(names) == 1:
+        return f"tool {names[0]!r} needs approval"
+    return f"tools {', '.join(map(repr, names))} need approval"
+
+
 def _is_empty_answer(response: Any) -> bool:
     """Whether the run ended with no answer at all: no text, or only whitespace, after its last
     tool result, even if the provider reported an error in its place. Not empty: an answer of
@@ -257,6 +273,8 @@ class Conversation:
     def _incomplete(self, response: Any) -> str | None:
         """Why a run that raised nothing did not finish, or None. A check that fails says None."""
         try:
+            if needed := approval_needed(response):
+                return f"incomplete: {needed}, which only an AG-UI client can give"
             if self._tool_choices.limit_reached(self.agent_session):
                 return _LIMIT_REACHED
             return _EMPTY_ANSWER if _is_empty_answer(response) else None

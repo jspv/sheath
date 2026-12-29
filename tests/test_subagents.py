@@ -128,6 +128,32 @@ def test_long_result_arrives_as_handle(tmp_path):
     assert handles[summary["id"]]["source"] == "subagent:a"
 
 
+def test_a_subagents_tool_that_needs_approval_fails_its_task(tmp_path):
+    from agent_framework import tool
+
+    paid = []
+
+    @tool(approval_mode="always_require")
+    def pay() -> str:
+        """Pay."""
+        paid.append(1)
+        return "paid"
+
+    got: dict = {}
+    events: list = []
+    subs = {"a": spec([[text("I'll pay now."), tool_call("pay", {}, "p1")], text("fine")],
+                      tools=[pay])}
+    script = [start("a", 1), wait([1], 1), results(1, 1), cont(1, "do without", 1), wait([1], 2),
+              results(1, 2), record(got)]
+    run_parent(tmp_path, script, subs, events=events)
+    assert got["w1"] == "Task 1 finished with status: failed."
+    assert got["r1"] == ("Task failed: incomplete: tool 'pay' needs approval, "
+                         "which a sub-agent cannot get")
+    assert got["r2"] == "fine"
+    assert paid == []
+    assert [e.message for e in events if e.agent == "a"][:2] == ["started", "failed: RuntimeError"]
+
+
 def test_result_over_spill_cap_is_a_readable_report(tmp_path):
     got: dict = {}
     subs = {"a": spec([text("x" * 500)])}

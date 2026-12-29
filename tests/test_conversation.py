@@ -668,14 +668,33 @@ def test_an_answer_that_is_not_text_is_not_empty(tmp_path, content):
     assert result.error is None
 
 
-def test_a_pending_approval_is_not_an_empty_answer(tmp_path):
+NEEDS_APPROVAL = "incomplete: {}, which only an AG-UI client can give"
+
+
+@pytest.mark.parametrize("said", ["", "I'll pay now."])
+def test_a_tool_that_needs_approval_ends_the_run_with_an_error(tmp_path, said):
+    paid = []
+
     @tool(approval_mode="always_require")
     def pay(amount: int) -> str:
         """Pay."""
+        paid.append(amount)
         return "paid"
 
-    [result] = _ask(tmp_path, [tool_call("pay", {"amount": 1})], tools=[pay])
-    assert result.error is None
+    @tool(approval_mode="always_require")
+    def sign() -> str:
+        """Sign."""
+        paid.append("signed")
+        return "signed"
+
+    pays = [text(said), tool_call("pay", {"amount": 1}, "p1"), _count()]   # count needs none
+    first, both, last = _ask(tmp_path, [pays, [*pays, tool_call("sign", {}, "p2")], text("Fine.")],
+                             turns=3, tools=[pay, sign, count])
+    assert first.error == NEEDS_APPROVAL.format("tool 'pay' needs approval")
+    assert first.final_text == said
+    assert both.error == NEEDS_APPROVAL.format("tools 'pay', 'sign' need approval")
+    assert (last.final_text, last.error) == ("Fine.", None)
+    assert paid == []
 
 
 def test_a_run_a_host_ends_at_a_tool_is_not_an_empty_answer(tmp_path):

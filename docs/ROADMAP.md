@@ -16,8 +16,8 @@ allowed packages and the Docker sandbox are tested in CI, and publishing waits f
 [`RELEASING.md`](RELEASING.md) lists what is run by hand. In the container sandbox, `run_python`
 keeps to a sub-agent's folder and grants. The Parquet reader refuses a workspace through which a
 script could change Python or the packages it uses. Known gaps: pending approvals are lost on a
-restart; outside AG-UI, a tool that needs approval ends the run without an error; the `local`
-sandbox does not confine sub-agents.
+restart; only an AG-UI client can approve a tool call, so elsewhere the run ends with an error, and
+a sub-agent's task fails; the `local` sandbox does not confine sub-agents.
 
 ### Agent profiles (0.6.0)
 Design: [`2026-12-26-agent-profiles-design.md`](superpowers/specs/2026-12-26-agent-profiles-design.md).

@@ -354,6 +354,8 @@ class ConfinedSubagent:
 
     async def _run_tagged(self, messages: Any, session: Any, kwargs: dict[str, Any],
                           spill_text: Callable[..., str], run: RunState) -> AgentResponse:
+        from .conversation import approval_needed   # local: conversation imports session -> circular
+
         sess = self._session
         sess.status_bus.emit(StatusEvent(tool="sheath", message="started", agent=self.name))
         try:
@@ -374,6 +376,8 @@ class ConfinedSubagent:
                 raise TimeoutError(
                     f"sub-agent {self.name!r} ran past {limit_name} ({timeout:g}s)"
                 ) from None
+            if needed := approval_needed(response):
+                raise RuntimeError(f"incomplete: {needed}, which a sub-agent cannot get")
             report = spill_text(sess, self.name, response.text,
                                 source=f"subagent:{self.name}")
         except BaseException as e:
