@@ -382,15 +382,16 @@ class HandleStore:
     _DESCRIBERS = {"dataframe": "_describe_dataframe", "json": "_describe_textual",
                    "text": "_describe_textual", "binary": "_describe_binary"}
 
-    def __init__(self, root: Path | str, *, refuse_links: bool = False) -> None:
-        """With ``refuse_links``, ``UnsafeRootError`` if ``root`` holds a hard link to a file that
-        the host runs. Without, dataframes of scripts can't be read then."""
+    def __init__(self, root: Path | str, *, allow_links: bool | None = None) -> None:
+        """``allow_links`` is for a session that is opening, which then calls ``opened()``: with
+        ``False``, ``UnsafeRootError`` if ``root`` holds a hard link to a file that the host runs.
+        Otherwise dataframes of scripts can't be read then."""
         parquet_worker.load_packages()  # before there is a folder that scripts can write to
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         # Opens every Parquet file this process did not write. Before anything is made in the root,
         # as it may refuse it.
-        self._parquet = ParquetWorker(self.root, refuse_links=refuse_links)
+        self._parquet = ParquetWorker(self.root, allow_links=allow_links)
         # Creates handles/ and .sheath/ as real directories, or refuses the root if either
         # exists as a link: every write below lands inside one of them.
         workspace.ensure_layout(self.root)
@@ -418,6 +419,10 @@ class HandleStore:
         self._creations = 0                  # nested _creating() blocks; under the lock
         self._created: list[Handle] = []     # saved in them, not announced yet
         self._load_manifest()
+
+    def opened(self) -> None:
+        """To be called by a session that gave ``allow_links``, before any script can run."""
+        self._parquet.opened()
 
     def close(self) -> None:
         """Stop the process that reads Parquet files. The store stays usable: the next such

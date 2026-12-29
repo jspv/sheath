@@ -18,6 +18,7 @@ import pandas as pd
 import pytest
 
 from sheath import SandboxConfig, Sheath, SheathConfig, parquet_worker
+from sheath import session as session_module
 from sheath.handles import HandleStore
 from sheath.parquet_worker import ParquetWorker, ParquetWorkerUnavailableError
 from sheath.session import Session
@@ -25,6 +26,7 @@ from sheath.testing import StubChatClient, text
 from sheath.workspace import UnsafeRootError
 
 PACKAGE_FILE = Path(dateutil.__file__).with_name("easter.py")
+SHEATH = Path(parquet_worker.__file__).parent
 OPENS = ("one-shot", "pinned", "conversation")
 
 
@@ -42,6 +44,9 @@ def hard_link():
                 raise
             pytest.skip(f"cannot hard-link {file} here: {e.strerror}")
         made.append(name)
+        if not os.path.samefile(file, name):
+            pytest.skip("an overlay filesystem gives a file of its lower layer and a new link to it "
+                        "different numbers")
         return name
 
     yield link
@@ -90,7 +95,7 @@ def _reads(worker, folder):
     try:
         return worker.describe(folder / "sample.parquet")["n_rows"] == 1
     except ParquetWorkerUnavailableError as e:
-        assert "can change the installed" in str(e)
+        assert "the Parquet reader could not start" in str(e)
         return False
     finally:
         worker.close()
@@ -102,8 +107,10 @@ def _tree(folder):
 
 @pytest.mark.parametrize("how", OPENS)
 @pytest.mark.parametrize("name, file", [
-    ("dateutil", PACKAGE_FILE), ("Python", Path(os.path.realpath(sys.executable))),
-    ("sheath", Path(parquet_worker.__file__))])
+    ("the installed dateutil", PACKAGE_FILE),
+    ("the Python program", Path(os.path.realpath(sys.executable))),
+    *(("the installed sheath", SHEATH / file)
+      for file in ("parquet_worker.py", "session.py", "__init__.py", "tools/files.py"))])
 def test_a_workspace_that_shares_a_file_with_the_host_is_refused(tmp_path, hard_link, how, name,
                                                                  file):
     base = tmp_path / "ws"
@@ -113,9 +120,10 @@ def test_a_workspace_that_shares_a_file_with_the_host_is_refused(tmp_path, hard_
     with pytest.raises(UnsafeRootError) as e:
         _open(base, how)
     message = str(e.value)
-    assert f"the installed {name}" in message and "'venv/lib/x.py'" in message
+    assert name in message and "'venv/lib/x.py'" in message
     assert str(folder) in message and "root_dir" in message
-    assert "UV_LINK_MODE=copy" in message and "--reinstall" in message
+    assert 'link-mode = "copy"' in message and "UV_LINK_MODE=copy" in message
+    assert "uv sync --reinstall" in message
     assert "allow_importable_root=True" in message
     assert _tree(base) == before      # nothing made, changed or removed
 
@@ -184,16 +192,8 @@ def test_a_folder_that_cannot_be_searched_does_not_hide_a_link(tmp_path, hard_li
     base = tmp_path / "ws"
     for name in "ab":
         hard_link(PACKAGE_FILE, base / name / "x")
-    failed, number = [], errno.EACCES if first == "closed" else errno.EMFILE
-    scandir = os.scandir
-
-    def fails(path):        # for the folder that is looked into first
-        if not failed and not os.path.samefile(path, base):
-            failed.append(path)
-            raise OSError(number, os.strerror(number))
-        return scandir(path)
-
-    monkeypatch.setattr(parquet_worker.os, "scandir", fails)
+    failed = _fails_once(monkeypatch, base,
+                         errno.EACCES if first == "closed" else errno.EMFILE)
     with pytest.raises(UnsafeRootError):
         _open(base, "pinned")
     assert failed
@@ -312,3 +312,176 @@ def test_a_store_of_its_own_only_turns_dataframes_off(tmp_path, hard_link):
     store = HandleStore(tmp_path / "ws")
     assert _reads(store._parquet, tmp_path) is False
     assert isinstance(store._parquet, ParquetWorker)
+
+
+# --- what is remembered -------------------------------------------------------------------------
+
+def _refused_then_mended(base, link):
+    """Another open finds the hard link ``link``, which is then removed."""
+    with pytest.raises(UnsafeRootError):
+        Session.create(_config(base))
+    link.unlink()
+
+
+@pytest.mark.parametrize("why", ["closed", "too late"])
+def test_a_refusal_for_another_reason_does_not_hide_a_link(tmp_path, hard_link, monkeypatch, why):
+    base = tmp_path / "ws"
+    (base / "closed").mkdir(parents=True)
+    with monkeypatch.context() as m:
+        if why == "closed":
+            _fails_once(m, base, errno.EACCES)
+        else:
+            m.setattr(parquet_worker, "MAX_SEARCH_SECONDS", -1.0)
+        assert _open(base, "pinned") is False
+    link = hard_link(PACKAGE_FILE, base / "x")
+    _refused_then_mended(base, link)
+    assert _open(base, "pinned") is False       # as it was
+
+
+def _fails_once(monkeypatch, base, number):
+    """The first folder below ``base`` that is looked into can't be listed."""
+    failed, scandir = [], os.scandir
+
+    below = {(st.st_dev, st.st_ino) for p in base.iterdir() for st in [p.stat()]}
+
+    def fails(path):
+        st = os.stat(path)
+        if not failed and (st.st_dev, st.st_ino) in below:
+            failed.append(path)
+            raise OSError(number, os.strerror(number))
+        return scandir(path)
+
+    monkeypatch.setattr(parquet_worker.os, "scandir", fails)
+    return failed
+
+
+def test_a_session_counts_as_open_though_its_search_failed(tmp_path, hard_link, monkeypatch):
+    base = tmp_path / "ws"
+    (base / "folder").mkdir(parents=True)
+    with monkeypatch.context() as m:
+        failed = _fails_once(m, base, errno.EMFILE)
+        first = Session.create(_config(base))
+        assert failed
+    _refused_then_mended(base, hard_link(PACKAGE_FILE, base / "x"))
+    assert _open(base, "pinned") is False
+    asyncio.run(first.aclose())
+
+
+def test_every_workspace_counts_as_opened_when_the_record_is_full(tmp_path, hard_link,
+                                                                 monkeypatch):
+    monkeypatch.setattr(parquet_worker, "_opened", set())
+    monkeypatch.setattr(parquet_worker, "_MAX_ROOTS", 1)
+    assert _open(tmp_path / "other", "pinned") and _open(tmp_path / "ws", "pinned")
+    assert len(parquet_worker._opened) == 1
+    _refused_then_mended(tmp_path / "ws", hard_link(PACKAGE_FILE, tmp_path / "ws" / "x"))
+    assert _open(tmp_path / "ws", "pinned") is False
+
+
+def _during_the_first_search(monkeypatch, act):
+    """Call ``act`` when the next search has come to its end."""
+    search, done = parquet_worker._refuse_links, []
+
+    def then_act(*args):
+        first = not done
+        done.append(True)
+        try:
+            return search(*args)
+        finally:
+            if first:
+                act()
+
+    monkeypatch.setattr(parquet_worker, "_refuse_links", then_act)
+
+
+def test_a_link_found_while_another_session_opens_counts_for_it(tmp_path, hard_link, monkeypatch):
+    base = tmp_path / "ws"
+    base.mkdir()
+    # It comes after the first has looked, whose scripts can use it before it goes.
+    _during_the_first_search(monkeypatch, lambda: _refused_then_mended(
+        base, hard_link(PACKAGE_FILE, base / "x")))
+    first = Session.create(_config(base))
+    assert _reads(first.store._parquet, tmp_path) is False
+    assert _open(base, "pinned") is False
+    asyncio.run(first.aclose())
+
+
+def test_two_refused_opens_at_once_are_not_held_against_a_workspace(tmp_path, hard_link,
+                                                                   monkeypatch):
+    base = tmp_path / "ws"
+    link = hard_link(PACKAGE_FILE, base / "x")
+    _during_the_first_search(monkeypatch, lambda: _refused_then_mended(base, link))
+    with pytest.raises(UnsafeRootError):
+        Session.create(_config(base))
+    assert _open(base, "pinned") is True
+
+
+@pytest.mark.parametrize("cfg", [{}, {"allow_importable_root": True}])
+def test_a_start_that_fails_does_not_count_as_open(tmp_path, hard_link, monkeypatch, cfg):
+    base = tmp_path / "ws"
+    base.mkdir()
+    link = hard_link(PACKAGE_FILE, base / "x") if cfg else None
+
+    def fails(*args):
+        raise RuntimeError("no sandbox")
+
+    with monkeypatch.context() as m:
+        m.setattr(session_module, "_build_sandbox", fails)
+        with pytest.raises(RuntimeError, match="no sandbox"):
+            Session.create(_config(base, **cfg))
+    _refused_then_mended(base, link or hard_link(PACKAGE_FILE, base / "x"))
+    assert _open(base, "pinned") is True
+
+
+# --- the host's own files -----------------------------------------------------------------------
+
+@pytest.mark.parametrize("way", ["package", "a folder of it", "Python"])
+def test_a_link_on_the_way_does_not_hide_a_hard_link(tmp_path, stand_in, monkeypatch, way):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    if way == "package":        # neither its name nor its real place is in the workspace
+        (ws / "site").symlink_to(stand_in.parent)
+        (tmp_path / "way").symlink_to(ws / "site")
+        sys.modules["dateutil"].__file__ = str(tmp_path / "way" / "dateutil" / "__init__.py")
+    elif way == "Python":
+        (ws / "python").symlink_to(os.path.realpath(sys.executable))
+        (tmp_path / "python").symlink_to(ws / "python")
+        monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
+    else:
+        (tmp_path / "apart").mkdir()
+        (ws / "link").symlink_to(tmp_path / "apart")
+        (stand_in / "sub").symlink_to(ws / "link")
+    assert _open(ws, "pinned") is False
+    os.link(stand_in / "__init__.py", ws / "x")
+    with pytest.raises(UnsafeRootError, match="'x', a hard link"):
+        _open(ws, "pinned")
+
+
+def test_a_file_of_sheath_that_was_replaced_is_looked_for(tmp_path, monkeypatch):
+    # As an editor does, in a source tree.
+    part = tmp_path / "package" / "sub" / "part.py"
+    part.parent.mkdir(parents=True)
+    part.write_text("")
+    (tmp_path / "package" / "worker.py").write_text("")
+    monkeypatch.setattr(parquet_worker, "__file__", str(tmp_path / "package" / "worker.py"))
+    Session.create(_config(tmp_path / "ws")).store.close()
+    (tmp_path / "new").write_text("")
+    os.replace(tmp_path / "new", part)
+    os.link(part, tmp_path / "ws" / "x")
+    with pytest.raises(UnsafeRootError, match="the installed sheath"):
+        _open(tmp_path / "ws", "pinned")
+
+
+def test_a_workspace_in_a_package_is_not_taken_for_the_package(stand_in):
+    ws = stand_in / "ws"
+    ws.mkdir()
+    (ws / "a").write_text("")
+    os.link(ws / "a", ws / "b")
+    assert _open(ws, "pinned") is False
+
+
+def test_the_log_says_that_a_closed_folder_may_hide_a_link(tmp_path, monkeypatch, caplog):
+    (tmp_path / "ws" / "closed").mkdir(parents=True)
+    _fails_once(monkeypatch, tmp_path / "ws", errno.EACCES)
+    assert _open(tmp_path / "ws", "pinned") is False
+    (record,) = [r for r in caplog.records if r.name == "sheath.parquet_worker"]
+    assert "may hide a hard link" in record.getMessage()

@@ -208,7 +208,7 @@ class Session:
         # .sheath/runs/run-XXXX behind, one per attempt. A root that already existed (a pinned
         # root_dir, a resumed thread) is never touched: it is not ours to delete.
         try:
-            store = HandleStore(root, refuse_links=not config.allow_importable_root)
+            store = HandleStore(root, allow_links=config.allow_importable_root)
             if pre_existing:
                 root_lock.join(root)
             limits = ControlPlaneLimits(max_emit_bytes=config.max_emit_bytes,
@@ -232,6 +232,7 @@ class Session:
         if config.transcript != "off":
             session._open_transcript([*secrets, config.search.api_key, *environment_secrets()],
                                      transcript_redact)
+        store.opened()      # last, as a start that fails has run no script
         return session
 
     def _open_transcript(self, secrets: Iterable[str | None],

@@ -452,7 +452,14 @@ def load_packages() -> None:
 # folder is taken for it only at the same path and if the system gives it the same inode; it then
 # stays refused too. (If the host opens it under another letter case, it is checked anew.)
 _refused: dict[tuple, _Refusal] = {}
+# Where a search found nothing. May forget: an error that will pass then counts for more.
 _passed: set[tuple] = set()
+# Where a session was open, so that a script may have used a link that is found later. Must not
+# forget: when it is full, every workspace counts as one of these.
+_opened: set[tuple] = set()
+_opening: weakref.WeakSet[ParquetWorker] = weakref.WeakSet()    # their sessions are not open yet
+_memory = threading.Lock()      # over a change to these that depends on another
+_MAX_ROOTS = 10_000             # in each of the two sets
 # Errors that a script can cause by what it does to its folders. Others say nothing of them.
 _CAUSED = (errno.EACCES, errno.EPERM, errno.ENAMETOOLONG)
 
@@ -464,14 +471,16 @@ def _status(path: Path) -> os.stat_result | None:
         return None
 
 
-def _package_files(workspace: Path | None,
-                   stopped: Callable[[], bool] = lambda: False) -> list[str]:
+def _package_files(workspace: Path | None, stopped: Callable[[], bool] = lambda: False,
+                   any_hard_link: bool = False) -> list[str]:
     """``name=file`` for each of ``_PACKAGES`` that the host has loaded, from the module itself.
-    Raises if a script could change one, this script, the standard library or the Python program: if
-    it, or a link on the way to it, is in ``workspace``, or ``workspace`` is in it. For all but the
-    standard library, a hard link in ``workspace`` counts too. ``stopped`` ends the search."""
+    Raises if a script could change one, sheath, the standard library or the Python program: if it,
+    or a link on the way to it, is in ``workspace``, or ``workspace`` is in it. For all but the
+    standard library, a hard link in ``workspace`` counts too. ``stopped`` ends the search for those.
+    With ``any_hard_link`` it is made even if there is another reason, and one found is raised."""
     out = []
     places = []
+    problem = None
     code = [("Python", os.__file__), ("sheath", __file__)]
     code += [(name, getattr(sys.modules.get(name), "__file__", None)) for name in _PACKAGES]
     for name, file in code:
@@ -485,19 +494,21 @@ def _package_files(workspace: Path | None,
             parts = [*homes, *(home.with_name(f"{name}.libs") for home in homes)]
             if (_leads_through(plain, workspace)
                     or any(_within(workspace, part) for part in parts)):
-                raise _changeable(name)
-            if name in _PACKAGES and not alone:
-                places += [(name, real.parent), (name, real.parent.with_name(f"{name}.libs"))]
+                problem = problem or _changeable(name)
+            if alone or name == "sheath":
+                places.append((name, real if alone else real.parent))
             elif name != "Python":
-                places.append((name, real))
+                places += [(name, real.parent), (name, real.parent.with_name(f"{name}.libs"))]
         if name in _PACKAGES:
             out.append(f"{name}={real}")
     if workspace is not None:
         if sys.executable:
             if _leads_through(Path(sys.executable), workspace):
-                raise _changeable("Python")
+                problem = problem or _changeable("Python")
             places.append(("Python", Path(os.path.realpath(sys.executable))))
-        _refuse_links(workspace, places, stopped)
+        if problem is not None and not any_hard_link:
+            raise problem
+        _refuse_links(workspace, places, stopped, problem)
     return out
 
 
@@ -511,7 +522,8 @@ def _hard_link(name: str, below: list[str], file: str) -> _WorkspaceRefusedError
     shown = ascii(os.path.join(*below, file))       # a script may have chosen the name
     if len(shown) > _MAX_PATH_CHARS:
         shown = shown[:_MAX_PATH_CHARS] + "... (cut)"
-    return _changeable(name, f"holds {shown}, a hard link to a file of the installed {name}")
+    what = "the Python program" if name == "Python" else f"a file of the installed {name}"
+    return _changeable(name, f"holds {shown}, a hard link to {what}")
 
 
 def _leads_through(path: Path, workspace: Path) -> bool:
@@ -545,29 +557,35 @@ def _folders_on_the_way(file: Path) -> Iterator[Path]:
 
 
 def _refuse_links(workspace: Path, places: list[tuple[str, Path]],
-                  stopped: Callable[[], bool]) -> None:
+                  stopped: Callable[[], bool],
+                  problem: _WorkspaceRefusedError | None = None) -> None:
     """Raise if a file in ``workspace`` is one of those in ``places``, under whatever name, or if a
-    folder of theirs is a link that leads there. A hard link counts most, as a session does not open
-    then: a script could make a folder that can't be searched, so the search goes on after one."""
-    known = _files_in(tuple((name, place, st and (st.st_dev, st.st_ino, st.st_mtime_ns))
-                            for name, place in places for st in [_status(place)]))
+    folder of theirs is a link that leads there; else raise ``problem``. A hard link counts most, as
+    a session does not open then: a script could make a folder that can't be searched, so the search
+    goes on after one."""
+    without = workspace if problem else None      # which it may be: it is in one of the places
+    try:
+        known = _files_in(tuple((name, place, _version(name, place, without))
+                                for name, place in places), without)
+    except _WorkspaceRefusedError as e:
+        raise problem or e
     for name, link in known.links:
         target = Path(os.path.realpath(link))
         if (_leads_through(link, workspace) or _within(target, workspace)
                 or _within(workspace, target)):
-            raise _changeable(name)
+            problem = problem or _changeable(name)
     # Hard links don't lead to other devices. (One mounted inside the workspace is searched with it,
     # but is not a reason to search.)
     there = _status(workspace)
     if there and there.st_dev not in known.devices:
+        if problem is not None:
+            raise problem
         return
     from .nofollow import (  # not in the process, which has no package
         LinkedPathError,
         LostFolderError,
         walk_everything,
     )
-
-    problem: _WorkspaceRefusedError | None = None
 
     def note(found: _WorkspaceRefusedError) -> None:
         nonlocal problem
@@ -580,15 +598,17 @@ def _refuse_links(workspace: Path, places: list[tuple[str, Path]],
         folder = os.path.join(workspace, *below)
         note(_WorkspaceRefusedError(_Refusal(
             "a folder in the workspace could not be searched",
-            f" ({ascii(folder[:1000])}: {error.strerror})",
+            f" ({ascii(folder[:1000])}: {error.strerror}; it may hide a hard link to code that this "
+            "program runs)",
             isinstance(error, LostFolderError) or error.errno in _CAUSED)))
 
     def go_on() -> None:
         if stopped():
             raise _Broken(_CLOSED)
         if time.monotonic() > deadline:
-            raise _WorkspaceRefusedError(
-                _Refusal("the workspace holds too many files to search"))
+            note(_WorkspaceRefusedError(
+                _Refusal("the workspace holds too many files to search")))
+            raise problem
 
     deadline = time.monotonic() + MAX_SEARCH_SECONDS
     for below, name, folder, is_folder in walk_everything(
@@ -618,23 +638,41 @@ class _Files(NamedTuple):
     links: list[tuple[str, Path]]       # subfolders that are links; what they hold is not in ids
 
 
-@functools.lru_cache(maxsize=4)
-def _files_in(places: tuple[tuple[str, Path, Any], ...]) -> _Files:
-    """The files that ``places`` (a name, a file or folder, and what changes when it is installed
-    again) hold. Kept, as it takes a while; a file with one name now can get another later. A file
-    replaced on its own, deep in a package, is not noticed."""
-    out = _Files({}, set(), [])
+def _unlisted(e: OSError) -> None:
+    raise _WorkspaceRefusedError(_Refusal(
+        "the installed packages could not be listed", f" ({e.filename!r}: {e.strerror})",
+        lasting=False)) from None
 
-    def failed(e: OSError) -> None:
-        raise _WorkspaceRefusedError(_Refusal(
-            "the installed packages could not be listed", f" ({e.filename!r}: {e.strerror})",
-            lasting=False)) from None
+
+def _folders(place: Path, without: Path | None) -> Iterator[tuple[str, list[str], list[str]]]:
+    """``os.walk(place)`` less the folder ``without`` and sheath's own workspaces: a host started in
+    a package's folder makes them there, and scripts write in them."""
+    for folder, folders, files in os.walk(place, onerror=_unlisted):
+        folders[:] = [sub for sub in folders if sub != ".sheath" and not (
+            without and _among([Path(folder, sub)], without))]
+        yield folder, folders, files
+
+
+def _version(name: str, place: Path, without: Path | None) -> Any:
+    """What changes when ``place`` is installed again, or, as sheath may run from a source tree that
+    is being edited, when any file of sheath's is replaced."""
+    folders = [f for f, _, _ in _folders(place, without)] if name == "sheath" else []
+    return tuple(st and (st.st_dev, st.st_ino, st.st_mtime_ns)
+                 for st in map(_status, map(Path, folders or [place])))
+
+
+@functools.lru_cache(maxsize=4)
+def _files_in(places: tuple[tuple[str, Path, Any], ...], without: Path | None) -> _Files:
+    """The files that ``places`` (a name, a file or folder, and its ``_version``) hold, but not those
+    in ``without``. Kept, as it takes a while; a file with one name now can get another later. A file
+    of a package that is replaced on its own, deep in it, is not noticed."""
+    out = _Files({}, set(), [])
 
     for name, place, _ in places:
         files = [place]
         if os.path.isdir(place):
             files = []
-            for folder, folders, found in os.walk(place, onerror=failed):
+            for folder, folders, found in _folders(place, without):
                 files += [Path(folder, file) for file in found]
                 out.links.extend((name, Path(folder, sub)) for sub in folders
                                  if os.path.islink(os.path.join(folder, sub)))
@@ -648,7 +686,7 @@ def _files_in(places: tuple[tuple[str, Path, Any], ...]) -> _Files:
             except FileNotFoundError:    # no such folder, or a link to nothing
                 continue
             except OSError as e:
-                failed(e)
+                _unlisted(e)
     return out
 
 
@@ -689,11 +727,13 @@ class ParquetWorker:
 
     ``workspace`` is the folder that scripts write to. Make this before any of them runs: it looks
     now for ways to change what the process will run, as a script could use one and then remove it.
-    What it finds is raised when the process is first needed. With ``refuse_links``, a hard link is
-    raised at once, as ``UnsafeRootError``.
+    What it finds is raised when the process is first needed.
+
+    A session that is opening says with ``allow_links`` whether it accepts a hard link, which is
+    raised at once as ``UnsafeRootError`` if not, and calls ``opened()`` before any script can run.
     """
 
-    def __init__(self, workspace: Path | None = None, *, refuse_links: bool = False) -> None:
+    def __init__(self, workspace: Path | None = None, *, allow_links: bool | None = None) -> None:
         load_packages()
         self._workspace = workspace
         self._warned = False
@@ -706,13 +746,54 @@ class ParquetWorker:
         there = _status(workspace) if workspace is not None else None
         self._root = there and (os.path.realpath(workspace), there.st_dev, there.st_ino)
         self._refused: _Refusal | None = None
+        with _memory:
+            _opening.add(self)       # before the search: see _tell_others()
+        self._look_first(allow_links)
+        if allow_links is None:
+            self.opened()
+
+    def _look_first(self, allow_links: bool | None) -> None:
+        if allow_links is not False and self._root in _refused:
+            return
         try:
-            self._packages(lambda: False, refuse_links)
+            self._search(lambda: False, any_hard_link=allow_links is False)
         except _WorkspaceRefusedError as e:
-            # Whatever the reason: a script may use a link and remove it before the next check. Not
-            # if there was none to begin with.
-            if self._root not in _passed:
-                self._refused = e.given
+            if e.given.link and allow_links is False:
+                self._tell_others(e.given)
+                from .workspace import UnsafeRootError   # not in the process, as above
+
+                raise UnsafeRootError(
+                    f"the workspace {str(self._workspace)!r} {e.given.link}. A script in the "
+                    "sandbox could change that file, which this Python program runs outside it. "
+                    "Use another root_dir. Or, if uv made the link, set link-mode = \"copy\" (or "
+                    "UV_LINK_MODE=copy) and run uv sync --reinstall there. To accept the risk, set "
+                    "SheathConfig(allow_importable_root=True).") from None
+            with _memory:
+                # Whatever the reason: a script may use a link and remove it before the next check.
+                # Not if the error will pass and there was no link to begin with.
+                if self._refused is None and (e.given.lasting or self._root not in _passed):
+                    self._refused = e.given
+
+    def _tell_others(self, found: _Refusal) -> None:
+        """This session won't open, so none of its scripts will use the hard link it found. But one
+        of another session may have, or will if that session is opening and has already searched."""
+        with _memory:
+            if self._root in _opened or len(_opened) >= _MAX_ROOTS:
+                _refused.setdefault(self._root, found)
+            for other in _opening:
+                if other is not self and other._root == self._root:
+                    other._refused = found
+
+    def opened(self) -> None:
+        """Scripts may run from now on, so what was found stays true of the workspace."""
+        with _memory:
+            _opening.discard(self)
+            if self._root is None:
+                return
+            if len(_opened) < _MAX_ROOTS:
+                _opened.add(self._root)
+            if self._refused and self._refused.lasting:
+                _refused.setdefault(self._root, self._refused)
 
     def describe(self, path: Path) -> dict[str, Any]:
         """As ``describe()`` above. The reply is checked as strictly as sandbox metadata."""
@@ -865,32 +946,23 @@ class ParquetWorker:
                          " and the program started again" if given.lasting else "")
         raise problem
 
-    def _packages(self, stopped: Callable[[], bool], refuse_links: bool = False) -> list[str]:
+    def _packages(self, stopped: Callable[[], bool]) -> list[str]:
         """``_package_files()``, which also raises for a workspace that stays refused."""
         known = self._refused or _refused.get(self._root)
-        if known and not (refuse_links and known.link):     # else look if the link is still there
+        if known:
             raise _WorkspaceRefusedError(known)
         try:
-            files = _package_files(self._workspace, stopped)
+            return self._search(stopped)
         except _WorkspaceRefusedError as e:
-            unopened = refuse_links and e.given.link
-            # The session won't open, so none of its scripts will use the link. But those of an
-            # earlier session may have.
-            if e.given.lasting and self._root and (not unopened or self._root in _passed):
-                _refused.setdefault(self._root, e.given)
-            if unopened:
-                from .workspace import UnsafeRootError   # not in the process, as above
-
-                raise UnsafeRootError(
-                    f"the workspace {str(self._workspace)!r} {e.given.link}. A script in the "
-                    "sandbox could change that file, which this Python program runs outside it. "
-                    "Use another root_dir. Or, if the link is in a virtual environment, install "
-                    "that environment again with UV_LINK_MODE=copy and --reinstall (for uv). To "
-                    "accept the risk, set SheathConfig(allow_importable_root=True).") from None
+            if e.given.lasting and self._root:
+                _refused[self._root] = e.given
             raise
+
+    def _search(self, stopped: Callable[[], bool], any_hard_link: bool = False) -> list[str]:
+        files = _package_files(self._workspace, stopped, any_hard_link)
         if self._root:
-            if len(_passed) >= 10_000:
-                _passed.clear()      # an error or a link found later is then judged as at first
+            if len(_passed) >= _MAX_ROOTS:
+                _passed.clear()
             _passed.add(self._root)
         return files
 

@@ -1704,6 +1704,8 @@ def test_a_refusal_is_not_tried_again_and_close_ends_the_search(tmp_path, ok, wo
     closer = threading.Thread(target=w.close)
 
     def closing(folder):
+        if not isinstance(folder, int):      # one of sheath's own, not of the workspace
+            return scandir(folder)
         searches.append(folder)
         closer.start()       # it waits for the lock, which the search holds
         while not w._closes:
