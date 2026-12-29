@@ -17,6 +17,9 @@ wheels/
 .pytest_cache/
 .ruff_cache/
 
+# The MCP test server, installed for tests/test_mcp_everything.py
+tests/integration/**/node_modules/
+
 # Sheath session artifacts
 .sheath/
 

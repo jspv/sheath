@@ -1,0 +1,8 @@
+{
+  "name": "sheath-mcp-integration",
+  "private": true,
+  "description": "The official MCP test server, for tests/test_mcp_everything.py. Install with: npm ci --ignore-scripts",
+  "dependencies": {
+    "@modelcontextprotocol/server-everything": "2.5.1"
+  }
+}
