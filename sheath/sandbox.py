@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -89,10 +90,17 @@ class ControlPlaneLimits:
 
 
 class SandboxExecutor(Protocol):
-    """Swappable execution backend. Local now; container/remote later."""
+    """Swappable execution backend. Local now; container/remote later.
+
+    A backend must itself keep a sub-agent's code to where that sub-agent may write: ask
+    ``delegation.write_scope()`` at each run. ``writable``, if given, takes its place: sheath
+    passes it with a script of its own that must write one file (``publish_handle``), and only
+    when the current agent may not write everywhere.
+    """
 
     def run_script(self, path: str, args: list[str] | None = None) -> ExecResult: ...
-    def run_code(self, code: str, args: list[str] | None = None) -> ExecResult: ...
+    def run_code(self, code: str, args: list[str] | None = None, *,
+                 writable: tuple[str, ...] | None = None) -> ExecResult: ...
 
 
 @dataclass
@@ -192,12 +200,19 @@ class _OrchestratedSandbox:
 
         workspace.verify_layout(self.root)
         scope = delegation.write_scope() if self.confines_writes else None
-        if scope is None:                      # the whole workspace
-            return self._run_prepared(script, argv, None)
         node = delegation.current_node()
-        with workspace.prepare_writable(self.root, scope if writable is None else writable,
-                                        own=node.folder if node else None) as paths:
-            return self._run_prepared(script, argv, paths)
+        with self._root_held(alone=scope is not None):
+            if scope is None:                      # the whole workspace
+                return self._run_prepared(script, argv, None)
+            with workspace.prepare_writable(self.root, scope if writable is None else writable,
+                                            own=node.folder if node else None) as paths:
+                return self._run_prepared(script, argv, paths)
+
+    @contextlib.contextmanager
+    def _root_held(self, *, alone: bool) -> Iterator[None]:
+        """Entered before a run touches the root: a backend can keep out other sessions that
+        share it, all of them if ``alone``. This one does nothing."""
+        yield
 
     def _run_prepared(self, script: Path, argv: list[str],
                       writable: tuple[str, ...] | None) -> ExecResult:

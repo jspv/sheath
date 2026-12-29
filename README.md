@@ -796,8 +796,11 @@ result = sheath.solve("Split this research into two leads, run them in parallel,
 - A granted path that doesn't exist is made for each run, as a file if its name has a suffix and as a folder if not, and removed afterwards if still empty.
 - A granted single file can be written in place but not replaced by a rename, and no file can be renamed or hard-linked between two granted paths (`shutil.move` copies instead).
 - `run_python` returns an error, and runs nothing, if the folder or a grant is or goes through a symbolic link, is neither a file nor a folder, or has a colon, comma, quote, backslash or control character in its name.
+- Sessions can share a root. A sub-agent's run waits until no script of another session is running there, up to `sandbox.timeout_s` plus 30 seconds, then returns an error; other sessions' runs wait in turn while its container is set up (with Docker, until it ends). Runs of top agents don't wait for each other. A session with the `local` sandbox takes no part in this, so don't let one share a root with sub-agents that must be confined. The lock is a file in `.sheath/`, so a filesystem without file locks refuses a sub-agent's run.
+- The lock is per root. Don't put a session's root inside another session's root: a script of the outer one can swap folders of the inner one for links while a sub-agent's container is set up, and so open a folder outside the workspace to it.
 - Hard links made earlier are not followed up: if the top agent's code linked a file into a sub-agent's folder, the sub-agent can change that file.
-- With Podman on a Mac, a run can start about 5 seconds late if a granted path was replaced or made again just before, because Podman's virtual machine takes that long to notice.
+- With Podman on a Mac, a run can start about 5 seconds late if a granted path was replaced or made again just before, because Podman's virtual machine takes that long to notice. For the same reason, if you find a symbolic link in a workspace and move it away by hand, wait 5 seconds before running a sub-agent there.
+- A sandbox of your own (`SandboxExecutor`) must apply `delegation.write_scope()` itself.
 
 **Limits to know.** A tool call running in parallel with a wait in the same run (for example `run_python` or a fetch) can run without a concurrency slot until the wait ends. MCP progress from a handed-down MCP server keeps the server's own tag rather than the sub-agent's path. `continue_task` works across AG-UI requests on one thread.
 
@@ -1009,6 +1012,7 @@ sheath/
   parquet_worker.py  separate process that opens Parquet files sandboxed code wrote
   sandbox.py     SandboxExecutor protocol + LocalSubprocessSandbox
   sandbox_container.py  hardened OCI-container backend (podman/docker)
+  root_lock.py   lock and container records shared by sessions on one root
   container_runtime.py  runtime detection, image build, package layer
   session.py     Session — root dir + store + sandbox for one run
   conversation.py  persistent multi-turn Conversation (workspace + MAF AgentSession)

@@ -223,7 +223,7 @@ def _state_subdir(root: Path | str, sub: str) -> Path:
     _require_real_dir(state, STATE_DIR, root)
     path = state / sub
     if not os.path.lexists(path):
-        path.mkdir()
+        path.mkdir(exist_ok=True)   # another session may make it just now
     _require_real_dir(path, f"{STATE_DIR}/{sub}", root)
     return path
 
@@ -231,6 +231,11 @@ def _state_subdir(root: Path | str, sub: str) -> Path:
 def scratch_dir(root: Path | str) -> Path:
     """Parent-only scratch space (downloads, snapshots). Created on demand."""
     return _state_subdir(root, "tmp")
+
+
+def containers_dir(root: Path | str) -> Path:
+    """Records of the containers that may be running (``root_lock``). Created on demand."""
+    return _state_subdir(root, "containers")
 
 
 def new_run_dir(root: Path | str) -> Path:

@@ -17,15 +17,24 @@ read-only root filesystem, dropped capabilities, and memory/cpu/pid limits.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import secrets
 import subprocess
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 from . import workspace
 from .config import SandboxConfig
 from .procio import run_bounded
+from .root_lock import (
+    RootLock,
+    WorkspaceBusyError,
+    forget_container,
+    record_container,
+    recorded_containers,
+)
 from .sandbox import (
     _RUNTIME_DIR,
     ControlPlaneLimits,
@@ -41,6 +50,7 @@ _RM_TIMEOUT_S = 30.0
 # Podman's virtual machine on a Mac goes on seeing the old file or folder for about 5 s after the
 # host replaces it or makes it again, and reports it missing. Wait up to this long.
 _STALE_PATH_S = 10.0
+_LOCK_GRACE_S = 30.0         # wait for other sessions in the root this much longer than timeout_s
 _RECHECK_TIMEOUT_S = 10.0    # per runtime call when re-checking a quarantined container
 
 
@@ -65,6 +75,8 @@ class ContainerSandbox(_OrchestratedSandbox):
         # Exact names of containers from timed-out runs that the runtime has not confirmed
         # gone. While any is listed the session is quarantined (see check_quarantine).
         self._orphans: list[str] = []
+        self._root_lock = RootLock(self.root)
+        self._image: tuple[str, Path | None] | None = None   # of the run being started
 
     def _build_run_argv(self, ctx: _RunContext, tag: str, layer: Path | None,
                         name: str | None = None) -> list[str]:
@@ -133,12 +145,58 @@ class ContainerSandbox(_OrchestratedSandbox):
         return "no such file or directory" in error.lower() and any(
             str(ctx.root / rel) in error for rel in ctx.writable or ())
 
-    def _launch(self, ctx: _RunContext) -> _LaunchResult:
-        from .container_runtime import ensure_image, ensure_layer, image_tag, prepare_container
+    @contextlib.contextmanager
+    def _root_held(self, *, alone: bool) -> Iterator[None]:
+        """Hold the root's lock from here to the end of ``_launch``: shared, or first ``alone``
+        until the mounts are made. The image comes first, since building it can take minutes."""
+        self._image = self._ready_image()
+        try:
+            self._root_lock.hold(alone=alone, wait_s=self.config.timeout_s + _LOCK_GRACE_S)
+            if alone:
+                self._remove_left_containers()
+            yield
+        finally:
+            self._image = None
+            self._let_go()
+
+    def _let_go(self) -> None:
+        """Release the root's lock, or only share it while a container may still be running."""
+        if self._orphans:
+            self._root_lock.share()
+        else:
+            self._root_lock.release()
+
+    def _remove_left_containers(self) -> None:
+        """Remove the containers of processes that died. Call with the lock held alone: no
+        session is left that runs one of those recorded."""
+        for name, runtime in recorded_containers(self.root):
+            gone, detail = not runtime, ""          # recorded in part: it was never started
+            if runtime in (self._runtime, "podman", "docker"):
+                gone, detail = self._confirm_gone(name, _RM_TIMEOUT_S, runtime)
+            if not gone:
+                raise WorkspaceBusyError(
+                    f"run_python did not run: container {name} of an earlier session may still "
+                    f"be writing in this workspace and could not be removed"
+                    f"{f' ({detail})' if detail else ''}")
+            forget_container(self.root, name)
+
+    def _ready_image(self) -> tuple[str, Path | None]:
+        from .container_runtime import ensure_image, ensure_layer, image_tag
 
         tag = image_tag(self.config.preinstalled)
         ensure_image(self._runtime, tag, self.config)
-        layer = ensure_layer(self._runtime, self.config) if self.config.pip_packages else None
+        return tag, ensure_layer(self._runtime, self.config) if self.config.pip_packages else None
+
+    def _launch(self, ctx: _RunContext) -> _LaunchResult:
+        try:
+            return self._run_container(ctx)
+        finally:
+            self._let_go()   # not later: publishing calls the host, which may start a run
+
+    def _run_container(self, ctx: _RunContext) -> _LaunchResult:
+        from .container_runtime import prepare_container
+
+        tag, layer = self._image or self._ready_image()
 
         def argv(name: str) -> list[str]:
             return self._build_run_argv(ctx, tag, layer, name=name)
@@ -156,29 +214,48 @@ class ContainerSandbox(_OrchestratedSandbox):
         else:
             name = f"sheath-{secrets.token_hex(8)}"
             command = argv(name)
-        run = run_bounded(command, timeout=ctx.config.timeout_s,
-                          cap=ctx.config.max_output_bytes, spool_dir=ctx.spool_dir,
-                          spool_cap=self.limits.max_spool_bytes)
+        self._orphans.append(name)       # until it is known to be gone
+        try:
+            record_container(self.root, name, self._runtime)
+            if self._runtime == "podman":
+                self._root_lock.share()  # its mounts are made and follow no names any more
+            run = run_bounded(command, timeout=ctx.config.timeout_s,
+                              cap=ctx.config.max_output_bytes, spool_dir=ctx.spool_dir,
+                              spool_cap=self.limits.max_spool_bytes)
+        except BaseException:            # e.g. an interrupt, which stops only the command
+            self._stop(name)
+            raise
         if run.timed_out:
             # Killing the runtime CLI does not stop the container: remove it by name. If that
             # fails the container may still be running in the bind-mounted root, so the run
             # is reported as orphaned and the orchestrator ingests nothing from it.
-            note = self._remove_container(name)
-            if note:
-                self._orphans.append(name)
+            note = self._stop(name)
             return _LaunchResult(run.stdout, run.stderr + "\nsheath: killed (timeout)" + note,
                                  -1, killed_by="timeout", orphaned=bool(note), **_spooled(run))
-        if self._runtime == "podman" and run.returncode in (125, 126):
-            # Perhaps podman's own failure: the container may be left, not started or running.
-            note = self._remove_container(name)
+        if run.returncode in (125, 126) or run.returncode < 0:
+            # Perhaps the command's own failure: the container may be left, or still running.
+            note = self._stop(name)
             if note:
-                self._orphans.append(name)
                 return _LaunchResult(run.stdout, run.stderr + note, run.returncode, orphaned=True,
                                      **_spooled(run))
+        else:
+            self._gone(name)
         # 137 == 128 + SIGKILL: the runtime killed the container, typically the memory cap.
         killed_by = "killed" if run.returncode == 137 else None
         return _LaunchResult(run.stdout, run.stderr, run.returncode, killed_by=killed_by,
                              **_spooled(run))
+
+    def _stop(self, name: str) -> str:
+        """Remove a container that may be running. If that fails it stays among the orphans, and
+        a warning is returned."""
+        note = self._remove_container(name)
+        if not note:
+            self._gone(name)
+        return note
+
+    def _gone(self, name: str) -> None:
+        self._orphans.remove(name)
+        forget_container(self.root, name)
 
     def check_quarantine(self) -> None:
         """Refuse while a container from a timed-out run may still be running.
@@ -195,10 +272,13 @@ class ContainerSandbox(_OrchestratedSandbox):
             details: list[str] = []
             for name in self._orphans:
                 gone, detail = self._confirm_gone(name, _RECHECK_TIMEOUT_S)
-                if not gone:
+                if gone:
+                    forget_container(self.root, name)
+                else:
                     still.append(name)
                     details.append(f"{name}: {detail}" if detail else name)
             self._orphans = still
+            self._let_go()
             if still:
                 raise SandboxQuarantinedError(
                     "sandbox quarantined: a timed-out run's container could not be confirmed "
@@ -206,7 +286,8 @@ class ContainerSandbox(_OrchestratedSandbox):
                     "Nothing will run in or touch the workspace until the container runtime "
                     f"removes it (e.g. `{self._runtime} rm -f {still[0]}`); every call retries.")
 
-    def _confirm_gone(self, name: str, timeout: float) -> tuple[bool, str]:
+    def _confirm_gone(self, name: str, timeout: float,
+                      runtime: str | None = None) -> tuple[bool, str]:
         """Force-remove container ``name``; return (confirmed gone, failure detail).
 
         Gone means ``rm -f`` exited 0, or the runtime reports there is no such *container*
@@ -214,9 +295,10 @@ class ContainerSandbox(_OrchestratedSandbox):
         -- including an unreachable runtime, whose socket error reads "no such file or
         directory" -- is not gone: the container may still be running.
         """
+        runtime = runtime or self._runtime
         detail = ""
         try:
-            proc = subprocess.run([self._runtime, "rm", "-f", name], capture_output=True,
+            proc = subprocess.run([runtime, "rm", "-f", name], capture_output=True,
                                   text=True, timeout=timeout)
             if proc.returncode == 0:
                 return True, ""
@@ -226,7 +308,7 @@ class ContainerSandbox(_OrchestratedSandbox):
         except (subprocess.TimeoutExpired, OSError) as e:
             detail = str(e)
         try:
-            proc = subprocess.run([self._runtime, "container", "inspect", name],
+            proc = subprocess.run([runtime, "container", "inspect", name],
                                   capture_output=True, text=True, timeout=timeout)
         except (subprocess.TimeoutExpired, OSError):
             return False, detail

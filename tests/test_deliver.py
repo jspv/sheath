@@ -454,3 +454,30 @@ def test_conversation_without_deliver_disables_sandbox_publish(tmp_path):
 def test_run_python_description_mentions_publish(tmp_path):
     sess = _session(tmp_path, _Host())
     assert "publish(" in _tool(sess, "run_python").__doc__
+
+
+def test_publish_handle_with_an_executor_that_does_not_know_writable(tmp_path):
+    """A host's own, written before sub-agents were confined: it still serves the top agent."""
+    from tests.test_write_scope import _node, as_agent
+
+    sess = _session(tmp_path, _Host())
+    real, asked = sess.sandbox, []
+
+    class Old:
+        def run_code(self, code, args=None):
+            return real.run_code(code, args)
+
+    class New:
+        def run_code(self, code, args=None, *, writable=None):
+            asked.append(writable)
+            return real.run_code(code, args)
+
+    handle = sess.store.put(pd.DataFrame({"x": [1]}), source="t")
+    publish = _tool(sess, "publish_handle")
+    sess.sandbox = Old()
+    assert "error" not in publish(handle.id, name="r.csv")
+    sess.sandbox = New()
+    with as_agent(_node("a", {"outputs/r.csv"})):
+        assert "error" not in publish(handle.id, name="r.csv")
+    ((path,),) = asked
+    assert path.startswith("outputs/.publish_") and path.endswith(".csv")

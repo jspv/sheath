@@ -2,6 +2,7 @@ import subprocess
 
 import pytest
 
+from sheath import workspace
 from sheath.config import SandboxConfig
 from sheath.procio import BoundedRun
 from sheath.sandbox import _RUNTIME_DIR, _RunContext
@@ -153,6 +154,7 @@ def test_timed_out_container_that_cannot_be_removed_is_orphaned(tmp_path, monkey
     from sheath.procio import BoundedRun
 
     cfg = SandboxConfig(backend="container")
+    workspace.ensure_layout(tmp_path)
     sb = _sandbox(tmp_path, cfg)
     monkeypatch.setattr("sheath.container_runtime.ensure_image", lambda *a, **k: None)
     monkeypatch.setattr(sandbox_container, "run_bounded",
@@ -207,6 +209,7 @@ class _Podman:
 
 def _launch(tmp_path, runtime="podman", writable=None):
     cfg = SandboxConfig(backend="container")
+    workspace.ensure_layout(tmp_path)
     sb = ContainerSandbox(root=tmp_path, store=None, config=cfg, runtime=runtime)
     return sb._launch(_ctx(tmp_path, cfg, writable=writable))
 

@@ -529,3 +529,60 @@ def test_a_folder_swapped_for_a_link_is_not_mounted(team, croot):
         assert victim.read_text() == "original"
     finally:
         shutil.rmtree(outside, ignore_errors=True)
+
+
+# --- sessions that share a root ---
+
+def test_a_confined_run_waits_for_another_sessions_script(team, croot):
+    import threading
+    import time
+
+    other, _ = _container(croot)
+    ended = []
+    script = threading.Thread(target=lambda: ended.append(other.run_code(
+        "import os, time\n"
+        "os.rename('agents/a', 'kept'); os.symlink('/runtime', 'agents/a')\n"
+        "open('swapped', 'w').close(); time.sleep(3)\n"
+        "os.remove('agents/a'); os.rename('kept', 'agents/a'); time.time()\n")))
+    script.start()
+    while not (croot / "swapped").exists():
+        assert script.is_alive()
+        time.sleep(0.05)
+    res = _run_as(team, _node("a"), "import time\nemit(time.time())\n")
+    script.join()
+    assert ended[0].error is None, ended[0].error
+    assert res["result"] > ended[0].result
+
+
+def test_the_lock_and_the_records_cannot_be_changed_by_a_script(team):
+    res = run_python(team, code=_TRY + """
+import fcntl
+lock = '.sheath/scripts.lock'
+out = [attempt(lambda: os.remove(lock)), attempt(lambda: os.rename('top.md', lock)),
+       attempt(lambda: write(lock)), attempt(lambda: os.rename('.sheath', 'x')),
+       attempt(lambda: os.remove('.sheath/containers/' + os.listdir('.sheath/containers')[0]))]
+fcntl.flock(os.open(lock, os.O_RDONLY), fcntl.LOCK_UN)
+emit(out)
+""")
+    assert res["error"] is None and "ALLOWED" not in res["result"], res
+
+
+def test_a_container_left_running_is_removed_before_a_confined_run(team):
+    import subprocess
+
+    from sheath import root_lock
+    from sheath.container_runtime import image_tag
+
+    assert run_python(team, code="1")["error"] is None     # so that the image is there
+    name = f"sheath-{uuid.uuid4().hex[:16]}"
+    subprocess.run([_RUNTIME, "run", "-d", "--rm", "--stop-timeout", "0", "--name", name,
+                    image_tag(SandboxConfig().preinstalled), "sleep", "120"], check=True,
+                   capture_output=True)
+    try:
+        root_lock.record_container(team.root, name, _RUNTIME)
+        _run_as(team, _node("a"), "1")
+        left = subprocess.run([_RUNTIME, "ps", "-a", "--format", "{{.Names}}"], check=True,
+                              capture_output=True, text=True).stdout.split()
+        assert name not in left
+    finally:
+        subprocess.run([_RUNTIME, "rm", "-f", name], capture_output=True)

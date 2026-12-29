@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 
 from .. import workspace
-from ..delegation import check_write
+from ..delegation import check_write, write_scope
 from ..handles import HandleTamperedError
 from ..paths import safe_filename
 from ..sandbox import SandboxQuarantinedError
@@ -120,10 +120,11 @@ def _convert_in_sandbox(session: Session, handle_id: str, fmt: str, filename: st
     outputs = _outputs_dir(session)
     tmp_name = f".publish_{secrets.token_hex(8)}.{fmt}"
     tmp = outputs / tmp_name
+    # Passed only when it matters: an executor of the host's may not know the argument.
+    scoped = {} if write_scope() is None else {"writable": (f"{_OUTPUTS}/{tmp_name}",)}
     try:
         res = session.sandbox.run_code(_CONVERT_SCRIPT,
-                                       [handle_id, fmt, f"{_OUTPUTS}/{tmp_name}"],
-                                       writable=(f"{_OUTPUTS}/{tmp_name}",))
+                                       [handle_id, fmt, f"{_OUTPUTS}/{tmp_name}"], **scoped)
         if res.exit_code != 0:
             lines = [ln for ln in (res.error or "").splitlines() if ln.strip()]
             raise ValueError(lines[-1] if lines else f"conversion exited {res.exit_code}")
