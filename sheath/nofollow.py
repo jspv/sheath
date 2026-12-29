@@ -92,16 +92,22 @@ def make_real_folder(root: Path, name: str) -> None:
     """Make ``name``, directly in the root, a folder that this user can write in. Anything else
     there is removed; a link is not followed."""
     with folder_at(root, ()) as top:
-        try:
-            st = os.stat(name, dir_fd=top, follow_symlinks=False)
-        except FileNotFoundError:
-            os.mkdir(name, dir_fd=top)
-            return
-        if stat.S_ISDIR(st.st_mode):
-            _chmod_folder(name, top, 0o755)
-        else:
-            os.unlink(name, dir_fd=top)
-            os.mkdir(name, dir_fd=top)
+        for tries_left in range(9, -1, -1):
+            try:
+                st = os.stat(name, dir_fd=top, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                if stat.S_ISDIR(st.st_mode):
+                    _chmod_folder(name, top, 0o755)
+                    return
+                os.unlink(name, dir_fd=top)
+            try:
+                os.mkdir(name, dir_fd=top)
+                return
+            except FileExistsError:     # someone else made it just now: see what it is
+                if not tries_left:
+                    raise
 
 
 def _chmod_folder(name: str, parent: int, mode: int) -> None:
@@ -198,7 +204,7 @@ def _create_temp(folder: int, target: Path, perms: int) -> tuple[int, str]:
 
 
 def walk(root: Path, parts: tuple[str, ...],
-         missed: Callable[[tuple[str, ...], Exception | None], None], *, unlock: bool = False,
+         missed: Callable[[tuple[str, ...], Exception | None], None],
          ) -> Iterator[tuple[tuple[str, ...], int, bool]]:
     """All that is not a folder below the folder ``parts``, in the order of the paths: its path
     from there, the open folder that holds it (until the next one is asked for) and whether it
@@ -207,9 +213,7 @@ def walk(root: Path, parts: tuple[str, ...],
     ``missed`` is told each path that was not looked into, ``()`` being the start, and why: the
     error, ``LinkedPathError`` for a link, or ``None`` if it lies deeper than ``_MAX_LEVELS`` or
     its path is longer than ``_MAX_PATH_BYTES``. A script may have made the tree, so each folder
-    is opened once, however deep, and no more than ``_MAX_LEVELS`` are open at a time.
-
-    With ``unlock``, this user first gets all rights to each folder below the start, if possible.
+    is opened once, however deep, and no more than ``_MAX_LEVELS`` are open at a time. ``walk_everything`` has no such limits.
     """
     levels: list[tuple[int, Iterator[tuple[str, bool, bool]]]] = []   # open, and what is left
     below: tuple[str, ...] = ()
@@ -232,9 +236,6 @@ def walk(root: Path, parts: tuple[str, ...],
                 missed(path, None)
             elif is_folder:
                 try:
-                    if unlock:
-                        with suppress(OSError):
-                            _chmod_folder(name, folder, 0o700)
                     levels.append(_list_folder(name, folder))
                     below = path
                 except (OSError, LinkedPathError) as e:
@@ -246,14 +247,18 @@ def walk(root: Path, parts: tuple[str, ...],
             os.close(folder)
 
 
-def _list_folder(name: str, parent: int) -> tuple[int, Iterator[tuple[str, bool, bool]]]:
-    """Open a folder and list it by name: each name, if it is a folder and if a regular file."""
+def _open_listed(name: str, parent: int) -> int:
     try:
-        fd = os.open(name, _LISTED, dir_fd=parent)
+        return os.open(name, _LISTED, dir_fd=parent)
     except OSError as e:
         if _met_link(e, name, parent):
             raise LinkedPathError(f"{name!r} is a symbolic link") from e
         raise
+
+
+def _list_folder(name: str, parent: int) -> tuple[int, Iterator[tuple[str, bool, bool]]]:
+    """Open a folder and list it by name: each name, if it is a folder and if a regular file."""
+    fd = _open_listed(name, parent)
     try:
         with os.scandir(fd) as entries:
             return fd, iter(sorted((e.name, e.is_dir(follow_symlinks=False),
@@ -261,6 +266,96 @@ def _list_folder(name: str, parent: int) -> tuple[int, Iterator[tuple[str, bool,
     except BaseException:
         os.close(fd)
         raise
+
+
+class _Level:
+    """A folder on the way from the root to where ``walk_everything`` is."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd: int | None = fd        # None while it is closed
+        self.left: list[str] = []       # the folders in it that are still to be looked into
+        st = os.fstat(fd)
+        self.identity = (st.st_dev, st.st_ino)
+
+
+def walk_everything(root: Path, missed: Callable[[list[str], Exception], None], *,
+                    unlock: bool = False) -> Iterator[tuple[list[str], str, int, bool]]:
+    """All below ``root``, however deep, in no order: the path of the folder that holds it, its
+    name, that folder open, and whether it is a folder itself. The first and the third are good
+    until the next one is asked for.
+
+    ``missed`` is told the path of each folder that was not looked into, ``[]`` being the root,
+    and why: ``LinkedPathError`` for one that became a link. Each folder is listed once, and no
+    more than ``_MAX_LEVELS`` are open at a time: the way back up is ``..``, taken only if it is
+    the folder that the walk came from. If it is not, as one of those above was moved meanwhile,
+    the walk ends there and ``missed`` gets an ``OSError`` with ``ESTALE``.
+
+    With ``unlock``, this user first gets all rights to each folder below the root, if possible.
+    """
+    levels: list[_Level] = []
+    below: list[str] = []
+
+    def look_into(name: str, parent: int) -> Iterator[tuple[list[str], str, int, bool]]:
+        try:
+            fd = _open_listed(name, parent)
+        except (OSError, LinkedPathError) as e:
+            missed(list(below), e)
+            below[-1:] = []
+            return
+        try:
+            level = _Level(fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        levels.append(level)
+        above = levels[-1 - _MAX_LEVELS] if len(levels) > _MAX_LEVELS else None
+        if above and above.fd is not None:
+            os.close(above.fd)
+            above.fd = None
+        try:
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    is_folder = entry.is_dir(follow_symlinks=False)
+                    if is_folder:
+                        level.left.append(entry.name)
+                    yield below, entry.name, fd, is_folder
+        except OSError as e:
+            missed(list(below), e)
+
+    try:
+        try:
+            with folder_at(root, ()) as start:
+                yield from look_into(".", start)
+        except OSError as e:
+            missed([], e)
+        while levels:
+            level = levels[-1]
+            if level.left:
+                name = level.left.pop()
+                below.append(name)
+                if unlock:
+                    with suppress(OSError):
+                        mode = os.stat(name, dir_fd=level.fd, follow_symlinks=False).st_mode
+                        if mode & 0o700 != 0o700:     # on macOS a chmod takes longer further down
+                            _chmod_folder(name, level.fd, 0o700)
+                yield from look_into(name, level.fd)
+                continue
+            above = levels[-2] if len(levels) > 1 else None
+            if above and above.fd is None:
+                try:
+                    above.fd = _open_listed("..", level.fd)
+                    st = os.fstat(above.fd)
+                    if (st.st_dev, st.st_ino) != above.identity:
+                        raise OSError(errno.ESTALE, "moved meanwhile")
+                except OSError as e:
+                    missed(below[:-1], e)
+                    return
+            os.close(levels.pop().fd)
+            below[-1:] = []
+    finally:
+        for level in levels:
+            if level.fd is not None:
+                os.close(level.fd)
 
 
 def walk_files(root: Path, base: Path, beyond: Callable[[Path], None]) -> Iterator[Path]:

@@ -545,30 +545,34 @@ def _refuse_links(workspace: Path, places: list[tuple[str, Path]],
     there = _status(workspace)
     if there and there.st_dev not in known.devices:
         return
+    from .nofollow import LinkedPathError, walk_everything   # not in the process, which has no package
+
+    def missed(below: list[str], error: Exception) -> None:
+        if isinstance(error, (FileNotFoundError, NotADirectoryError, LinkedPathError)):
+            return      # removed or replaced meanwhile
+        folder = os.path.join(workspace, *below)
+        raise _WorkspaceRefusedError(
+            "a folder in the workspace could not be searched",
+            f" ({ascii(folder[:1000])}: {error.strerror})", error.errno in _CAUSED) from None
+
     deadline = time.monotonic() + MAX_SEARCH_SECONDS
-    waiting = [os.fspath(workspace)]
-    while waiting:
-        folder = waiting.pop()
+    for below, name, folder, is_folder in walk_everything(
+            Path(os.path.realpath(workspace)), missed):
+        if stopped():
+            raise _Broken(_CLOSED)
+        if time.monotonic() > deadline:
+            raise _WorkspaceRefusedError("the workspace holds too many files to search")
+        if is_folder:
+            continue
         try:
-            with os.scandir(folder) as entries:
-                for entry in entries:
-                    if stopped():
-                        raise _Broken(_CLOSED)
-                    if time.monotonic() > deadline:
-                        raise _WorkspaceRefusedError("the workspace holds too many files to search")
-                    if entry.is_dir(follow_symlinks=False):
-                        waiting.append(entry.path)
-                        continue
-                    with contextlib.suppress(FileNotFoundError):     # removed meanwhile
-                        st = entry.stat(follow_symlinks=False)
-                        if name := known.ids.get((st.st_dev, st.st_ino)):
-                            raise _changeable(name)
-        except (FileNotFoundError, NotADirectoryError):
+            st = os.stat(name, dir_fd=folder, follow_symlinks=False)
+        except FileNotFoundError:     # removed meanwhile
             continue
         except OSError as e:
-            raise _WorkspaceRefusedError(
-                "a folder in the workspace could not be searched",
-                f" ({ascii(folder[:1000])}: {e.strerror})", e.errno in _CAUSED) from None
+            missed(below, e)
+            continue
+        if owner := known.ids.get((st.st_dev, st.st_ino)):
+            raise _changeable(owner)
 
 
 class _Files(NamedTuple):

@@ -1,9 +1,20 @@
+import errno
 import os
+from pathlib import Path
 
 import pytest
 
 from sheath import nofollow
-from sheath.nofollow import folder_at, open_file, replace_file, walk, walk_files
+from sheath.nofollow import (
+    LinkedPathError,
+    folder_at,
+    make_real_folder,
+    open_file,
+    replace_file,
+    walk,
+    walk_everything,
+    walk_files,
+)
 from sheath.workspace import ProtectedFiles, ensure_layout, prepare_writable
 
 
@@ -280,3 +291,71 @@ def test_a_folder_that_can_only_be_passed_through(root):
         assert (root / "a/new").read_bytes() == b"x"
     finally:
         (root / "a").chmod(0o755)
+
+
+@pytest.mark.parametrize("appears", ["folder", "link"])
+def test_make_real_folder_when_something_appears_just_then(root, monkeypatch, appears):
+    real = os.mkdir
+
+    def mkdir(name, *args, **kwargs):
+        monkeypatch.setattr(os, "mkdir", real)
+        if appears == "folder":
+            real(root / "outputs")
+        else:
+            (root / "outputs").symlink_to(root.parent / "outside")
+        return real(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", mkdir)
+    make_real_folder(root, "outputs")
+    assert (root / "outputs").is_dir() and not (root / "outputs").is_symlink()
+    assert _outside(root) == {"f.txt": "secret"}
+
+
+def test_make_real_folder_gives_up_in_the_end(root, monkeypatch):
+    def mkdir(name, *args, **kwargs):
+        raise FileExistsError(17, "File exists", name)
+
+    monkeypatch.setattr(os, "mkdir", mkdir)
+    with pytest.raises(FileExistsError):
+        make_real_folder(root, "outputs")
+
+
+def test_walk_everything_has_no_limits_but_opens_few_folders(root):
+    parts = ("n" * 100,) * 200
+    with folder_at(root, parts, make=True):
+        pass
+    for depth in (0, 63, 64, 65, 136, 200):     # a second way on from each
+        with folder_at(root, (*parts[:depth], "side"), make=True) as folder:
+            os.close(os.open("g", os.O_CREAT | os.O_WRONLY, 0o600, dir_fd=folder))
+    before, missed, most, found = len(os.listdir("/dev/fd")), [], 0, []
+    for below, name, _, _ in walk_everything(root, lambda *what: missed.append(what)):
+        most = max(most, len(os.listdir("/dev/fd")))
+        found.append((*below, name))
+    assert sorted(below[:-2] for below in found if below[-1] == "g") == [
+        parts[:depth] for depth in (0, 63, 64, 65, 136, 200)]
+    assert len(found) == len(set(found)) and missed == []
+    assert most <= before + 66 and len(os.listdir("/dev/fd")) == before
+
+
+def test_walk_everything_ends_when_the_way_back_was_moved(root):
+    # From n/n/..., 80 deep, ".." of the moved folder is another one than the walk came through.
+    parts = ("n",) * 80
+    with folder_at(root, (*parts, "x"), make=True):
+        pass
+    before, missed, seen = len(os.listdir("/dev/fd")), [], []
+    for below, name, _, _ in walk_everything(root, lambda *what: missed.append(what)):
+        seen.append(name)
+        if name == "x":
+            (root / Path(*parts[:10])).rename(root.parent / "outside/n")
+    assert [(path, error.errno) for path, error in missed] == [(["n"] * 9, errno.ESTALE)]
+    assert "f.txt" not in seen[seen.index("x"):]
+    assert len(os.listdir("/dev/fd")) == before
+
+
+def test_walk_everything_passes_over_a_folder_that_became_a_link(root):
+    missed = []
+    for _, name, _, is_folder in walk_everything(root, lambda *what: missed.append(what)):
+        if name == "a" and is_folder:
+            (root / "a").rename(root / "moved")
+            (root / "a").symlink_to(root.parent / "outside")
+    assert ["a"] in [path for path, error in missed if isinstance(error, LinkedPathError)]

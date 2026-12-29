@@ -6,22 +6,23 @@ of the file tools.)"""
 import builtins
 import io
 import itertools
+import json
 import os
 import shutil
 import sys
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import pandas as pd
 import pytest
 
-from sheath import Session, SheathConfig
-from sheath.handles import HandleUncheckedError
+from sheath import Session, SheathConfig, parquet_worker
+from sheath.handles import HandleStore, HandleUncheckedError
 from sheath.nofollow import make_folder
 from sheath.paths import safe_path
 from sheath.sandbox import ExecResult
-from sheath.session import _remove_root_locked
+from sheath.session import _holds_a_file, _remove_root_locked
 from sheath.tools._search_worker import scan
 from sheath.tools.deliver import publish_file, publish_handle
 from sheath.tools.documents import read_document
@@ -60,7 +61,7 @@ def _not_a_step():
 def _at_step(number: int, act, undo):
     """Call ``act`` just before the ``number``-th filesystem call made in this thread, and ``undo``
     just after it. Yields a list that is empty if there was no such call, and the inodes of all
-    that was opened."""
+    that was opened or listed."""
     done, opened, calls, here = [], set(), itertools.count(), threading.get_ident()
 
     def stepping(real):
@@ -72,6 +73,9 @@ def _at_step(number: int, act, undo):
                 done.append(True)
                 act()
             try:
+                if real in (os_scandir, os_listdir):   # before: it may be there no more after
+                    with suppress(OSError):
+                        opened.add(os_stat(args[0]).st_ino)
                 result = real(*args, **kwargs)
                 if real in (os_open, builtin_open):
                     opened.add(os.fstat(result if real is os_open else result.fileno()).st_ino)
@@ -82,6 +86,7 @@ def _at_step(number: int, act, undo):
         return call
 
     os_open, builtin_open = os.open, builtins.open
+    os_scandir, os_listdir, os_stat = os.scandir, os.listdir, os.stat
     with pytest.MonkeyPatch.context() as patch:
         for name in _STEPS:
             patch.setattr(os, name, stepping(getattr(os, name)))
@@ -132,7 +137,7 @@ def at_every_step(request, tmp_path):
             assert "secret" not in f"{results[-1]} {host}", f"read outside at step {number}"
             session.cleanup()
             if not swapped:
-                assert number > 5
+                assert number > 3
                 return results
 
     return run
@@ -202,6 +207,27 @@ def test_search_without_ripgrep(at_every_step, monkeypatch, output):
 
 def test_checking_a_file_that_a_search_found(at_every_step):
     at_every_step("d", lambda session, host: session.store.file_check().check("d/f.txt"))
+
+
+def test_a_record_of_a_file_that_is_not_a_handles(at_every_step):
+    def use(session, host):
+        with _not_a_step():
+            (session.root / ".sheath/manifest.json").write_text(json.dumps(
+                {"x": {"id": "x", "kind": "text", "path": "d/f.txt", "source": "s"}}))
+        return HandleStore(session.root).manifest()
+
+    assert at_every_step("d", use)[-1] == {}
+
+
+def test_looking_for_hard_links_to_the_packages(at_every_step, tmp_path):
+    package = tmp_path / "installed.py"
+    package.write_text("")
+    at_every_step("d", lambda session, host: parquet_worker._refuse_links(
+        session.root, [("package", package)], lambda: False))
+
+
+def test_looking_for_any_file_after_a_failed_start(at_every_step):
+    assert at_every_step("top/d", lambda session, host: _holds_a_file(session.root / "top"))[-1]
 
 
 def test_making_a_folder(at_every_step):

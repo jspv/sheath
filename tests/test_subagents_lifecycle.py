@@ -553,6 +553,53 @@ def test_session_close_cancels_task_not_yet_started(tmp_path):
     assert "tool" not in ran
 
 
+def _deep(root, first, depth, closed):
+    """A chain of ``depth`` folders below ``root/first``, a file in each tenth and the last, and
+    those numbered in ``closed`` with mode 000."""
+    folder = os.open(root, os.O_RDONLY)
+    held = {}
+    for number in range(depth):
+        name = first if number == 0 else "n"
+        os.mkdir(name, dir_fd=folder)
+        inner = os.open(name, os.O_RDONLY, dir_fd=folder)
+        os.close(folder)
+        folder = inner
+        if number % 10 == 0 or number == depth - 1:
+            os.close(os.open("f", os.O_CREAT | os.O_WRONLY, 0o600, dir_fd=folder))
+        if number in closed:
+            held[number] = os.dup(folder)
+    os.close(folder)
+    for fd in held.values():
+        os.fchmod(fd, 0)
+        os.close(fd)
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0,
+                    reason="root ignores directory permissions")
+@pytest.mark.parametrize("depth, closed", [(66, {65}), (400, {3, 64, 65, 66, 128, 200, 399})])
+def test_a_closed_folder_far_down_does_not_keep_the_root(tmp_path, caplog, monkeypatch, depth,
+                                                         closed):
+    from sheath.session import _remove_root_locked
+
+    root = tmp_path / "r"
+    root.mkdir()
+    for first in ("a", "b", "c"):
+        _deep(root, first, depth, closed)
+    real, opened = os.open, []
+
+    def counting(*args, **kwargs):
+        opened.append(args[0])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(os, "open", counting)
+    with caplog.at_level(logging.WARNING, logger="sheath"):
+        _remove_root_locked(root, threading.RLock())
+    monkeypatch.undo()
+    assert not root.exists() and not caplog.records
+    # Each folder three times: to open it up, to come back up to it, to empty it.
+    assert len(opened) < 3 * 3 * depth + 50
+
+
 def test_the_reset_ignores_non_directory_top(tmp_path):
     from sheath.session import _make_tree_writable
 

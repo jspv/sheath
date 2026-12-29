@@ -30,6 +30,7 @@ import pytest
 
 from sheath import Session, SheathConfig, parquet_worker
 from sheath.handles import HandleStore, HandleTamperedError
+from sheath.nofollow import folder_at
 from sheath.parquet_worker import (
     ParquetReaderFailedError,
     ParquetRefusedError,
@@ -1765,6 +1766,37 @@ def test_a_workspace_that_is_gone_does_not_stop_the_reader(ok, workspace):
     workspace.rmdir()
     assert w.describe(ok)["n_rows"] == 2
     w.close()
+
+
+def _below(workspace, *names, link):
+    """Put a second name of the file ``link`` in the folder ``names`` under ``workspace``."""
+    with folder_at(workspace.resolve(), names, make=True) as folder:
+        os.link(link, "x", dst_dir_fd=folder)
+
+
+@pytest.mark.parametrize("depth", [63, 64, 65, 130, 400])
+def test_a_link_far_down_is_found(workspace, stand_in, monkeypatch, depth):
+    _below(workspace, *["n"] * depth, link=stand_in / "sub" / "part.py")
+    _refuses(workspace, "pandas", monkeypatch)
+
+
+def test_folders_far_down_are_no_reason_to_refuse(workspace, tmp_path):
+    (tmp_path / "other").write_text("")
+    _below(workspace, *["n"] * 400, link=tmp_path / "other")
+    assert parquet_worker._package_files(workspace)
+
+
+def test_a_link_is_found_however_long_its_path_is(workspace, stand_in, monkeypatch):
+    _below(workspace, *["n" * 200] * 25, link=stand_in / "sub" / "part.py")
+    _refuses(workspace, "pandas", monkeypatch)
+
+
+def test_the_time_limit_also_holds_for_folders_without_files(workspace, monkeypatch):
+    monkeypatch.setattr(parquet_worker.subprocess, "Popen", None)
+    monkeypatch.setattr(parquet_worker, "MAX_SEARCH_SECONDS", -1.0)
+    (workspace / "folder").mkdir()
+    with pytest.raises(ParquetWorkerUnavailableError, match="too many files"):
+        ParquetWorker(workspace).describe(workspace / "p")
 
 
 def test_a_workspace_that_takes_too_long_to_search_is_refused(workspace, monkeypatch):

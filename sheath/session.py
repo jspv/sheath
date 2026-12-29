@@ -27,7 +27,7 @@ from . import root_lock
 from .config import SheathConfig, SandboxConfig
 from .handles import Handle, HandleStore
 from .parquet_worker import load_packages
-from .nofollow import make_folder, walk, walk_files
+from .nofollow import make_folder, walk_everything, walk_files
 from .paths import safe_filename, safe_path, validate_segment
 from .behaviors import (
     Behaviors,
@@ -79,8 +79,7 @@ def _remove_root_locked(root: Path, lock: Any,
 
     Best effort: sandboxed code can ``chmod 000`` a directory in the root, so every real
     directory under it is first made listable and writable (everything in the root is owned by
-    the host user, so the reset can always succeed; it does not reach folders over 64 levels
-    down). That follows no link, whatever else writes in the root meanwhile. Under a
+    the host user, so the reset can always succeed). That follows no link, whatever else writes in the root meanwhile. Under a
     quarantined sandbox (a timed-out container that may still be running), which
     ``check_quarantine`` (the sandbox's, called with the lock held) detects, it is skipped;
     a check that fails any other way is treated the same (logged, never raised).
@@ -219,7 +218,7 @@ class Session:
             sandbox = _build_sandbox(root, store, config.sandbox, limits)
         except BaseException:
             # Not if it holds a file: another session has joined it since (root_lock.join).
-            if not pre_existing and not any(files for _, _, files in os.walk(root)):
+            if not pre_existing and not _holds_a_file(root):
                 shutil.rmtree(root, ignore_errors=True)
             raise
         session = cls(root=root, store=store, sandbox=sandbox, config=config,
@@ -1112,12 +1111,20 @@ def _clear_squatter(target: Path) -> None:
         shutil.rmtree(target)      # rmtree does not follow symlinks
 
 
+def _holds_a_file(root: Path) -> bool:
+    """Whether anything but folders is in ``root``, or may be, as not all of it can be listed."""
+    unlisted: list[Exception] = []
+    return (any(not is_folder for *_, is_folder in
+                walk_everything(root, lambda below, error: unlisted.append(error)))
+            or any(not isinstance(e, FileNotFoundError) for e in unlisted))
+
+
 def _make_tree_writable(top: Path) -> None:
     """Make every real directory under ``top`` listable and writable so rmtree can empty it.
 
     Follows no link, not even one that a script of another session puts in a directory's place
-    meanwhile. What can't be changed, or lies too deep (see ``nofollow.walk``), is skipped: the
-    rmtree that follows reports what is then left.
+    meanwhile. What can't be changed is skipped: the rmtree that follows reports what is then
+    left.
     """
     try:
         if not stat.S_ISDIR(os.lstat(top).st_mode):
@@ -1125,7 +1132,7 @@ def _make_tree_writable(top: Path) -> None:
         os.chmod(top, 0o700)   # lstat just proved it is a real directory, in a folder of ours
     except OSError:
         pass
-    for _ in walk(top, (), lambda below, error: None, unlock=True):
+    for _ in walk_everything(top, lambda below, error: None, unlock=True):
         pass
 
 
