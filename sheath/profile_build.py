@@ -94,7 +94,8 @@ def _subagent(root: Path, name: str, role: RoleSpec) -> SubagentSpec:
     return SubagentSpec(
         description=role.description, instructions=role.instructions, bundles=role.bundles,
         tools=tuple(_tools(root, role.tools, role.mcp, file=f"agents/{name}.toml")),
-        model=role.model, max_round_trips=role.max_round_trips, can_spawn=role.can_spawn,
+        model=role.model, max_round_trips=role.max_round_trips, timeout_s=role.timeout_s,
+        can_spawn=role.can_spawn,
         message_to=role.message_to, write_to=role.write_to, behaviors=role.behaviors,
         prompt_overrides=role.prompt_overrides)
 

@@ -445,7 +445,7 @@ def test_declared_role_can_spawn(tmp_path):
     assert SubagentSpec(description="d").can_spawn is False
 
 
-def test_declared_can_spawn_without_policy_offers_nothing(tmp_path):
+def test_declared_can_spawn_with_no_level_beneath_offers_nothing(tmp_path):
     role_client = Rec([text("role-report")])
     subs = {"role": SubagentSpec(description="d", client=role_client, can_spawn=True)}
 
@@ -453,7 +453,9 @@ def test_declared_can_spawn_without_policy_offers_nothing(tmp_path):
         async with Session.create(SheathConfig(root_dir=tmp_path / "r")) as sess:
             agent = await sess.create_agent(Rec([start("role", 1), wait([1], 1), results(1, 1),
                                                  text("done")]),
-                                            bundles=("files",), subagents=subs)
+                                            bundles=("files",), subagents=subs,
+                                            spawn=SpawnPolicy(models=("m",), max_depth=1),
+                                            client_factory=Queue())
             await agent.run("go", session=agent.create_session())
 
     asyncio.run(asyncio.wait_for(main(), 5))
@@ -679,3 +681,19 @@ def test_effective_limits_refuses_int_too_large_for_float():
                                        subtree_allowance=5, remaining_depth=2))
         out = effective_limits(node, {"timeout_s": 10 ** 400})
         assert isinstance(out, str) and out.startswith("Error: ") and "timeout_s" in out
+
+
+def test_a_roles_own_timeout_caps_what_it_creates(tmp_path):
+    got: dict = {}
+    lead_got: dict = {}
+    lead = [spawn("child", 1, timeout_s=51), spawn("child", 2), wait([2], 1), results(2, 1),
+            record(lead_got, lambda m: text("lead-report"))]
+    factory = Queue([text("child-report")])
+    subs = {"lead": SubagentSpec(description="d", client=Rec(lead), can_spawn=True,
+                                 timeout_s=50)}
+    script = [start("lead", 1), wait([1], 1), results(1, 1), record(got)]
+    sess, _, _ = run_tree(tmp_path, script, factory, cfg=HOST, subagents=subs)
+    assert got["r1"] == "lead-report"
+    assert lead_got["sp1"].startswith("Error: ") and "timeout_s" in lead_got["sp1"]
+    assert "50" in lead_got["sp1"]
+    assert sess.delegation.node("child").limits.timeout_s == 50

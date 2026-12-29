@@ -236,3 +236,27 @@ def test_folder_linking_out_is_one_problem_and_not_listed(tmp_path, folder_name,
     text = str(info.value)
     for name in (*outside_files, "elsewhere", str(outside)):
         assert name not in text
+
+
+# --- time limit and bad values ------------------------------------------------------------------
+
+def test_role_timeout_loads(tmp_path):
+    p = _load(tmp_path, {"agents/c.toml": CHECKER + "timeout_s = 90\n",
+                         "agents/d.toml": CHECKER})
+    assert p.subagents["c"].timeout_s == 90.0
+    assert p.subagents["d"].timeout_s is None
+
+
+@pytest.mark.parametrize("line", ["timeout_s = 0", "timeout_s = -1", "timeout_s = inf",
+                                  "timeout_s = nan", "timeout_s = true", 'timeout_s = "5"',
+                                  "max_round_trips = 0", "max_round_trips = 2.5",
+                                  "max_round_trips = true"])
+def test_role_bad_number_is_a_problem(tmp_path, line):
+    problems = _errors(tmp_path, {"agents/c.toml": CHECKER + line + "\n"})
+    assert [(p.file, p.key) for p in problems] == [("agents/c.toml", line.split()[0])]
+
+
+@pytest.mark.parametrize("value", ['""', '"   "'])
+def test_role_blank_description_is_a_problem(tmp_path, value):
+    problems = _errors(tmp_path, {"agents/c.toml": f"description = {value}\n"})
+    assert [(p.file, p.key) for p in problems] == [("agents/c.toml", "description")]

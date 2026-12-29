@@ -1154,3 +1154,13 @@ def test_redact_declared_secrets():
         assert secret not in out, secret
     assert "--port 8080" in out and "MODE=fast" in out
     assert redact_declared("nothing to hide", servers) == "nothing to hide"
+
+
+def test_role_timeout_is_recorded_only_when_set(tmp_path):
+    """A role without one records no key, so a lock written before the key existed still
+    matches."""
+    c = _capture(tmp_path, files={
+        "agents/slow.toml": 'description = "S."\ntimeout_s = 90\n',
+        "agents/plain.toml": 'description = "P."\n'}).config
+    assert c["role.slow.timeout_s"] == 90.0
+    assert "role.plain.timeout_s" not in c

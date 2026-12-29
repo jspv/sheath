@@ -379,9 +379,10 @@ description = "Reads the supplied files and writes a summary of each to agents/r
 bundles = ["files"]           # omit to use the top agent's; must lie within them
 model = "gpt-5-mini"          # omit to use [model] name; built with the profile's client
 max_round_trips = 12
+timeout_s = 900               # working seconds per task; omit for [limits] subagent_task_timeout_s
 write_to = ["notes"]          # workspace paths it may write besides agents/reader/
-message_to = ["checker"]      # other roles it may message (needs [spawn]; agents/checker.toml)
-can_spawn = false             # true gives it spawn_subagent (needs [spawn])
+message_to = ["checker"]      # experimental: other roles it may message (needs [spawn]; agents/checker.toml)
+can_spawn = false             # experimental: true gives it spawn_subagent (needs [spawn])
 
 [behaviors]
 todos = true
@@ -405,7 +406,7 @@ role, so make each one distinct.
 A role writes only in its own folder `agents/<name>/` and its `write_to` paths; it reads the
 whole workspace. The `local` sandbox does not hold `run_python` to that (section 9).
 
-**Runtime spawning.** A `[spawn]` table lets the agent create sub-agents itself with
+**Runtime spawning (experimental).** A `[spawn]` table lets the agent create sub-agents itself with
 `spawn_subagent`, and turns on messaging (`send_message`, `wait_for_message`):
 
 ```toml
@@ -421,7 +422,8 @@ max_message_chars = 4000
 Omit the table for no spawning and no messaging. A role's `can_spawn` and a non-empty
 `message_to` need it, and `validate` says so when it is missing.
 `[limits] subagent_max_concurrent` and `subagent_task_timeout_s` bound how many sub-agents work
-at once and for how long.
+at once and for how long; a role's `timeout_s` replaces the time limit for that role, longer or
+shorter, and caps what the role spawns.
 
 ## 7. Limits, sandbox, fetch policy and model provider
 
@@ -775,8 +777,8 @@ To accept these changes: sheath lock my-agent
   `fetch.allowed_schemes`, the model's `provider`, `base_url`, `azure_endpoint`,
   `client_factory`, `api_key` or `store` (`model.store`), any tool added, a bundle added,
   `behaviors.todos` turned on, a changed or added file under `tools/`, `spawn` enabled or
-  widened, a role added, a role's `can_spawn` turned on or its `write_to` or `message_to`
-  widened, any change to an MCP
+  widened, a role added, a role's `can_spawn` turned on, its `write_to` or `message_to`
+  widened or its time limit made longer, any change to an MCP
   declaration, and any override of a protective fragment. Never accept a `!` line you have not
   read.
 - **Then the other changes**, marked `~` (changed), `+` (added) or `-` (removed), by kind:

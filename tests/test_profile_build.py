@@ -500,7 +500,7 @@ def test_accepts_a_loaded_profile(tmp_path):
 def test_role_becomes_subagent_spec(tmp_path):
     folder = _profile(tmp_path, files={
         "agents/checker.toml": ('description = "Checks."\nmodel = "m2"\nmax_round_trips = 4\n'
-                                '[behaviors]\nverify = true\n'),
+                                'timeout_s = 90\n[behaviors]\nverify = true\n'),
         "agents/checker.md": "Check things."})
     h = Sheath.from_profile(folder, client=StubChatClient([text("ok")]))
     spec = h._subagents["checker"]
@@ -508,6 +508,7 @@ def test_role_becomes_subagent_spec(tmp_path):
     assert (spec.description, spec.instructions, spec.model, spec.max_round_trips) == (
         "Checks.", "Check things.", "m2", 4)
     assert spec.behaviors == Behaviors(verify=True)
+    assert spec.timeout_s == 90.0
 
 
 def test_role_tools_and_mcp(tmp_path):

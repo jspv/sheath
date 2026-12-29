@@ -8,7 +8,7 @@ import json
 import pytest
 from agent_framework import AgentLoopMiddleware, AgentMiddleware
 
-from sheath import SheathConfig, Session, tool_factory
+from sheath import SheathConfig, Session, SpawnPolicy, tool_factory
 from sheath import session as session_module
 from sheath.status import report_progress
 from sheath.subagents import ConfinedSubagent, SubagentSpec
@@ -476,3 +476,89 @@ def test_the_folder_of_a_declared_sub_agent_is_not_made_through_a_link(tmp_path,
         run_parent(tmp_path, [text("done")], {"a": spec([text("x")])})
     assert list(outside.iterdir()) == []
 
+
+# --- a time limit of its own --------------------------------------------------------------------
+
+async def doze() -> str:
+    """Take a moment."""
+    await asyncio.sleep(0.3)
+    return "awake"
+
+
+def _run_one(tmp_path, session_timeout, **kw):
+    got: dict = {}
+    subs = {"a": spec([tool_call("doze"), text("report-a")], tools=[doze], **kw)}
+    script = [start("a", 1), wait([1], 1), results(1, 1), record(got)]
+
+    async def main():
+        config = SheathConfig(root_dir=tmp_path / "r", subagent_task_timeout_s=session_timeout)
+        async with Session.create(config) as sess:
+            agent = await sess.create_agent(parent(script), bundles=("files",), subagents=subs)
+            await agent.run("go", session=agent.create_session())
+            return sess.delegation.node("a").limits.timeout_s
+
+    return asyncio.run(main()), got["r1"]
+
+
+@pytest.mark.parametrize("session_timeout", [600, None])
+def test_own_timeout_shorter_than_the_sessions(tmp_path, session_timeout):
+    limit, result = _run_one(tmp_path, session_timeout, timeout_s=0.05)
+    assert limit == 0.05
+    assert "ran past timeout_s (0.05s)" in result
+
+
+def test_own_timeout_longer_than_the_sessions(tmp_path):
+    limit, result = _run_one(tmp_path, 0.05, timeout_s=30)
+    assert (limit, result) == (30, "report-a")
+
+
+def test_no_own_timeout_uses_the_sessions(tmp_path):
+    limit, result = _run_one(tmp_path, 0.05)
+    assert limit == 0.05
+    assert "ran past subagent_task_timeout_s (0.05s)" in result
+
+
+# --- can_spawn needs a policy -------------------------------------------------------------------
+
+def test_can_spawn_without_a_policy_is_refused(tmp_path):
+    made: list = []
+
+    async def main():
+        async with Session.create(SheathConfig(root_dir=tmp_path / "r")) as sess:
+            with pytest.raises(ValueError, match=r"'lead'.*can_spawn.*spawn=SpawnPolicy"):
+                await sess.create_agent(
+                    parent([]), subagents={"lead": SubagentSpec(description="d",
+                                                                can_spawn=True)},
+                    client_factory=lambda m: made.append(m))
+            assert sess.subagent_names == ()
+
+    asyncio.run(main())
+    assert made == []
+
+
+def test_can_spawn_needs_the_policy_in_the_same_call(tmp_path):
+    """A policy an earlier call gave the session does not reach this call's roles."""
+    async def main():
+        async with Session.create(SheathConfig(root_dir=tmp_path / "r")) as sess:
+            def factory(model):
+                return StubChatClient([])
+
+            await sess.create_agent(parent([]), spawn=SpawnPolicy(models=("m",)),
+                                    client_factory=factory)
+            with pytest.raises(ValueError, match="can_spawn"):
+                await sess.create_agent(parent([]), subagents={"lead": spec([], can_spawn=True)})
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("field, value", [("subagent_task_timeout_s", float("nan")),
+                                          ("subagent_max_concurrent", 1.5)])
+def test_bad_config_is_refused_with_only_a_spawn_policy(tmp_path, field, value):
+    async def main():
+        config = SheathConfig(root_dir=tmp_path / "r", **{field: value})
+        async with Session.create(config) as sess:
+            with pytest.raises(ValueError, match=field):
+                await sess.create_agent(parent([]), spawn=SpawnPolicy(models=("m",)),
+                                        client_factory=lambda m: StubChatClient([]))
+
+    asyncio.run(main())

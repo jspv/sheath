@@ -480,8 +480,8 @@ def compare(locked: Lock, current: Lock, *, static: bool = False) -> DriftReport
     ``agent.bundles`` or a role's ``bundles``, or ``behaviors.todos`` turned on (the top
     agent's or a role's); a code file changed or added; spawn enabled, widened, or any of its
     keys removed (spawn disabled as a whole is not); a role added, or its ``can_spawn`` turned
-    on, or its ``write_to`` / ``message_to`` widened; an MCP server declared, dropped, or any
-    key of its declaration changed.
+    on, or its ``write_to`` / ``message_to`` widened, or its time limit made longer; an MCP
+    server declared, dropped, or any key of its declaration changed.
 
     Each drift's ``source`` is honest: a profile file, an environment variable
     (``current.provenance``), a version that changed, ``"not from a profile file"`` for
@@ -660,11 +660,22 @@ class _Comparer:
         if key.startswith("spawn.") and key != "spawn.default_model":
             return _widened(old, new)
         role_key = key.rpartition(".")[2] if _role_of(key) else None
+        if role_key == "timeout_s":
+            return self.longer_timeout(key)
         if role_key == "can_spawn":
             return new is True and old is not True
         if role_key in ("write_to", "message_to"):
             return _widened(old, new)
         return False
+
+    def longer_timeout(self, key: str) -> bool:
+        """Whether a role's time limit got longer. A role without ``key`` runs under its
+        lock's session limit; ``"none"`` is no bound."""
+        a, b = (lock.config.get(key, lock.config.get("limits.subagent_task_timeout_s", "none"))
+                for lock in (self.old, self.new))
+        if a == "none":
+            return False
+        return b == "none" or _widened(a, b)
 
     def config(self) -> None:
         old, new = self.old.config, self.new.config

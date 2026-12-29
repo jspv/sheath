@@ -96,7 +96,8 @@ Designs in `docs/superpowers/specs/2026-11-04-subagents-design.md` and
 `2026-11-05-spawn-subagent-design.md`. Host-declared sub-agents under the same confinement as
 the main agent, runtime `spawn_subagent` nested up to `SpawnPolicy.max_depth`,
 `send_message` / `wait_for_message` between agents, sub-agent writes confined to their folder
-and granted paths, and `subagent_middleware`. All experimental: see [Planned](#declared-sub-agents-out-of-experimental).
+and granted paths, and `subagent_middleware`. Declared sub-agents are no longer experimental
+(see the changelog); runtime sub-agents and messaging still are.
 
 ### Issue fixes #2 to #8 (0.4.0)
 Design in `docs/superpowers/specs/2026-11-04-issue-fixes-design.md`. Read-only input trees
@@ -133,20 +134,6 @@ digest-verified on read; the control channel is bounded), container backend by d
 `tool_factory`. Residuals are listed under Planned and Smaller carry-overs.
 
 ## Planned
-
-### Declared sub-agents out of experimental
-Declared sub-agents are still experimental. Done since 0.6.0: `run_python` keeps to a sub-agent's
-folder and grants in the container sandbox, the agent above is told where each one may write, and
-five checks with a real model passed (parallel work, a failing tool, a time limit,
-`continue_task`, a role with its own MCP server). What remains, because changing it later would
-break users:
-- In the Python API, `can_spawn=True` without a `SpawnPolicy` is silently ignored, while
-  `message_to` without one is an error. (A profile reports it.)
-- There is no time limit per role, only `subagent_task_timeout_s` for all of them.
-- Some bad values are accepted: an empty `description`, `max_round_trips=2.5`,
-  `subagent_task_timeout_s=nan`, `subagent_max_concurrent=1.5`.
-
-Runtime sub-agents and messaging stay experimental whatever is decided here.
 
 ### IP pinning (full DNS-rebinding closure)
 The egress guard resolves a host to validate it and the HTTP client resolves it again, so a

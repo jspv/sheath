@@ -45,7 +45,7 @@ This is **v1: the general substrate**. Specific problems plug in later as user-s
   - [Planning, todos and verification](#planning-todos-and-verification)
   - [Customizing sheath's instructions](#customizing-sheaths-instructions)
   - [AG-UI and CopilotKit](#ag-ui-and-copilotkit)
-  - [Sub-agents (experimental)](#sub-agents-experimental)
+  - [Sub-agents](#sub-agents)
   - [Runtime sub-agents and messaging (experimental)](#runtime-sub-agents-and-messaging-experimental)
 - [Reference](#reference)
   - [Tool surface](#tool-surface)
@@ -618,7 +618,7 @@ Sheath(tools=[crunch], on_status=show).solve("crunch 5 items")
 
 `Sheath(on_status=...)` reaches every run: one-shot `solve`/`asolve` (where a per-call `on_status` overrides it) and every conversation opened with `aopen` or `agui_stream`. To watch only one conversation, subscribe on it instead: `conv.session.subscribe(callback)`.
 
-The CLI exposes the same feed with `-v`/`--verbose` (printed to stderr). MCP-server status needs no extra wiring — a server's `notifications/message` arrive tagged `mcp:<server>`, and its `notifications/progress` arrive tagged with the calling tool's name plus `current`/`total`. Events from a [sub-agent](#sub-agents-experimental) carry an `agent` field with its name (`None` for the parent); the field is additive.
+The CLI exposes the same feed with `-v`/`--verbose` (printed to stderr). MCP-server status needs no extra wiring — a server's `notifications/message` arrive tagged `mcp:<server>`, and its `notifications/progress` arrive tagged with the calling tool's name plus `current`/`total`. Events from a [sub-agent](#sub-agents) carry an `agent` field with its name (`None` for the parent); the field is additive.
 
 ### Planning, todos and verification
 
@@ -636,7 +636,7 @@ h = Sheath(behaviors=Behaviors(plan=True, todos=True, verify=True))
 
 `behaviors=` is accepted by `Session.create_agent`, `Sheath(...)`, `aopen`, `asolve`, `solve` and the module-level `solve`. `agui_stream` uses the `Sheath` default. A per-call value that is not `None` replaces the default whole.
 
-**Where the list lives.** The top agent has one list per conversation: it survives turns and AG-UI requests. It is held in memory, so it is lost when the process restarts. A sub-agent has one list per task: a new task starts empty, `continue_task` keeps it, and concurrent tasks do not share one, and clearing a task with `background_agents_clear_completed_task` drops its list. A [declared role](#sub-agents-experimental) takes its own `SubagentSpec(behaviors=...)` and inherits nothing; a sub-agent the model spawns inherits its creator's behaviors exactly (the model cannot set them).
+**Where the list lives.** The top agent has one list per conversation: it survives turns and AG-UI requests. It is held in memory, so it is lost when the process restarts. A sub-agent has one list per task: a new task starts empty, `continue_task` keeps it, and concurrent tasks do not share one, and clearing a task with `background_agents_clear_completed_task` drops its list. A [declared role](#sub-agents) takes its own `SubagentSpec(behaviors=...)` and inherits nothing; a sub-agent the model spawns inherits its creator's behaviors exactly (the model cannot set them).
 
 **Limits of the gate.**
 - It is bounded. The top agent stops after `loop_max_iterations` (pass it in `agent_kwargs`; the framework default is 10). A sub-agent gets the framework's default of 10 passes (the host value does not reach sub-agents); each pass has a fresh `max_round_trips` budget, and `subagent_task_timeout_s` caps the wall time. Open todos left when the bound is hit nudge the next turn, and the todos wording tells the agent to remove stale items.
@@ -712,15 +712,15 @@ async def agent(request: Request):
     return StreamingResponse(sse(), media_type="text/event-stream")
 ```
 
-Point your AG-UI client at this endpoint. The sheath reuses the official `agent-framework-ag-ui` converter, so **frontend/generative-UI tools** (defined in the request), **shared state** (`state_schema`/`predict_state_config`, forwarded as keyword args to `agui_stream`), **human-in-the-loop** through frontend tools, and **multi-turn history** all work — with the sheath's own progress feed overlaid as `sheath.status` `CUSTOM` events (whose value includes an `agent` key when a [sub-agent](#sub-agents-experimental) produced it). A runnable version is in [`examples/agui_server.py`](https://github.com/jspv/sheath/blob/main/examples/agui_server.py).
+Point your AG-UI client at this endpoint. The sheath reuses the official `agent-framework-ag-ui` converter, so **frontend/generative-UI tools** (defined in the request), **shared state** (`state_schema`/`predict_state_config`, forwarded as keyword args to `agui_stream`), **human-in-the-loop** through frontend tools, and **multi-turn history** all work — with the sheath's own progress feed overlaid as `sheath.status` `CUSTOM` events (whose value includes an `agent` key when a [sub-agent](#sub-agents) produced it). A runnable version is in [`examples/agui_server.py`](https://github.com/jspv/sheath/blob/main/examples/agui_server.py).
 
 **Tool approvals.** A tool with `approval_mode="always_require"` pauses the run: the `RUN_FINISHED` event lists one interrupt per call, and the tool runs only after the client's next request on the same `threadId` approves it with a `resume` entry (`{"interruptId": ..., "status": "resolved", "payload": {"approved": true}}`; `editedArgs` in the payload replaces the arguments). That request must answer every pending approval, or cancel it with `"status": "cancelled"`. Only `resume` approves: a tool result never does, whatever it says, since a tool's output may come from the model or the web. (An output with a top-level `accepted` key, which the framework would take for an answer, reaches the model as `{"result": <output>}`, and the client sees it that way in later message snapshots.) A request without `resume` that ends with a new user message cancels all that is pending and goes on; the model is told so, and a later approval is refused. Any other request without `resume` ends in a `RUN_ERROR`. CopilotKit's client does not send a message while it lists a pending approval, so show the user the request, with a way to reject it. The stream also carries a `confirm_changes` tool call for clients that draw a dialog from it; a tool result for that call is not taken as an answer. Pending approvals are kept in memory with the conversation, so a restart, or closing the conversation (the idle timeout included), loses them. The same goes for a confirmation of predicted state that the user has not answered yet. Only an AG-UI client can approve: with `solve()`, `aask()` or `sheath run`, a run that calls such a tool ends there, the tool does not run, and `Result.error` says which one it was. A sub-agent can't ask for approval, over AG-UI either: its task fails, and its parent is told why.
 
 Each request is one conversation turn: turns on the same `threadId` are serialized, and a turn counts as activity for `idle_ttl_s`. Close the event stream on client disconnect (Starlette's `StreamingResponse` does) so the conversation is released for the next turn; a stream a server never closes keeps the conversation busy, and therefore exempt from the idle TTL. Behind CopilotKit, closing the page does not stop a run: its runtime keeps the stream open until the run ends, and the thread is busy until then. The chat's Stop button does stop it. While a stream is open, sync `Conversation.add_input` raises — use `aadd_input`, which waits for the turn. The `threadId` selects the workspace, so authenticate and authorize it in your endpoint before calling `agui_stream`.
 
-### Sub-agents (experimental)
+### Sub-agents
 
-A parent can delegate to named sub-agents that run as background tasks, each with its own client, instructions, bundles and tools. sheath runs delegation with its own provider, which keeps the tool names and return strings of MAF's background-agents provider; the feature is experimental, and the surface may change.
+A parent can delegate to named sub-agents that run as background tasks, each with its own client, instructions, bundles and tools. sheath runs delegation with its own provider, which keeps the tool names and return strings of MAF's background-agents provider. Sub-agents you declare are a supported feature; [runtime sub-agents and messaging](#runtime-sub-agents-and-messaging-experimental), which `can_spawn` and `message_to` turn on, are still experimental.
 
 ```python
 from sheath import Sheath, SubagentSpec
@@ -746,16 +746,19 @@ The parent starts and collects tasks through MAF's `background_agents_*` tools (
 
 | Field | Notes |
 |---|---|
-| `description` | Required. Shown to the parent model; it is how the parent chooses between sub-agents |
+| `description` | Required, not blank. Shown to the parent model; it is how the parent chooses between sub-agents |
 | `instructions` | The sub-agent's domain prompt (like `agent_instructions`) |
 | `bundles` | Capability bundles; `None` uses the parent's selection. A bundle outside the parent's selection raises `ValueError` |
 | `tools` | Extra callables, `ToolFactory`s or MCP tools for this sub-agent |
 | `model` | Model for a client sheath builds; `None` uses `config.model` |
 | `client` | A ready client of its own, used instead of `model`; setting both raises `ValueError` |
-| `max_round_trips` | Per-task tool-loop budget |
-| `can_spawn` | Give it `spawn_subagent` (needs a `SpawnPolicy`; see below) |
-| `message_to` | Agents it may message besides its creator (needs a `SpawnPolicy`) |
+| `max_round_trips` | Per-task tool-loop budget, an integer of at least 1 |
+| `timeout_s` | Seconds of working time per task, on the same clock as `subagent_task_timeout_s` (see Limits). `None` (the default) uses that setting; a value, longer or shorter, replaces it for this sub-agent and caps the ones it spawns |
+| `can_spawn` | Experimental. Give it `spawn_subagent` (see below). Needs `spawn=SpawnPolicy(...)` on the same call, or `ValueError`; with `max_depth=1` there is no level beneath it and it gets no tool |
+| `message_to` | Experimental. Agents it may message besides its creator (needs a `SpawnPolicy`) |
 | `write_to` | Workspace files or folders it may write besides its own folder `agents/<name>/` |
+
+A role file (`agents/<name>.toml`) in a [profile](#profiles-configure-sheath-without-code) takes the same names. A value that cannot work is refused when the agent is created (`ValueError`, naming the sub-agent and the field), or by the profile loader.
 
 **Clients.** Every sub-agent gets its own client: `SubagentSpec.client`, else `client_factory(spec.model or config.model)`. Pass `Sheath(client_factory=...)` to build them (Azure, Foundry, a different provider). Without a factory: if you injected no `client`, the built-in OpenAI client is built for the given model; if you did inject one and a spec has no client of its own, a `ValueError` asks for `client_factory` or `SubagentSpec(client=...)`. Sub-agents may use different models or providers from the parent. MAF's `start_task` takes only an agent name, so the parent picks a model by picking a named sub-agent: declare one per role and model and describe each well.
 
@@ -765,7 +768,7 @@ The parent starts and collects tasks through MAF's `background_agents_*` tools (
 
 **Precedence.** `subagents=` is accepted by `Sheath(...)`, `aopen`, `asolve`, `solve` and the module-level `solve`. A per-call value that is not `None` replaces the `Sheath` default whole (as with `agent_instructions`); `{}` means no sub-agents.
 
-**Limits.** `SheathConfig.subagent_max_concurrent` (default `2`) bounds sub-agents actively working at once per session; `subagent_task_timeout_s` (default `600`, `None` for no bound) bounds one task's own working time, measured from when it gets a slot. Code that several sub-agents of one session run with `run_python` runs one script at a time, while their model calls overlap. With runtime sub-agents, an agent waiting on its own sub-agents gives up its slot and its clock pauses (see below).
+**Limits.** `SheathConfig.subagent_max_concurrent` (default `2`) bounds sub-agents actively working at once per session; `subagent_task_timeout_s` (default `600`, `None` for no bound) bounds one task's own working time, measured from when it gets a slot; a sub-agent's `timeout_s` replaces it for that one. A task that runs past its limit fails with an error that names the setting and the number. Code that several sub-agents of one session run with `run_python` runs one script at a time, while their model calls overlap. With runtime sub-agents, an agent waiting on its own sub-agents gives up its slot and its clock pauses (see below).
 
 **Waiting and cancelling.** A parent that tries to finish while tasks it started are still running is re-run by sheath (MAF's loop middleware, at most 10 runs; override with `loop_max_iterations` in `agent_kwargs`; a `loop_should_continue` you supply replaces sheath's loop). Any task still running when a turn ends is cancelled, and tasks are cancelled before a workspace is closed or reaped. Hosts with long sub-agent tasks should set generous parent limits: `SheathConfig.tool_loop_max_iterations` and `loop_max_iterations`, because each wait call is one model round-trip and blocks up to 300 s by default (MAF's `background_agents_wait_timeout_seconds`, also passable in `agent_kwargs`).
 
@@ -784,7 +787,7 @@ sheath = Sheath(spawn=SpawnPolicy(models=("gpt-5-mini", "gpt-6.1-sol"), default_
 result = sheath.solve("Split this research into two leads, run them in parallel, and merge the answers.")
 ```
 
-`SpawnPolicy(models, default_model=None, max_subagents=8, max_depth=3, max_messages=200, max_message_chars=4000)`. `spawn=` is accepted by `Session.create_agent`, `Sheath(...)`, `aopen`, `asolve`, `Sheath.solve` and the module-level `solve` (a per-call value replaces the default whole); the module-level `solve` also takes `client_factory=`. Every sub-agent gets its own client from `client_factory(model)`; the built-in OpenAI client is the default factory. `ValueError` is raised for an invalid policy, a policy without a client factory, a second different policy or factory on one session, a declared role's `message_to` without a policy, and a declared name used twice on one session.
+`SpawnPolicy(models, default_model=None, max_subagents=8, max_depth=3, max_messages=200, max_message_chars=4000)`. `spawn=` is accepted by `Session.create_agent`, `Sheath(...)`, `aopen`, `asolve`, `Sheath.solve` and the module-level `solve` (a per-call value replaces the default whole); the module-level `solve` also takes `client_factory=`. Every sub-agent gets its own client from `client_factory(model)`; the built-in OpenAI client is the default factory. `ValueError` is raised for an invalid policy, a policy without a client factory, a second different policy or factory on one session, a declared role's `message_to` without a policy or `can_spawn` without `spawn=`, and a declared name used twice on one session.
 
 **The tool.** `spawn_subagent(name, instructions, task, model=None, tools=None, bundles=None, message_to=None, write_to=None, description="", timeout_s=None, max_round_trips=None, max_subagents=None, max_depth=None)`. `model` must be one of the policy's `models`. `tools` names the creator's own host and MCP tools, and `spawn_subagent` itself: handing it down lets the sub-agent spawn too (nesting), refused beyond `max_depth`. `bundles` default to the creator's; a bundle the creator lacks is refused, and so is `bundles=[]`. A refused call returns an `Error: ...` string naming the rule, and nothing is created.
 
@@ -939,7 +942,7 @@ Notes: on macOS the runtime runs in a Linux VM, so the session root must sit und
 | `max_control_bytes` | `8 MiB` | Read cap on the sandbox's new-handles control file |
 | `max_new_handles` | `256` | Handle records processed per `run_python` call, refused ones included |
 | `subagent_max_concurrent` | `2` | Sub-agents actively working at once per session; the rest queue. An agent waiting on its own sub-agents gives up its slot |
-| `subagent_task_timeout_s` | `600.0` | Bound on each sub-agent task's own working time, from when it gets a slot; time spent waiting on its own sub-agents is excluded. `None` = no bound |
+| `subagent_task_timeout_s` | `600.0` | Bound on each sub-agent task's own working time, from when it gets a slot, unless the sub-agent sets its own `timeout_s`; time spent waiting on its own sub-agents is excluded. `None` = no bound |
 | `behaviors=` (not a config field) | `None` | `Behaviors(plan=False, todos=False, verify=False)`; on `Sheath(...)`, `aopen`, `solve`, `asolve` and `create_agent`. See [Planning, todos and verification](#planning-todos-and-verification) |
 | `prompt_overrides=` (not a config field) | `None` | `PromptOverrides(fragments=..., tool_descriptions=...)`; same places. See [Customizing sheath's instructions](#customizing-sheaths-instructions) |
 | `spawn=` (not a config field) | `None` | `SpawnPolicy(models, default_model, max_subagents=8, max_depth=3, max_messages=200, max_message_chars=4000)`; none means no spawn or messaging tools |

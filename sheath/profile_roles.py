@@ -33,6 +33,7 @@ class RoleSpec:
     mcp: Mapping[str, McpSpec] = field(default_factory=lambda: MappingProxyType({}))
     model: str | None = None
     max_round_trips: int | None = None
+    timeout_s: float | None = None
     can_spawn: bool = False
     message_to: tuple[str, ...] = ()
     write_to: tuple[str, ...] = ()
@@ -55,6 +56,8 @@ ROLE_DOCUMENT = Table(doc="A sub-agent role (agents/<name>.toml).", keys={
                    doc="The tool bundles the role gets; omit to use the parent's."),
     "model": Key(str, doc="The model the role runs on; omit to use the profile's."),
     "max_round_trips": Key(int, doc="Tool-loop budget per task."),
+    "timeout_s": Key(float, doc="Seconds of working time per task, above 0; omit to use "
+                                "[limits] subagent_task_timeout_s."),
     "can_spawn": Key(bool, default=False,
                      doc="Give the role spawn_subagent (needs a [spawn] table in sheath.toml)."),
     "message_to": Key(tuple[str, ...], pattern=_ROLE_NAME, pattern_hint=_ROLE_NAME_HINT,
@@ -161,8 +164,13 @@ class _RoleLoader(_Checker):
             problem("message_to", "is set, but sheath.toml has no [spawn] table; messaging "
                     "between agents needs one.",
                     "add a [spawn] table to sheath.toml, or remove message_to.")
+        if "description" in values and not values["description"].strip():
+            problem("description", "is blank; the parent model chooses by it.",
+                    "say what the role is for.")
         if values.get("max_round_trips", 1) < 1:
             problem("max_round_trips", "must be at least 1.", "set a positive number.")
+        if values.get("timeout_s", 1.0) <= 0:
+            problem("timeout_s", "must be positive.", "set a number of seconds above 0.")
 
         ov = values.get("instructions", {}).get("override")
         overrides, found, notices = parse_overrides(ov, values.get("tool_descriptions"),
@@ -185,7 +193,7 @@ class _RoleLoader(_Checker):
         return RoleSpec(
             description=values["description"], instructions=instructions,
             bundles=values.get("bundles"), tools=refs, mcp=servers, model=values.get("model"),
-            max_round_trips=values.get("max_round_trips"),
+            max_round_trips=values.get("max_round_trips"), timeout_s=values.get("timeout_s"),
             can_spawn=values.get("can_spawn", False),
             message_to=values.get("message_to", ()), write_to=values.get("write_to", ()),
             behaviors=behaviors, prompt_overrides=overrides)

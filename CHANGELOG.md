@@ -36,6 +36,24 @@ When upgrading:
   again: sheath's own instructions to the agent changed, so the old lock reports drift.
 
 ### Sub-agents
+- Sub-agents that you declare (`SubagentSpec`, or role files `agents/<name>.toml`) are no longer
+  experimental. Runtime sub-agents (`spawn_subagent`) and messaging still are, and so are the
+  role fields that turn them on, `can_spawn` and `message_to`.
+- New: `timeout_s` on `SubagentSpec` and in role files gives one sub-agent its own limit on a
+  task's working time, longer or shorter than `subagent_task_timeout_s`. What it spawns can't go
+  above it. `sheath.lock` records it when set, and lists a longer limit as a security change.
+- **Behavior change:** `can_spawn=True` without `spawn=SpawnPolicy(...)` on the same call was
+  ignored and now raises `ValueError`. Pass a policy, or set `can_spawn=False`.
+- **Behavior change:** these were accepted and are now refused:
+
+  | Refused | Write instead |
+  |---|---|
+  | `description` that is blank or not a string (also in a role file) | say what the sub-agent is for |
+  | `max_round_trips` such as `2.5` or `True` | an integer of at least 1, or leave it out |
+  | `subagent_task_timeout_s` of `nan`, `inf` or `True` | a number above 0, or `None` for no bound |
+  | `subagent_max_concurrent` such as `1.5` or `True` | an integer of at least 1 |
+  | `tools` that is not a tuple or list, such as a set | `tools=(a, b)` |
+
 - **Behavior change:** with the `container` sandbox, code that a sub-agent runs with `run_python`
   can write only in its own folder and the paths granted with `write_to`, as its file tools
   already did. The rest of the workspace is read-only to it, and `HOME` is `/tmp`. If a sub-agent's

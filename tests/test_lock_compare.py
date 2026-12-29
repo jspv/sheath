@@ -1059,3 +1059,27 @@ def test_a_tool_description_under_an_upgrade_names_the_override_unless_it_is_the
     assert d.source == "sheath.toml or sheath 0.4.1 -> 0.5.0"
     (d,) = compare(locked, _with(current("My own text."), versions=locked.versions)).drifts
     assert d.source == "sheath.toml"
+
+
+# --- a role's time limit ------------------------------------------------------------------------
+
+SESSION = "limits.subagent_task_timeout_s"
+
+
+@pytest.mark.parametrize("session, old, new, security", [
+    (600.0, 60.0, 120.0, True),      # longer
+    (600.0, 120.0, 60.0, False),     # shorter
+    (600.0, None, 900.0, True),      # set above the session's
+    (600.0, None, 60.0, False),      # set below it
+    (600.0, 60.0, None, True),       # dropped: back to the longer session limit
+    (600.0, 900.0, None, False),     # dropped: back to the shorter one
+    ("none", None, 60.0, False),     # a bound where there was none
+    ("none", 60.0, None, True),      # no bound at all
+])
+def test_role_timeout_drift(session, old, new, security):
+    base = _config(_lock(), **ROLE, **{SESSION: session})
+    def at(value):
+        return base if value is None else _config(base, **{"role.r.timeout_s": value})
+    (d,) = compare(at(old), at(new)).drifts
+    assert (d.kind, d.where, d.security, d.source) == (
+        "config", "role.r.timeout_s", security, "agents/r.toml")

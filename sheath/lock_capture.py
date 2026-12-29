@@ -245,6 +245,8 @@ def capture_config(profile: Profile) -> dict[str, Any]:
         out[f"{p}.bundles"] = _value(role.bundles or profile.bundles)
         out[f"{p}.model"] = role.model or model.name
         out[f"{p}.max_round_trips"] = _value(role.max_round_trips)
+        if role.timeout_s is not None:   # only when set: older locks have no key to differ
+            out[f"{p}.timeout_s"] = role.timeout_s
         out[f"{p}.can_spawn"] = role.can_spawn
         out[f"{p}.message_to"] = _value(role.message_to)
         out[f"{p}.write_to"] = _value(role.write_to)

@@ -20,7 +20,7 @@ from agent_framework import (AgentMiddleware, AgentResponse, FunctionMiddleware,
 from sheath.behaviors import Behaviors
 from sheath.bundles import selected_bundles
 from sheath.config import SheathConfig
-from sheath.delegation import CURRENT_RUN, RunState, attach, detach
+from sheath.delegation import CURRENT_RUN, RunState, _is_finite, _is_int, attach, detach
 from sheath.prompts import PromptOverrides
 from sheath.status import StatusEvent, bind_agent, report_progress, watch_refusals
 
@@ -37,8 +37,9 @@ class SubagentSpec:
     model: str | None = None                 # model for a client sheath builds; None = config.model
     client: Any | None = None                # a ready client of its own, instead of model
     max_round_trips: int | None = None       # per-task tool-loop budget
-    can_spawn: bool = False                  # give it spawn_subagent (needs a SpawnPolicy)
-    message_to: tuple[str, ...] = ()         # agents it may message besides its creator
+    timeout_s: float | None = None           # per-task working time; None = the session's
+    can_spawn: bool = False                  # experimental: spawn_subagent (needs a SpawnPolicy)
+    message_to: tuple[str, ...] = ()         # experimental: whom else it may message
     write_to: tuple[str, ...] = ()           # workspace paths it may write besides its folder
     behaviors: Behaviors | None = None       # its own opt-in behaviors; none from its creator
     prompt_overrides: PromptOverrides | None = None   # its own; none from its creator
@@ -96,6 +97,38 @@ def client_reuse(client: Any, *, parent_client: Any, others: list[Any]) -> str |
     return None
 
 
+def validate_delegation_config(config: SheathConfig) -> None:
+    """Raise ``ValueError`` for a sub-agent setting of ``config`` that bounds nothing."""
+    slots = config.subagent_max_concurrent
+    if not _is_int(slots) or slots < 1:
+        raise ValueError(f"subagent_max_concurrent must be an integer >= 1, got {slots!r}")
+    timeout = config.subagent_task_timeout_s
+    if timeout is not None and not _is_seconds(timeout):
+        raise ValueError(f"subagent_task_timeout_s must be a finite number above 0, or None "
+                         f"for no bound, got {timeout!r}")
+
+
+def _is_seconds(value: Any) -> bool:
+    return _is_finite(value) and value > 0
+
+
+def _check_values(name: str, spec: SubagentSpec) -> None:
+    def refuse(field: str, needs: str) -> None:
+        raise ValueError(f"sub-agent {name!r}: {field} must be {needs}, "
+                         f"got {getattr(spec, field)!r}")
+
+    if not isinstance(spec.description, str) or not spec.description.strip():
+        refuse("description", "a non-blank string (the parent model chooses by it)")
+    trips = spec.max_round_trips
+    if trips is not None and (not _is_int(trips) or trips < 1):
+        refuse("max_round_trips", "an integer >= 1, or None")
+    if spec.timeout_s is not None and not _is_seconds(spec.timeout_s):
+        refuse("timeout_s", "a finite number of seconds above 0, or None for the session's "
+                            "subagent_task_timeout_s")
+    if not isinstance(spec.tools, (tuple, list)):
+        refuse("tools", "a tuple or list")
+
+
 def validate_subagents(
     specs: Mapping[str, SubagentSpec],
     *,
@@ -108,14 +141,7 @@ def validate_subagents(
 
     All errors are raised before ``client_factory`` is called for any spec.
     """
-    if config.subagent_max_concurrent < 1:
-        raise ValueError(
-            f"subagent_max_concurrent must be >= 1, got {config.subagent_max_concurrent}"
-        )
-    if config.subagent_task_timeout_s is not None and config.subagent_task_timeout_s <= 0:
-        raise ValueError(
-            f"subagent_task_timeout_s must be > 0 or None, got {config.subagent_task_timeout_s}"
-        )
+    validate_delegation_config(config)
     parent_allowed = set(selected_bundles(parent_bundles))
     seen_names: dict[str, str] = {}
     seen_clients: list[Any] = []
@@ -151,10 +177,7 @@ def validate_subagents(
         if spec.prompt_overrides is not None and not isinstance(spec.prompt_overrides,
                                                                 PromptOverrides):
             raise TypeError(f"sub-agent {name!r}: prompt_overrides must be a PromptOverrides")
-        if spec.max_round_trips is not None and spec.max_round_trips < 1:
-            raise ValueError(
-                f"sub-agent {name!r}: max_round_trips must be >= 1, got {spec.max_round_trips}"
-            )
+        _check_values(name, spec)
         if spec.model is not None and spec.client is not None:
             raise ValueError(f"sub-agent {name!r}: set model or client, not both")
         if spec.client is not None:
@@ -288,7 +311,7 @@ class ConfinedSubagent:
     Each run is registered with the session (so it can be cancelled, queued or running), waits
     for one of the session's ``subagent_max_concurrent`` slots, is tagged with the sub-agent's
     path for status, is bounded by its node's effective ``timeout_s`` (the host's
-    ``subagent_task_timeout_s`` unless its creator set a lower one), and has its report spilled
+    ``subagent_task_timeout_s``, unless its spec set its own or its creator a lower one), and has its report spilled
     to a handle when it is large. While it waits on its own sub-agents (``AgentNode.waiting``)
     it gives its slot back and its clock stops. When it ends, for any reason, every task it
     started that is still running is cancelled and awaited (the cascade).

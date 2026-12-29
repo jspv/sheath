@@ -153,3 +153,37 @@ def test_factory_client_equal_to_a_spec_client_rejected():
     own = StubChatClient([])
     with pytest.raises(ValueError, match="client_factory.*another sub-agent"):
         _validate({"a": _spec(client=own), "b": _spec()}, client_factory=lambda model: own)
+
+
+# --- clear errors for bad settings --------------------------------------------------------------
+
+@pytest.mark.parametrize("field, value", [
+    ("description", ""), ("description", "  \n"), ("description", None), ("description", 3),
+    ("max_round_trips", 0), ("max_round_trips", 2.5), ("max_round_trips", True),
+    ("max_round_trips", "3"),
+    ("timeout_s", 0), ("timeout_s", -1), ("timeout_s", True), ("timeout_s", float("nan")),
+    ("timeout_s", float("inf")), ("timeout_s", "5"), ("timeout_s", 10**400),
+    ("tools", None), ("tools", "a"), ("tools", len), ("tools", {len}),
+])
+def test_bad_spec_value_names_subagent_and_field(field, value):
+    calls = []
+    bad = SubagentSpec(**{"description": "d", field: value})
+    with pytest.raises(ValueError, match=rf"sub-agent 'b': {field} "):
+        validate_subagents({"a": _spec(), "b": bad}, parent_bundles=("files",),
+                           parent_client=PARENT, client_factory=lambda m: calls.append(m),
+                           config=SheathConfig())
+    assert calls == []
+
+
+@pytest.mark.parametrize("kw", [{}, {"timeout_s": None}, {"timeout_s": 1}, {"timeout_s": 0.5},
+                                {"tools": []}, {"max_round_trips": 1}])
+def test_good_spec_values(kw):
+    _validate({"a": _spec(**kw)})
+
+
+@pytest.mark.parametrize("field, value", [
+    ("subagent_task_timeout_s", v) for v in (0, -1, True, float("nan"), float("inf"), "5")
+] + [("subagent_max_concurrent", v) for v in (0, 1.5, True, None, "2")])
+def test_bad_config_value_names_field(field, value):
+    with pytest.raises(ValueError, match=rf"^{field} "):
+        _validate({"a": _spec()}, config=SheathConfig(**{field: value}))

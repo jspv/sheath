@@ -633,7 +633,8 @@ class Session:
 
         ``spawn`` (a ``SpawnPolicy``) gives the agent ``spawn_subagent``, to create sub-agents
         of its own at runtime within the policy's bounds; each gets a client of its own from
-        ``client_factory(model)``, so a policy needs a factory. ``None``: no such tool.
+        ``client_factory(model)``, so a policy needs a factory. ``None``: no such tool, and a
+        spec with ``can_spawn`` raises ``ValueError``.
 
         ``prompt_overrides`` (a ``PromptOverrides``) replaces or extends the instruction texts
         and built-in tool descriptions this agent is given.
@@ -703,6 +704,16 @@ class Session:
                 f"sub-agent(s) {granted} set message_to, but messaging needs a SpawnPolicy: "
                 "pass spawn=SpawnPolicy(...) (and a client_factory) to create_agent, or drop "
                 "message_to")
+        # Only this call's spawn gives them the tool: a policy an earlier call set does not.
+        spawners = [n for n, sp in (subagents or {}).items() if getattr(sp, "can_spawn", False)]
+        if spawners and spawn is None:
+            raise ValueError(
+                f"sub-agent(s) {spawners} set can_spawn, which needs a SpawnPolicy: pass "
+                "spawn=SpawnPolicy(...) (and a client_factory) to create_agent, or set "
+                "can_spawn=False")
+        if subagents or spawn is not None:
+            from .subagents import validate_delegation_config
+            validate_delegation_config(self.config)
         if spawn is not None:
             from .subagents import validate_spawn_policy
             validate_spawn_policy(spawn, client_factory)
@@ -882,7 +893,9 @@ class Session:
                              description=spec.description,
                              bundles=_bundles.selected_bundles(tuple(sub_bundles)),
                              can_spawn=can_spawn,
-                             limits=Limits(timeout_s=self.config.subagent_task_timeout_s,
+                             limits=Limits(timeout_s=(self.config.subagent_task_timeout_s
+                                                      if spec.timeout_s is None
+                                                      else spec.timeout_s),
                                            max_round_trips=spec.max_round_trips,
                                            subtree_allowance=None,
                                            remaining_depth=depth_left if can_spawn else 0),
