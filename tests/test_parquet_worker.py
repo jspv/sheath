@@ -1627,8 +1627,9 @@ def test_a_refused_workspace_never_stops_another(tmp_path, workspace, stand_in, 
     def stale(fd):
         raise OSError(errno.ESTALE, "stale file handle")
 
-    monkeypatch.setattr(parquet_worker.os, "fstat", stale)
-    ParquetWorker(tmp_path)
+    with monkeypatch.context() as m:        # pytest 9.2 uses fstat too, before it undoes a patch
+        m.setattr(parquet_worker.os, "fstat", stale)
+        ParquetWorker(tmp_path)
 
 
 def _failing(monkeypatch, folder, number):
