@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import sys
 import tempfile
+from collections.abc import Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from ag_ui.encoder import EventEncoder
@@ -25,16 +27,12 @@ from fastapi.responses import StreamingResponse
 
 from sheath import Sheath, SheathConfig
 
-app = FastAPI()
-
 # Put session/sandbox output in a temp dir, NOT the default ./.sheath under the repo.
 # Why: the agent's run_python writes scripts into the session dir; with `uvicorn --reload`
 # watching the repo, those writes would hot-reload the server mid-conversation — aborting the
 # in-flight response and wiping the in-memory SessionManager. Keeping the session root outside
 # the watched tree avoids that; --reload then only restarts on actual source edits.
 _SESSIONS = Path(tempfile.gettempdir()) / "sheath-copilotkit-sessions"
-sheath = Sheath(SheathConfig(root_dir=_SESSIONS))  # default OpenAI client (needs OPENAI_API_KEY)
-
 _MCP_SERVER = Path(__file__).with_name("mcp_server.py")
 
 
@@ -51,15 +49,32 @@ def _sales_mcp() -> MCPStdioTool:
     return MCPStdioTool(name="sales", command=sys.executable, args=[str(_MCP_SERVER)])
 
 
-@app.post("/agent")
-async def agent(request: Request) -> StreamingResponse:
-    input_data = await request.json()      # AG-UI RunAgentInput (messages, threadId, runId, tools, state)
-    encoder = EventEncoder()
+def create_app(sheath: Sheath, tools: Callable[[], list]) -> FastAPI:
+    """The AG-UI endpoint for ``sheath``. ``tools`` is called for each request (see ``_sales_mcp``)."""
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        yield
+        # Each threadId keeps its conversation open between requests. Close them at shutdown: an
+        # MCP server still connected when the event loop closes keeps the process from exiting.
+        await sheath.aclose_sessions()
 
-    async def sse():
-        # agui_stream repairs the replayed tool-call/result ordering for us (CopilotKit emits
-        # tool results before their call, which the OpenAI API would otherwise reject).
-        async for event in sheath.agui_stream(input_data, tools=[_sales_mcp()]):
-            yield encoder.encode(event)    # -> "data: {json}\n\n"
+    app = FastAPI(lifespan=lifespan)
 
-    return StreamingResponse(sse(), media_type="text/event-stream")
+    @app.post("/agent")
+    async def agent(request: Request) -> StreamingResponse:
+        input_data = await request.json()  # AG-UI RunAgentInput (messages, threadId, runId, tools, state)
+        encoder = EventEncoder()
+
+        async def sse():
+            # agui_stream repairs the replayed tool-call/result ordering for us (CopilotKit can
+            # put a tool result out of place, which the OpenAI API would otherwise reject).
+            async for event in sheath.agui_stream(input_data, tools=tools()):
+                yield encoder.encode(event)    # -> "data: {json}\n\n"
+
+        return StreamingResponse(sse(), media_type="text/event-stream")
+
+    return app
+
+
+# The default OpenAI client is built on the first request, which is when OPENAI_API_KEY is needed.
+app = create_app(Sheath(SheathConfig(root_dir=_SESSIONS)), tools=lambda: [_sales_mcp()])

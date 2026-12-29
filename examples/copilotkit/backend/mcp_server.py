@@ -13,9 +13,9 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
-mcp = FastMCP("sales")
+mcp = MCPServer("sales")
 
 # A few regions with distinct, deterministic profiles. No randomness: the data is
 # a pure function of (region, day) so every run is reproducible.
