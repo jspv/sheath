@@ -9,6 +9,7 @@ import pytest
 from agent_framework import AgentLoopMiddleware, AgentMiddleware
 
 from sheath import SheathConfig, Session, tool_factory
+from sheath import session as session_module
 from sheath.status import report_progress
 from sheath.subagents import ConfinedSubagent, SubagentSpec
 from sheath.testing import StubChatClient, text, tool_call
@@ -449,3 +450,29 @@ def test_stream_true_refused():
     sub = ConfinedSubagent(object(), node=node, session=None)
     with pytest.raises(ValueError, match="stream"):
         asyncio.run(sub.run("go", stream=True))
+
+def swap_agents_after_the_check(monkeypatch, root, *modules):
+    """Once the path of an agent's folder is checked, make ``agents`` a link to a folder outside,
+    as a script of another session can."""
+    outside = root.parent / "outside"
+    outside.mkdir()
+
+    def checked(real):
+        def safe_path(base, candidate):
+            path = real(base, candidate)
+            if str(candidate).startswith("agents/") and not (root / "agents").is_symlink():
+                (root / "agents").symlink_to(outside)
+            return path
+        return safe_path
+
+    for module in modules:
+        monkeypatch.setattr(module, "safe_path", checked(module.safe_path))
+    return outside
+
+
+def test_the_folder_of_a_declared_sub_agent_is_not_made_through_a_link(tmp_path, monkeypatch):
+    outside = swap_agents_after_the_check(monkeypatch, tmp_path / "r", session_module)
+    with pytest.raises(ValueError, match="link"):
+        run_parent(tmp_path, [text("done")], {"a": spec([text("x")])})
+    assert list(outside.iterdir()) == []
+

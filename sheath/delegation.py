@@ -939,6 +939,7 @@ class Delegation:
                              message_to: set[str] | None = None,
                              write_to: set[str] | None = None) -> str:
         from .bundles import subagent_instructions
+        from .nofollow import make_folder
         from .paths import safe_path
         from .subagents import ConfinedSubagent, _ToolActivity, client_reuse
 
@@ -982,7 +983,7 @@ class Delegation:
             return "Error: Session is being released; cannot spawn a sub-agent."
         try:
             with sess.file_io():
-                safe_path(sess.root, folder).mkdir(parents=True, exist_ok=True)
+                make_folder(sess.root, safe_path(sess.root, folder))
         except Exception as e:  # noqa: BLE001 - a tool error the agent can read; no message
             return f"Error: could not create the folder {folder}/ ({type(e).__name__})."
         node.agent = ConfinedSubagent(agent, node=node, session=sess)

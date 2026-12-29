@@ -381,11 +381,11 @@ def test_reap_permission_reset_failure_does_not_stop_removal(tmp_path, caplog, m
     root = tmp_path / "r"
     root.mkdir()
     locked, siblings = _lock_out(root)
-    stuck = str(locked[0])
+    stuck, there = str(locked[0]), os.stat(locked[0])
     real_chmod = os.chmod
 
     def chmod(path, mode, *a, **kw):
-        if os.fspath(path) == stuck:
+        if os.path.samestat(os.stat(path, dir_fd=kw.get("dir_fd")), there):
             raise PermissionError(1, "denied", stuck)
         return real_chmod(path, mode, *a, **kw)
 
@@ -553,7 +553,7 @@ def test_session_close_cancels_task_not_yet_started(tmp_path):
     assert "tool" not in ran
 
 
-def test_best_effort_reset_ignores_non_directory_top(tmp_path):
+def test_the_reset_ignores_non_directory_top(tmp_path):
     from sheath.session import _make_tree_writable
 
     target = tmp_path / "target"
@@ -563,8 +563,8 @@ def test_best_effort_reset_ignores_non_directory_top(tmp_path):
     link = tmp_path / "link"
     link.symlink_to(target, target_is_directory=True)
     try:
-        _make_tree_writable(link, best_effort=True)
-        _make_tree_writable(tmp_path / "missing", best_effort=True)   # no error
+        _make_tree_writable(link)
+        _make_tree_writable(tmp_path / "missing")   # no error
         assert (target.stat().st_mode & 0o777) == 0o555
         assert ((target / "sub").stat().st_mode & 0o777) == 0o555
     finally:

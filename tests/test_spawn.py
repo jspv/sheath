@@ -8,11 +8,11 @@ import pytest
 
 from agent_framework import ChatResponse, Message
 
-from sheath import SheathConfig, Session
+from sheath import SheathConfig, Session, paths
 from sheath.subagents import SpawnPolicy, SubagentSpec, validate_spawn_policy
 from sheath.testing import StubChatClient, text, tool_call
 
-from tests.test_subagents import record, results, start, wait
+from tests.test_subagents import record, results, start, swap_agents_after_the_check, wait
 
 # --- helpers -----------------------------------------------------------------------------------
 
@@ -595,3 +595,10 @@ def test_session_aclose_closes_delegation(tmp_path):
         return sess.delegation
 
     assert asyncio.run(main()).closed
+
+
+def test_the_folder_of_a_spawned_sub_agent_is_not_made_through_a_link(tmp_path, monkeypatch):
+    outside = swap_agents_after_the_check(monkeypatch, tmp_path / "r", paths)
+    reply, _, _ = _refused(tmp_path, spawn("a", 1))
+    assert "could not create the folder agents/a/ (LinkedPathError)" in reply
+    assert list(outside.iterdir()) == []

@@ -27,6 +27,7 @@ from . import root_lock
 from .config import SheathConfig, SandboxConfig
 from .handles import Handle, HandleStore
 from .parquet_worker import load_packages
+from .nofollow import make_folder, walk, walk_files
 from .paths import safe_filename, safe_path, validate_segment
 from .behaviors import (
     Behaviors,
@@ -78,11 +79,10 @@ def _remove_root_locked(root: Path, lock: Any,
 
     Best effort: sandboxed code can ``chmod 000`` a directory in the root, so every real
     directory under it is first made listable and writable (everything in the root is owned by
-    the host user, so the reset can always succeed). That walk checks each entry with ``lstat``
-    before ``chmod``, which is safe only while nothing else writes in the root; the lock and
-    the cancelled sub-agent tasks ensure that, except under a quarantined sandbox (a
-    timed-out container that may still be running). ``check_quarantine`` (the sandbox's,
-    called with the lock held) detects that case, and the permission reset is then skipped;
+    the host user, so the reset can always succeed; it does not reach folders over 64 levels
+    down). That follows no link, whatever else writes in the root meanwhile. Under a
+    quarantined sandbox (a timed-out container that may still be running), which
+    ``check_quarantine`` (the sandbox's, called with the lock held) detects, it is skipped;
     a check that fails any other way is treated the same (logged, never raised).
     An entry that still cannot be removed does not stop the walk; everything else goes, and
     a root left behind is logged as a warning rather than raised.
@@ -111,7 +111,7 @@ def _remove_root_locked(root: Path, lock: Any,
                              "sandbox as quarantined, permissions not reset", root,
                              type(e).__name__)
         if not quarantined:
-            _make_tree_writable(root, best_effort=True)
+            _make_tree_writable(root)
         shutil.rmtree(root, onexc=_record)
     if root.exists():
         _log.warning("could not fully remove %s (%d entr%s left: %s)", root, len(failures),
@@ -255,11 +255,10 @@ class Session:
 
     @property
     def artifacts(self) -> list[str]:
-        """User-meaningful files under root, excluding handle storage, inputs and scratch."""
+        """User-meaningful files under root, excluding handle storage, inputs and scratch, and
+        what lies too deep to reach (see ``nofollow.walk``)."""
         out: list[str] = []
-        for p in sorted(self.root.rglob("*")):
-            if p.is_symlink() or not p.is_file():
-                continue
+        for p in walk_files(self.root, self.root, lambda beyond: None):
             rel = p.relative_to(self.root)
             top = rel.parts[0]
             if top in ("handles", "inputs", ".scripts", ".sheath") or top.startswith("_"):
@@ -910,7 +909,7 @@ class Session:
                 # What it runs with: the ceiling for the sub-agents it creates.
                 node.limits.max_round_trips = _round_trips(sub_client)
             with self.file_io():
-                safe_path(self.root, node.folder).mkdir(parents=True, exist_ok=True)
+                make_folder(self.root, safe_path(self.root, node.folder))
             node.agent = ConfinedSubagent(agent, node=node, session=self)
             delegation.add_node(node)
         self.subagent_names = tuple(subagents)
@@ -1113,36 +1112,21 @@ def _clear_squatter(target: Path) -> None:
         shutil.rmtree(target)      # rmtree does not follow symlinks
 
 
-def _make_tree_writable(top: Path, *, best_effort: bool = False) -> None:
+def _make_tree_writable(top: Path) -> None:
     """Make every real directory under ``top`` listable and writable so rmtree can empty it.
 
-    Walks top-down without following links (``os.walk`` default), chmods each directory
-    before descending into it, and touches nothing that ``lstat`` doesn't show to be a real
-    directory. Strict by default: the caller has already ``lstat``-ed ``top``, and any error
-    propagates. With ``best_effort``, ``top`` is ``lstat``-checked here too, and an ``OSError``
-    on any one entry is skipped (the rmtree that follows reports what is then left).
+    Follows no link, not even one that a script of another session puts in a directory's place
+    meanwhile. What can't be changed, or lies too deep (see ``nofollow.walk``), is skipped: the
+    rmtree that follows reports what is then left.
     """
-    if best_effort:
-        try:
-            if not stat.S_ISDIR(os.lstat(top).st_mode):
-                return
-        except OSError:
+    try:
+        if not stat.S_ISDIR(os.lstat(top).st_mode):
             return
-        try:
-            os.chmod(top, 0o700)   # lstat just proved it is a real directory
-        except OSError:
-            pass
-    else:
-        os.chmod(top, 0o700)       # the caller's lstat proved it is a real directory
-    for dirpath, dirnames, _ in os.walk(top):
-        for d in dirnames:
-            child = os.path.join(dirpath, d)
-            try:
-                if stat.S_ISDIR(os.lstat(child).st_mode):
-                    os.chmod(child, 0o700)
-            except OSError:
-                if not best_effort:
-                    raise
+        os.chmod(top, 0o700)   # lstat just proved it is a real directory, in a folder of ours
+    except OSError:
+        pass
+    for _ in walk(top, (), lambda below, error: None, unlock=True):
+        pass
 
 
 def _sha256_file(path: Path | str) -> bytes:

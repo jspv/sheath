@@ -8,17 +8,17 @@ from __future__ import annotations
 
 import os
 import secrets
-import shutil
 import stat
-import tempfile
+from contextlib import suppress
 from pathlib import Path
 
 from .. import workspace
 from ..delegation import check_write, write_scope
 from ..handles import HandleTamperedError
+from ..nofollow import LinkedPathError, folder_at, make_real_folder, replace_file
 from ..paths import safe_filename
 from ..sandbox import SandboxQuarantinedError
-from ..session import Session, _ensure_real_dir
+from ..session import Session
 
 _OUTPUTS = "outputs"
 _DATAFRAME_FORMATS = ("csv", "xlsx", "parquet", "json")
@@ -52,8 +52,8 @@ def publish_handle(session: Session, handle_id: str, format: str | None = None,
                    name: str | None = None, description: str | None = None) -> dict:
     """Write a handle to ``outputs/`` (converting a dataframe to ``format``) and publish it.
 
-    Holds the session's sandbox lock throughout, so no sandboxed code can swap ``outputs/``
-    between the containment check and the write.
+    Holds the session's sandbox lock throughout. A script of another session on the same root can
+    still swap ``outputs/`` at any moment, so it is used only through its descriptor.
     """
     try:
         with session.file_io():
@@ -86,26 +86,24 @@ def _publish_handle(session: Session, handle_id: str, format: str | None, name: 
                                  "format conversion applies to dataframe handles only"}
             filename = safe_filename(name, fallback=backing.name)
             check_write(f"{_OUTPUTS}/{filename}")
-            rel = _write_output(session, filename, lambda p: shutil.copyfile(backing, p))
+            rel = _write_output(session, filename, backing)
     except (OSError, ValueError, ImportError, HandleTamperedError) as e:
         return {"error": f"could not write {handle_id} for publishing: {e}"}
     return session.publish(rel, name=filename, description=description,
                            source="tool:publish_handle")
 
 
-def _outputs_dir(session: Session) -> Path:
-    """Return ``<root>/outputs`` as a REAL directory. The caller holds the session lock.
+def _make_outputs(session: Session) -> None:
+    """Make ``<root>/outputs`` a REAL directory. The caller holds the session lock.
 
     Sandboxed code can replace ``outputs/`` with anything, including a link to a protected
     directory (``outputs -> handles``) that ``safe_path`` would happily resolve inside the
     root. So the name is never followed: a link or non-directory found there is removed and
     replaced by a real directory, exactly as ``inputs/<id>`` is repaired.
     """
-    outputs = session.root / _OUTPUTS
-    _ensure_real_dir(outputs)
-    if workspace.is_protected(session.root, outputs.resolve()):
+    make_real_folder(session.root, _OUTPUTS)
+    if workspace.is_protected(session.root, session.root / _OUTPUTS):
         raise ValueError("outputs/ is a sheath-managed directory; refusing to write there")
-    return outputs
 
 
 def _convert_in_sandbox(session: Session, handle_id: str, fmt: str, filename: str) -> str:
@@ -117,9 +115,8 @@ def _convert_in_sandbox(session: Session, handle_id: str, fmt: str, filename: st
     it over the destination, which replaces a planted link instead of writing through it.
     The caller holds the session lock.
     """
-    outputs = _outputs_dir(session)
+    _make_outputs(session)
     tmp_name = f".publish_{secrets.token_hex(8)}.{fmt}"
-    tmp = outputs / tmp_name
     # Passed only when it matters: an executor of the host's may not know the argument.
     scoped = {} if write_scope() is None else {"writable": (f"{_OUTPUTS}/{tmp_name}",)}
     try:
@@ -128,29 +125,22 @@ def _convert_in_sandbox(session: Session, handle_id: str, fmt: str, filename: st
         if res.exit_code != 0:
             lines = [ln for ln in (res.error or "").splitlines() if ln.strip()]
             raise ValueError(lines[-1] if lines else f"conversion exited {res.exit_code}")
-        if not stat.S_ISREG(os.lstat(tmp).st_mode):
-            raise ValueError("conversion did not produce a regular file")
-        os.replace(tmp, outputs / filename)
+        with folder_at(session.root, (_OUTPUTS,)) as outputs:
+            if not stat.S_ISREG(os.stat(tmp_name, dir_fd=outputs, follow_symlinks=False).st_mode):
+                raise ValueError("conversion did not produce a regular file")
+            os.replace(tmp_name, filename, src_dir_fd=outputs, dst_dir_fd=outputs)
     finally:
-        if os.path.lexists(tmp) and not os.path.isdir(tmp):
-            tmp.unlink()
+        # Gone if all went well; a folder is left alone.
+        with (suppress(OSError, LinkedPathError),
+              folder_at(session.root, (_OUTPUTS,)) as outputs):
+            os.unlink(tmp_name, dir_fd=outputs)
     return f"{_OUTPUTS}/{filename}"
 
 
-def _write_output(session: Session, filename: str, write) -> str:
-    """Write ``outputs/<filename>`` without ever following a link sandboxed code planted.
-
-    ``outputs/`` itself is made a real directory first (a planted link there is replaced,
-    never followed), the bytes go to a fresh temp file in it, and ``os.replace`` swaps that in, which
-    replaces a planted symlink at the destination instead of writing through it.
-    """
-    outputs = _outputs_dir(session)
-    fd, tmp = tempfile.mkstemp(dir=outputs, prefix=".publish_")
-    os.close(fd)
-    try:
-        write(Path(tmp))
-        os.replace(tmp, outputs / filename)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+def _write_output(session: Session, filename: str, backing: Path) -> str:
+    """Copy ``backing``, a handle's file, to ``outputs/<filename>`` without ever following a link
+    sandboxed code planted: one in place of ``outputs/`` or of the file is replaced."""
+    _make_outputs(session)
+    with backing.open("rb") as data:
+        replace_file(session.root, session.root / _OUTPUTS / filename, data, 0o600)
     return f"{_OUTPUTS}/{filename}"

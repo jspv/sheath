@@ -732,6 +732,16 @@ def test_legacy_manifest_is_migrated(tmp_path):
     assert HandleStore(tmp_path).get("h1") == "old data"      # survives a second reopen
 
 
+@pytest.mark.parametrize("path", ["d/x.txt", "handles/../d/x.txt", "handles/x.txt"])
+@pytest.mark.parametrize("manifest", ["handles/_manifest.json", ".sheath/manifest.json"])
+def test_a_manifest_can_not_make_a_handle_of_another_file(tmp_path, manifest, path):
+    for rel, content in {"d/x.txt": "x", "handles/x.txt": "x", manifest: json.dumps(
+            {"x": {"id": "x", "kind": "text", "path": path, "source": "s"}})}.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(content)
+    assert list(HandleStore(tmp_path).manifest()) == (["x"] if path == "handles/x.txt" else [])
+
+
 def test_store_refuses_a_symlinked_handles_dir(tmp_path):
     import pytest
     from sheath.workspace import WorkspaceTamperedError

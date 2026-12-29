@@ -17,11 +17,13 @@ import stat
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from typing import BinaryIO
 
 # With O_DIRECTORY, a FIFO in a folder's place is refused instead of waited for.
 _LISTED = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 # To pass through a folder, the right to search it is enough: O_PATH on Linux, O_SEARCH on macOS.
 _FOLDER = (getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0)) | _LISTED
+_CHMOD_KNOWS_LINKS = os.chmod in os.supports_follow_symlinks   # not on Linux
 
 _MAX_LEVELS = 64          # of folders in a walk, each held open
 _MAX_PATH_BYTES = 1024    # of a path below the root in a walk: macOS's PATH_MAX, Linux has 4096
@@ -80,10 +82,56 @@ def _met_link(error: OSError, name: str, parent: int) -> bool:
         return False
 
 
+def make_folder(root: Path, target: Path) -> None:
+    """Make the folder ``target``, and those above it that are missing."""
+    with folder_at(root, target.relative_to(root).parts, make=True):
+        pass
+
+
+def make_real_folder(root: Path, name: str) -> None:
+    """Make ``name``, directly in the root, a folder that this user can write in. Anything else
+    there is removed; a link is not followed."""
+    with folder_at(root, ()) as top:
+        try:
+            st = os.stat(name, dir_fd=top, follow_symlinks=False)
+        except FileNotFoundError:
+            os.mkdir(name, dir_fd=top)
+            return
+        if stat.S_ISDIR(st.st_mode):
+            _chmod_folder(name, top, 0o755)
+        else:
+            os.unlink(name, dir_fd=top)
+            os.mkdir(name, dir_fd=top)
+
+
+def _chmod_folder(name: str, parent: int, mode: int) -> None:
+    """Change the mode of a folder that may be closed to its owner, never that of a link's target."""
+    if _CHMOD_KNOWS_LINKS:
+        os.chmod(name, mode, dir_fd=parent, follow_symlinks=False)
+        return
+    fd = os.open(name, _FOLDER, dir_fd=parent)   # Linux: with O_PATH this needs no rights to it
+    try:
+        os.chmod(f"/proc/self/fd/{fd}", mode)    # fchmod does not take such a descriptor
+    finally:
+        os.close(fd)
+
+
+def stat_at(root: Path, target: Path) -> os.stat_result:
+    """The status of ``target``, which is a link's own if it became one. ``LinkedPathError`` if a
+    folder on the way did."""
+    parts = target.relative_to(root).parts
+    with folder_at(root, parts[:-1]) as folder:
+        try:
+            return os.stat(parts[-1] if parts else ".", dir_fd=folder, follow_symlinks=False)
+        except OSError as e:
+            e.filename = str(target)
+            raise
+
+
 def open_file(root: Path, target: Path, flags: int, shown: str) -> int:
     """Open the regular file ``target`` and return its descriptor, never blocking on a FIFO.
-    ``ValueError`` if it is anything else or reached through a link. ``shown`` is its name in
-    errors."""
+    ``ValueError`` if it is anything else, ``LinkedPathError`` if it is or is reached through a
+    link. ``shown`` is its name in errors."""
     parts = target.relative_to(root).parts
     if not parts:
         raise ValueError(f"not a regular file: {shown!r}")
@@ -92,8 +140,8 @@ def open_file(root: Path, target: Path, flags: int, shown: str) -> int:
             fd = os.open(parts[-1], flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644, dir_fd=folder)
     except OSError as e:
         if e.errno == errno.ELOOP:
-            raise ValueError(f"{shown!r} is a symlink; refusing to follow it") from e
-        if e.errno in (errno.EISDIR, errno.ENXIO, errno.ENODEV):
+            raise LinkedPathError(f"{shown!r} is a symlink; refusing to follow it") from e
+        if e.errno in (errno.EISDIR, errno.ENXIO, errno.ENODEV, errno.EOPNOTSUPP):
             raise ValueError(f"not a regular file: {shown!r}") from e
         e.filename = str(target)
         raise
@@ -103,9 +151,10 @@ def open_file(root: Path, target: Path, flags: int, shown: str) -> int:
     return fd
 
 
-def replace_file(root: Path, target: Path, data: bytes, mode: int | None) -> None:
-    """Write ``data`` beside ``target`` and rename it into place, keeping the permission bits
-    of ``mode`` (never setuid, setgid or sticky: sandboxed code may have set them on the old
+def replace_file(root: Path, target: Path, data: bytes | BinaryIO, mode: int | None) -> None:
+    """Write ``data``, or what is left to read of that file, beside ``target`` and rename it into
+    place, keeping the permission bits of ``mode`` (never setuid, setgid or sticky: sandboxed
+    code may have set them on the old
     file). ``mode`` None: a new file, created 0o666 less the umask by the kernel. The process
     umask is never read or set here: it is process-wide, and this runs in a worker thread.
     The folder must exist. A link at ``target`` itself is replaced, not followed."""
@@ -115,9 +164,11 @@ def replace_file(root: Path, target: Path, data: bytes, mode: int | None) -> Non
         try:
             if mode is not None:
                 os.fchmod(fd, mode & 0o777)
-            view = memoryview(data)
-            while view:
-                view = view[os.write(fd, view):]
+            chunks = [data] if isinstance(data, bytes) else iter(lambda: data.read(1 << 20), b"")
+            for chunk in chunks:
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(fd, view):]
             os.fsync(fd)
             os.close(fd)
             fd = -1
@@ -134,7 +185,7 @@ def _create_temp(folder: int, target: Path, perms: int) -> tuple[int, str]:
     """Create a fresh temp file for ``target`` in the open ``folder`` with ``perms`` (less the
     umask), like ``tempfile.mkstemp`` but without its fixed 0o600."""
     for _ in range(100):
-        tmp = f".{target.name}.{secrets.token_hex(8)}.tmp"
+        tmp = f".sheath-{secrets.token_hex(8)}.tmp"   # not from the name, which may be long
         try:
             return os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
                            perms, dir_fd=folder), tmp
@@ -147,7 +198,7 @@ def _create_temp(folder: int, target: Path, perms: int) -> tuple[int, str]:
 
 
 def walk(root: Path, parts: tuple[str, ...],
-         missed: Callable[[tuple[str, ...], Exception | None], None],
+         missed: Callable[[tuple[str, ...], Exception | None], None], *, unlock: bool = False,
          ) -> Iterator[tuple[tuple[str, ...], int, bool]]:
     """All that is not a folder below the folder ``parts``, in the order of the paths: its path
     from there, the open folder that holds it (until the next one is asked for) and whether it
@@ -157,6 +208,8 @@ def walk(root: Path, parts: tuple[str, ...],
     error, ``LinkedPathError`` for a link, or ``None`` if it lies deeper than ``_MAX_LEVELS`` or
     its path is longer than ``_MAX_PATH_BYTES``. A script may have made the tree, so each folder
     is opened once, however deep, and no more than ``_MAX_LEVELS`` are open at a time.
+
+    With ``unlock``, this user first gets all rights to each folder below the start, if possible.
     """
     levels: list[tuple[int, Iterator[tuple[str, bool, bool]]]] = []   # open, and what is left
     below: tuple[str, ...] = ()
@@ -179,6 +232,9 @@ def walk(root: Path, parts: tuple[str, ...],
                 missed(path, None)
             elif is_folder:
                 try:
+                    if unlock:
+                        with suppress(OSError):
+                            _chmod_folder(name, folder, 0o700)
                     levels.append(_list_folder(name, folder))
                     below = path
                 except (OSError, LinkedPathError) as e:
@@ -217,8 +273,7 @@ def walk_files(root: Path, base: Path, beyond: Callable[[Path], None]) -> Iterat
     parts = base.relative_to(root).parts
     if parts:
         try:
-            with folder_at(root, parts[:-1]) as parent:
-                st = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+            st = stat_at(root, base)
         except unreadable:
             return
         if stat.S_ISREG(st.st_mode):

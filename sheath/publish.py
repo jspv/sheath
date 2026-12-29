@@ -10,11 +10,11 @@ from __future__ import annotations
 import hashlib
 import mimetypes
 import os
-import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from .nofollow import LinkedPathError, open_file
 from .paths import safe_filename
 from .workspace import ProtectedFiles
 
@@ -49,12 +49,11 @@ def validate_publication(root: Path | str, path: object, *, name: object, descri
 
     No link is ever followed, so the answer never depends on the host filesystem (which would
     let sandboxed code probe it): the path is normalized lexically and must stay inside the
-    root, then each component is ``lstat``-ed from the root down — every directory must be a
-    real directory and the last component a regular file, and a symlink anywhere is refused.
-    Internal trees and control files are refused, in any letter case or through a hard link;
-    finally the file is opened with
-    ``O_NOFOLLOW`` and size + digest are taken from that descriptor, so they describe the bytes
-    that were actually checked.
+    root, then the file is opened part by part from the root down (``nofollow.open_file``), and a
+    symlink anywhere is refused, also one that a script of another session puts there meanwhile.
+    Internal trees and control files are refused, in any letter case or through a hard link.
+    Type, size and digest are taken from that one descriptor, so they describe the bytes that
+    were actually checked.
 
     With ``snapshot_dir``, the checked bytes are also copied (from that same descriptor) into a
     file there, and ``PublishedFile.path`` points at the copy: the host then reads a private
@@ -63,44 +62,31 @@ def validate_publication(root: Path | str, path: object, *, name: object, descri
     """
     if not isinstance(path, str) or not path.strip():
         raise PublishError(f"invalid publication path: {path!r}")
+    if "\0" in path:
+        raise PublishError(f"no such file: {path!r}")
     root = Path(root).resolve()
     candidate = Path(path)
     resolved = Path(os.path.normpath(candidate if candidate.is_absolute() else root / candidate))
     if resolved == root or root not in resolved.parents:
         raise PublishError(f"path is outside the workspace: {path!r}")
     rel = resolved.relative_to(root)
-    current = root
-    for i, part in enumerate(rel.parts):
-        current = current / part
-        try:
-            st = os.lstat(current)
-        except (OSError, ValueError) as e:   # missing; NUL / unencodable characters
-            raise PublishError(f"no such file: {path!r}") from e
-        if stat.S_ISLNK(st.st_mode):
-            raise PublishError(f"refusing to publish through a symlink: {path!r}")
-        last = i == len(rel.parts) - 1
-        if not last and not stat.S_ISDIR(st.st_mode):
-            raise PublishError(f"no such file: {path!r}")
-        if last and not stat.S_ISREG(st.st_mode):
-            raise PublishError(f"not a regular file: {path!r}")
-    internal = ProtectedFiles(root, _INTERNAL_DIRS)
-
-    def refuse_internal(fst: os.stat_result | None = None) -> None:
-        if internal.holding(resolved, fst) is not None or rel.parts[0].startswith("_"):
-            raise PublishError(f"refusing to publish an internal sheath file: "
-                               f"{rel.as_posix()!r}")
-
-    refuse_internal()
     try:
-        fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
-    except (OSError, ValueError) as e:
-        raise PublishError(f"cannot open {path!r}: {e}") from e
+        fd = open_file(root, resolved, os.O_RDONLY, path)
+    except LinkedPathError as e:
+        raise PublishError(f"refusing to publish through a symlink: {path!r}") from e
+    except PermissionError as e:
+        raise PublishError(f"cannot open {path!r}: {e.strerror}") from e
+    except (OSError, UnicodeError) as e:   # missing; a name the filesystem can't hold
+        raise PublishError(f"no such file: {path!r}") from e
+    except ValueError as e:
+        raise PublishError(str(e)) from e   # not a regular file
     display = safe_filename(name if isinstance(name, str) else None, fallback=resolved.name)
     with os.fdopen(fd, "rb") as f:
         fst = os.fstat(f.fileno())
-        if not stat.S_ISREG(fst.st_mode):
-            raise PublishError(f"not a regular file: {path!r}")
-        refuse_internal(fst)
+        if (ProtectedFiles(root, _INTERNAL_DIRS).holding(resolved, fst) is not None
+                or rel.parts[0].startswith("_")):
+            raise PublishError(f"refusing to publish an internal sheath file: "
+                               f"{rel.as_posix()!r}")
         if fst.st_size > max_bytes:
             raise PublishError(f"file too large to publish ({fst.st_size} bytes > {max_bytes})")
         snapshot = Path(snapshot_dir) / display if snapshot_dir is not None else None

@@ -401,7 +401,7 @@ def test_publish_handle_never_loads_the_dataframe_in_the_parent(tmp_path, monkey
     out = publish_handle(sess, h.id, "csv", "report")
     assert "error" not in out, out
     assert host.copies["report.csv"] == b"a,b\n1,x\n2,y\n"
-    assert not [p for p in (sess.root / "outputs").iterdir() if p.name.startswith(".publish_")]
+    assert [p.name for p in (sess.root / "outputs").iterdir()] == ["report.csv"]
 
 
 def test_publish_handle_reports_a_failed_conversion(tmp_path):

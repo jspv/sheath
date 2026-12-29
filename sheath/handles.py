@@ -27,6 +27,7 @@ from .parquet_worker import (
     ParquetWorker,
     ParquetWorkerUnavailableError,
 )
+from .nofollow import open_file
 from .paths import PathEscapesRootError, safe_path
 from .runtime._normalize import (
     Normalized,
@@ -340,11 +341,9 @@ class HandleFileCheck:
         """
         if fd is None:
             try:   # joined first: safe_path takes a blank name on its own for no name
-                own = os.open(safe_path(self._root, self._root / rel),
-                              os.O_RDONLY | os.O_NONBLOCK)
+                own = open_file(self._root, safe_path(self._root, self._root / rel),
+                                os.O_RDONLY, rel)
                 try:
-                    if not stat.S_ISREG(os.fstat(own).st_mode):
-                        raise HandleUncheckedError(f"{rel!r} is not a regular file")
                     return self.check(rel, own)
                 finally:
                     os.close(own)
@@ -1064,6 +1063,12 @@ class HandleStore:
             started = time.monotonic()
             try:
                 handle = self._from_record(record)
+                # sheath keeps them in these two, which scripts can't change. A script may have
+                # written the record of another in an older version's manifest, and could swap
+                # that file for a link after its digest is checked.
+                kept_in = safe_path(self.root, handle.path).relative_to(self.root).parts[0]
+                if kept_in not in ("handles", "inputs"):
+                    continue
                 self._handles[handle.id] = handle
                 self._advance_counter(handle.id)
             except ParquetWorkerUnavailableError as e:
