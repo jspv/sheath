@@ -8,6 +8,7 @@ import asyncio
 import base64
 import datetime
 import decimal
+import errno
 import gc
 import json
 import os
@@ -1527,7 +1528,7 @@ def test_a_workspace_that_cannot_be_searched_is_refused(workspace, monkeypatch, 
         closed.chmod(0o700)
 
 
-@pytest.mark.parametrize("then", ["same worker", "other worker", "other spelling", "moved"])
+@pytest.mark.parametrize("then", ["same worker", "other worker", "other spelling"])
 def test_a_script_cannot_hide_that_it_changed_a_package(tmp_path, workspace, stand_in, monkeypatch,
                                                         then):
     link = workspace / "x"
@@ -1540,8 +1541,6 @@ def test_a_script_cannot_hide_that_it_changed_a_package(tmp_path, workspace, sta
     elif then == "other spelling":
         (tmp_path / "spelling").symlink_to(workspace)
         w = ParquetWorker(tmp_path / "spelling")
-    elif then == "moved":
-        w = ParquetWorker(workspace.rename(tmp_path / "moved"))
     monkeypatch.setattr(parquet_worker.subprocess, "Popen", None)
     for _ in range(2):
         with pytest.raises(ParquetWorkerUnavailableError, match="can change the installed pandas;"):
@@ -1604,24 +1603,83 @@ def test_a_session_looks_for_links_before_its_scripts_run(tmp_path, workspace, m
     assert not (tmp_path / "ran").exists()
 
 
-def test_a_refusal_ends_with_the_folder(tmp_path, ok, stand_in, monkeypatch):
-    # The number that identifies a folder can be given to a new one after it is removed.
-    for n in range(30):
-        folder = tmp_path / f"w{n}"
-        folder.mkdir()
-        os.link(stand_in / "sub" / "part.py", folder / "x")
-        with pytest.raises(ParquetWorkerUnavailableError):
-            parquet_worker._checked_packages(folder)
-        (folder / "x").unlink()
-        folder.rmdir()
-        folder = tmp_path / f"v{n}"
-        folder.mkdir()
-        assert parquet_worker._checked_packages(folder)
-        folder.rmdir()
-    assert sys.platform == "darwin" or len(parquet_worker._refusals) <= 2
+def test_a_refusal_is_for_one_folder_in_one_place(tmp_path, ok, workspace, stand_in, monkeypatch):
+    os.link(stand_in / "sub" / "part.py", workspace / "x")
+    _refuses(workspace, "pandas", monkeypatch)
+    (workspace / "x").unlink()
+    monkeypatch.undo()
+    # The number that identifies a removed folder can be given to a new one, here the moved one.
+    folders = [workspace.rename(tmp_path / "moved"), workspace]
+    workspace.mkdir()
+    for folder in folders:
+        w = ParquetWorker(folder)
+        assert w.describe(ok)["n_rows"] == 2
+        w.close()
 
 
-def test_a_refusal_is_not_tried_again_and_close_ends_the_search(tmp_path, workspace, monkeypatch):
+def test_a_refused_workspace_never_stops_another(tmp_path, workspace, stand_in, monkeypatch):
+    os.link(stand_in / "sub" / "part.py", workspace / "x")
+    monkeypatch.setattr(sys, "platform", "linux")
+    before = os.listdir("/dev/fd")
+    ParquetWorker(workspace)
+    assert len(os.listdir("/dev/fd")) == len(before)
+
+    def stale(fd):
+        raise OSError(errno.ESTALE, "stale file handle")
+
+    monkeypatch.setattr(parquet_worker.os, "fstat", stale)
+    ParquetWorker(tmp_path)
+
+
+def _failing(monkeypatch, folder, number):
+    """Listing ``folder`` fails, for a reason that has nothing to do with it."""
+    scandir = os.scandir
+
+    def fails(path):
+        if os.path.samefile(path, folder):
+            raise OSError(number, os.strerror(number), str(path))
+        return scandir(path)
+
+    monkeypatch.setattr(parquet_worker.os, "scandir", fails)
+
+
+@pytest.mark.parametrize("number", [errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.EIO])
+def test_a_passing_error_is_not_held_against_a_workspace(ok, workspace, monkeypatch, number):
+    first = ParquetWorker(workspace)
+    with monkeypatch.context() as m:
+        _failing(m, workspace, number)
+        second = ParquetWorker(workspace)       # it passed before, so nothing can be hidden
+        with pytest.raises(ParquetWorkerUnavailableError, match="could not be searched"):
+            first.describe(ok)
+    for w in (first, second):
+        assert w.describe(ok)["n_rows"] == 2
+        w.close()
+
+
+def test_a_workspace_that_never_passed_stays_refused_for_that_store(ok, workspace, monkeypatch):
+    # A script may use a link and remove it before the next check. A new session checks again.
+    with monkeypatch.context() as m:
+        _failing(m, workspace, errno.EMFILE)
+        first = ParquetWorker(workspace)
+    second = ParquetWorker(workspace)
+    with pytest.raises(ParquetWorkerUnavailableError, match="could not be searched"):
+        first.describe(ok)
+    assert second.describe(ok)["n_rows"] == 2
+    second.close()
+
+
+def test_a_failed_listing_of_a_package_is_not_kept(workspace, stand_in, monkeypatch):
+    monkeypatch.setattr(parquet_worker.subprocess, "Popen", None)
+    with monkeypatch.context() as m:
+        _failing(m, stand_in / "sub", errno.EMFILE)
+        with pytest.raises(ParquetWorkerUnavailableError, match="packages could not be listed"):
+            ParquetWorker(workspace).describe(workspace / "p")
+    os.link(stand_in / "sub" / "part.py", workspace / "x")
+    _refuses(workspace, "pandas", monkeypatch)
+
+
+def test_a_refusal_is_not_tried_again_and_close_ends_the_search(tmp_path, ok, workspace,
+                                                                monkeypatch):
     (workspace / "folder" / "another").mkdir(parents=True)
     w, searches, scandir = ParquetWorker(workspace), [], os.scandir
     closer = threading.Thread(target=w.close)
@@ -1638,13 +1696,16 @@ def test_a_refusal_is_not_tried_again_and_close_ends_the_search(tmp_path, worksp
         with pytest.raises(ParquetReaderFailedError, match="closed meanwhile"):
             w.describe(tmp_path / "p")
     closer.join()
-    assert len(searches) == 1 and not parquet_worker._refusal(workspace)
+    assert len(searches) == 1
+    again = ParquetWorker(workspace)       # that was no refusal
+    assert again.describe(ok)["n_rows"] == 2
+    again.close()
 
     def refused(*args):
         searches.append(args)
         raise parquet_worker._changeable("pandas")
 
-    monkeypatch.setattr(parquet_worker, "_checked_packages", refused)
+    monkeypatch.setattr(w, "_packages", refused)
     del searches[:]
     with pytest.raises(ParquetWorkerUnavailableError, match="installed pandas"):
         w.describe(tmp_path / "p")
@@ -1684,8 +1745,8 @@ def test_a_workspace_on_another_device_is_not_searched(workspace, stand_in, monk
 
 
 def test_a_workspace_that_is_gone_does_not_stop_the_reader(ok, workspace):
-    workspace.rmdir()
     w = ParquetWorker(workspace)
+    workspace.rmdir()
     assert w.describe(ok)["n_rows"] == 2
     w.close()
 

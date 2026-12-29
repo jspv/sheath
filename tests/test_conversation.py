@@ -1,4 +1,5 @@
 import asyncio
+import threading
 
 import pytest
 from agent_framework import (AgentMiddleware, AgentResponse, ChatMiddleware, ChatResponse,
@@ -713,3 +714,62 @@ def test_a_failing_check_reports_no_limit(tmp_path):
 
     [result] = _ask(tmp_path, [_count(1), text("partial")], limit=1, prepare=prepare)
     assert result.error is None and result.final_text == "partial"
+
+
+@pytest.fixture
+def slow_open(monkeypatch):
+    """Opening a workspace takes until ``go`` is set, as when it holds very many files."""
+    from sheath.session import Session
+
+    create, sessions = Session.create, []
+    started, go = threading.Event(), threading.Event()
+
+    def slow(*args, **kwargs):
+        started.set()
+        go.wait(2)
+        sessions.append(create(*args, **kwargs))
+        return sessions[-1]
+
+    monkeypatch.setattr(Session, "create", slow)
+    return started, go, sessions
+
+
+def _open(tmp_path):
+    return Conversation.acreate(id="c", config=SheathConfig(root_dir=tmp_path / "r", cleanup=True),
+                                client=StubChatClient([text("ok")]), bundles=("files",))
+
+
+def test_opening_a_workspace_does_not_block_the_event_loop(tmp_path, slow_open):
+    started, go, _ = slow_open
+
+    async def run():
+        opening = asyncio.create_task(_open(tmp_path))
+        while not started.is_set():
+            await asyncio.sleep(0.001)
+        ran_meanwhile = not opening.done()
+        go.set()
+        await (await opening).aclose()
+        return ran_meanwhile
+
+    assert asyncio.run(run())
+
+
+def test_a_cancelled_open_leaves_no_workspace_behind(tmp_path, slow_open):
+    # The thread that opens it can't be stopped, so the cancelled call waits for it. Otherwise the
+    # same id could be opened again while the first is still being set up.
+    started, go, sessions = slow_open
+
+    async def run():
+        opening = asyncio.create_task(_open(tmp_path))
+        while not started.is_set():
+            await asyncio.sleep(0.001)
+        opening.cancel()
+        await asyncio.sleep(0.05)
+        waited = not opening.done()
+        go.set()
+        with pytest.raises(asyncio.CancelledError):
+            await opening
+        return waited
+
+    assert asyncio.run(run())
+    assert len(sessions) == 1 and not (tmp_path / "r").exists()

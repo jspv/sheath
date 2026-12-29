@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import errno
 import functools
 import importlib.util
 import json
@@ -38,7 +39,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -406,11 +407,12 @@ class ParquetWorkerUnavailableError(ParquetReaderFailedError):
 
 
 class _WorkspaceRefusedError(ParquetWorkerUnavailableError):
-    """Scripts can, or may be able to, change what the process runs. ``detail`` is for the log."""
+    """Scripts can, or may be able to, change what the process runs. ``detail`` is for the log.
+    ``lasting``: the workspace is to blame, and stays refused."""
 
-    def __init__(self, reason: str, detail: str = "") -> None:
+    def __init__(self, reason: str, detail: str = "", lasting: bool = True) -> None:
         super().__init__(f"the Parquet reader could not start: {reason}")
-        self.reason, self.detail = reason, detail
+        self.given = (reason, detail, lasting)
 
 
 _CLOSED = "the store was closed meanwhile"
@@ -437,57 +439,20 @@ def load_packages() -> None:
         import pytz  # noqa: F401  (pyarrow uses it if it is there)
 
 
-class _Refusal(NamedTuple):
-    reason: str
-    detail: str
-    held: int | None
+# A script may have changed a package and then deleted the hard link it did that through, so a refusal
+# holds while this process lives. A workspace is known by its real path, device and inode, so that no
+# new folder is taken for it. (If the host opens it under another letter case, it is checked anew.)
+_refused: dict[tuple, tuple[str, str, bool]] = {}
+_passed: set[tuple] = set()
+# Errors that a script can cause by what it does to its folders. Others say nothing of them.
+_CAUSED = (errno.EACCES, errno.EPERM, errno.ENAMETOOLONG)
 
 
-# The workspaces refused so far, by the folder's identity. A script may have changed a package and
-# then deleted the hard link it did that through, so a refusal holds while this process lives.
-_refusals: dict[tuple[int, int], _Refusal] = {}
-_refusals_lock = threading.Lock()
-
-
-def _refusal(workspace: Path) -> _Refusal | None:
-    with _refusals_lock:
-        for key, known in list(_refusals.items()):
-            if known.held is not None and not os.fstat(known.held).st_nlink:   # it was removed
-                os.close(known.held)
-                del _refusals[key]
-        try:
-            st = os.stat(workspace)
-        except OSError:
-            return None
-        return _refusals.get((st.st_dev, st.st_ino))
-
-
-def _remember(workspace: Path, refused: _WorkspaceRefusedError) -> None:
-    held = None
-    with contextlib.suppress(OSError), _refusals_lock:
-        st = os.stat(workspace)
-        if (st.st_dev, st.st_ino) in _refusals:
-            return
-        if sys.platform != "darwin":
-            # Kept open so that no new folder is given the same number once this one is removed.
-            # macOS's filesystem never uses a number again.
-            with contextlib.suppress(OSError):
-                held = os.open(workspace, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY)
-        _refusals[st.st_dev, st.st_ino] = _Refusal(refused.reason, refused.detail, held)
-
-
-def _checked_packages(workspace: Path | None,
-                      stopped: Callable[[], bool] = lambda: False) -> list[str]:
-    """``_package_files()``, which also raises for a workspace it has refused before."""
-    if workspace is None:
-        return _package_files(None)
-    if known := _refusal(workspace):
-        raise _WorkspaceRefusedError(known.reason, known.detail)
+def _status(path: Path) -> os.stat_result | None:
     try:
-        return _package_files(workspace, stopped)
-    except _WorkspaceRefusedError as e:
-        _remember(workspace, e)
-        raise
+        return os.stat(path)
+    except OSError:
+        return None
 
 
 def _package_files(workspace: Path | None,
@@ -534,7 +499,7 @@ def _changeable(name: str) -> _WorkspaceRefusedError:
 
 def _leads_through(path: Path, workspace: Path) -> bool:
     """Whether ``path``, or a link on the way to it, is in ``workspace``."""
-    return any(_same(folder, workspace) for folder in _folders_on_the_way(path))
+    return _among(_folders_on_the_way(path), workspace)
 
 
 def _folders_on_the_way(file: Path) -> Iterator[Path]:
@@ -566,18 +531,17 @@ def _refuse_links(workspace: Path, places: list[tuple[str, Path]],
                   stopped: Callable[[], bool]) -> None:
     """Raise if a file in ``workspace`` is one of those in ``places``, under whatever name, or if a
     folder of theirs is a link that leads there."""
-    known = _files_in(tuple((name, place, _version(place)) for name, place in places))
+    known = _files_in(tuple((name, place, st and (st.st_dev, st.st_ino, st.st_mtime_ns))
+                            for name, place in places for st in [_status(place)]))
     for name, link in known.links:
         target = Path(os.path.realpath(link))
         if (_leads_through(link, workspace) or _within(target, workspace)
                 or _within(workspace, target)):
             raise _changeable(name)
-    try:
-        # Hard links don't lead to other devices. (One mounted inside the workspace is searched
-        # with it, but is not a reason to search.)
-        if os.stat(workspace).st_dev not in known.devices:
-            return
-    except OSError:      # it is gone
+    # Hard links don't lead to other devices. (One mounted inside the workspace is searched with it,
+    # but is not a reason to search.)
+    there = _status(workspace)
+    if there and there.st_dev not in known.devices:
         return
     deadline = time.monotonic() + MAX_SEARCH_SECONDS
     waiting = [os.fspath(workspace)]
@@ -599,10 +563,10 @@ def _refuse_links(workspace: Path, places: list[tuple[str, Path]],
                             raise _changeable(name)
         except (FileNotFoundError, NotADirectoryError):
             continue
-        except OSError as e:      # a script may have closed it, to hide a link
+        except OSError as e:
             raise _WorkspaceRefusedError(
                 "a folder in the workspace could not be searched",
-                f" ({ascii(folder[:1000])}: {type(e).__name__})") from None
+                f" ({ascii(folder[:1000])}: {e.strerror})", e.errno in _CAUSED) from None
 
 
 class _Files(NamedTuple):
@@ -611,59 +575,48 @@ class _Files(NamedTuple):
     links: list[tuple[str, Path]]       # subfolders that are links; what they hold is not in ids
 
 
-def _version(place: Path) -> tuple[int, int, int] | None:
-    """Changes when a package is installed again, which makes its folder anew."""
-    try:
-        st = os.stat(place)
-    except OSError:
-        return None
-    return st.st_dev, st.st_ino, st.st_mtime_ns
-
-
 @functools.lru_cache(maxsize=4)
 def _files_in(places: tuple[tuple[str, Path, Any], ...]) -> _Files:
-    """The files that ``places`` (a name, a file or folder, and its version) hold. Kept, as it takes
-    a while; a file with one name now can get another later. A file replaced on its own, deep in a
-    package, is not noticed."""
+    """The files that ``places`` (a name, a file or folder, and what changes when it is installed
+    again) hold. Kept, as it takes a while; a file with one name now can get another later. A file
+    replaced on its own, deep in a package, is not noticed."""
     out = _Files({}, set(), [])
+
+    def failed(e: OSError) -> None:
+        raise _WorkspaceRefusedError("the installed packages could not be listed",
+                                     f" ({e.filename!r}: {e.strerror})", False) from None
+
     for name, place, _ in places:
         files = [place]
         if os.path.isdir(place):
             files = []
-            for folder, folders, found in os.walk(place):
+            for folder, folders, found in os.walk(place, onerror=failed):
                 files += [Path(folder, file) for file in found]
                 out.links.extend((name, Path(folder, sub)) for sub in folders
                                  if os.path.islink(os.path.join(folder, sub)))
         for file in files:
-            with contextlib.suppress(OSError):
+            try:
                 st = os.stat(file)       # of the file itself, where an installer left a link
                 if stat.S_ISREG(st.st_mode):
                     out.ids[st.st_dev, st.st_ino] = name
                     # The folder's too: an overlay filesystem gives its files other devices.
                     out.devices.update((st.st_dev, os.stat(file.parent).st_dev))
+            except FileNotFoundError:    # no such folder, or a link to nothing
+                continue
+            except OSError as e:
+                failed(e)
     return out
-
-
-def _same(path: Path, other: Path) -> bool:
-    try:
-        return os.path.samefile(path, other)
-    except OSError:
-        return False
 
 
 def _within(path: Path, folder: Path) -> bool:
     """Whether ``path`` is ``folder`` or in it, whatever the spelling or letter case."""
-    try:
-        there = os.stat(folder)
-    except OSError:
-        return False
-    for part in (path, *path.parents):
-        try:
-            if os.path.samestat(os.stat(part), there):
-                return True
-        except OSError:
-            continue
-    return False
+    return _among((path, *path.parents), folder)
+
+
+def _among(paths: Iterable[Path], folder: Path) -> bool:
+    there = _status(folder)
+    return there is not None and any(st is not None and os.path.samestat(st, there)
+                                     for st in map(_status, paths))
 
 
 def _reap(running: list[subprocess.Popen], owner: int) -> None:
@@ -705,8 +658,16 @@ class ParquetWorker:
         self._idle: threading.Timer | None = None
         self._closes = 0
         weakref.finalize(self, _reap, self._running, self._owner)
-        with contextlib.suppress(_WorkspaceRefusedError):    # remembered
-            _checked_packages(workspace)
+        there = _status(workspace) if workspace is not None else None
+        self._root = there and (os.path.realpath(workspace), there.st_dev, there.st_ino)
+        self._refused: tuple[str, str, bool] | None = None
+        try:
+            self._packages(lambda: False)
+        except _WorkspaceRefusedError as e:
+            # Whatever the reason: a script may use a link and remove it before the next check. Not
+            # if there was none to begin with.
+            if self._root not in _passed:
+                self._refused = e.given
 
     def describe(self, path: Path) -> dict[str, Any]:
         """As ``describe()`` above. The reply is checked as strictly as sandbox metadata."""
@@ -840,8 +801,7 @@ class ParquetWorker:
         problem = None
         for _ in range(2):
             try:
-                proc = self._start(_checked_packages(self._workspace,
-                                                     lambda: closes != self._closes))
+                proc = self._start(self._packages(lambda: closes != self._closes))
             except ParquetWorkerUnavailableError as e:
                 problem, proc = e, None
             if closes != self._closes:   # close() may have looked for the process too early
@@ -852,12 +812,28 @@ class ParquetWorker:
                 break
         if not self._warned:
             self._warned = True
-            detail, then = "", ""
-            if isinstance(problem, _WorkspaceRefusedError):
-                detail, then = problem.detail, " and this program started again"
+            _, detail, lasting = getattr(problem, "given", ("", "", False))
             _log.warning("%s%s. Until that is fixed%s, dataframes that scripts save are not kept "
-                         "and dataframe handles cannot be read", problem, detail, then)
+                         "and dataframe handles cannot be read", problem, detail,
+                         " and the program started again" if lasting else "")
         raise problem
+
+    def _packages(self, stopped: Callable[[], bool]) -> list[str]:
+        """``_package_files()``, which also raises for a workspace that stays refused."""
+        known = self._refused or _refused.get(self._root)
+        if known:
+            raise _WorkspaceRefusedError(*known)
+        try:
+            files = _package_files(self._workspace, stopped)
+        except _WorkspaceRefusedError as e:
+            if e.given[2] and self._root:
+                _refused[self._root] = e.given
+            raise
+        if self._root:
+            if len(_passed) >= 10_000:
+                _passed.clear()      # safe: a passing error then counts for more, that is all
+            _passed.add(self._root)
+        return files
 
     def _start(self, packages: list[str]) -> subprocess.Popen:
         try:
