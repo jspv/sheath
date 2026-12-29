@@ -215,8 +215,8 @@ def _search_rg(rg: str, root: Path, base: Path, pattern: str, glob: str | None,
                ignore_case: bool, max_matches: int, output: str = "hits") -> list[dict]:
     # ripgrep does not follow symlinks and skips non-regular files when walking a directory.
     # --hidden and --no-ignore: see what list_files lists, not what a .gitignore in a checked-
-    # out project would hide.
-    cmd = [rg, "--json", "--no-heading", "--hidden", "--no-ignore",
+    # out project would hide. --no-config: the host's own settings file could say --follow.
+    cmd = [rg, "--no-config", "--json", "--no-heading", "--hidden", "--no-ignore",
            "--max-filesize", str(_MAX_SEARCH_FILE_BYTES)]
     if ignore_case:
         cmd.append("-i")

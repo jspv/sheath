@@ -801,3 +801,22 @@ def test_globs_of_the_scan(tmp_path, monkeypatch, glob, found):
     for rel in ("c.txt", "a/c.txt", "a/b/c.txt"):
         write_file(sess, rel, "needle\n")
     assert [h["file"] for h in search(sess, "needle", glob=glob)] == found
+
+
+@pytest.mark.skipif(__import__("shutil").which("rg") is None, reason="ripgrep not on PATH")
+def test_ripgrep_ignores_the_hosts_own_settings(tmp_path, monkeypatch):
+    sess = _session(tmp_path)
+    write_file(sess, "a.txt", "needle\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "f.txt").write_text("needle secret\n")
+    (sess.root / "link").symlink_to(outside)
+    settings = tmp_path / "ripgreprc"
+    settings.write_text("--follow\n")
+    monkeypatch.setenv("RIPGREP_CONFIG_PATH", str(settings))
+    for name in (".ignore", ".rgignore", ".gitignore"):   # above the root
+        (tmp_path / name).write_text("*.txt\n")
+    (tmp_path / "git").mkdir()
+    (tmp_path / "git/ignore").write_text("*.txt\n")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    assert [h["file"] for h in search(sess, "needle")] == ["a.txt"]
