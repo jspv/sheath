@@ -440,8 +440,9 @@ def load_packages() -> None:
 
 
 # A script may have changed a package and then deleted the hard link it did that through, so a refusal
-# holds while this process lives. A workspace is known by its real path, device and inode, so that no
-# new folder is taken for it. (If the host opens it under another letter case, it is checked anew.)
+# holds while this process lives. A workspace is known by its real path, device and inode, so a new
+# folder is taken for it only at the same path and if the system gives it the same inode; it then
+# stays refused too. (If the host opens it under another letter case, it is checked anew.)
 _refused: dict[tuple, tuple[str, str, bool]] = {}
 _passed: set[tuple] = set()
 # Errors that a script can cause by what it does to its folders. Others say nothing of them.

@@ -9,7 +9,6 @@ is False. Async-first: a persistent agent + MCP connections require one stable e
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from contextlib import aclosing
 import logging
 import time
@@ -92,19 +91,6 @@ def _is_empty_answer(response: Any) -> bool:
         return getattr(response, "value", None) is None
     except Exception:  # noqa: BLE001 - no text to parse a structured value from
         return True
-
-
-async def _open_session(config: SheathConfig, **kwargs: Any) -> Session:
-    """``Session.create`` in a thread, as it can take seconds: it looks through the workspace and
-    asks the container runtime. A thread can't be stopped, so if this is cancelled it waits, closes
-    the session and only then ends: the same root is never opened twice at once."""
-    opening = asyncio.create_task(asyncio.to_thread(Session.create, config, **kwargs))
-    try:
-        return await asyncio.shield(opening)
-    except asyncio.CancelledError:
-        with contextlib.suppress(Exception):
-            await (await opening).aclose()
-        raise
 
 
 class _ToolChoices(ChatMiddleware):
@@ -216,8 +202,8 @@ class Conversation:
         if subagent_middleware is not None:
             extra["subagent_middleware"] = subagent_middleware
         session = (_session if _session is not None
-                   else await _open_session(config, on_publish=on_publish, bundles=bundles,
-                                            secrets=secrets, transcript_redact=transcript_redact))
+                   else Session.create(config, on_publish=on_publish, bundles=bundles,
+                                       secrets=secrets, transcript_redact=transcript_redact))
         await session.__aenter__()
         try:
             agent = await session.create_agent(client, agent_instructions=agent_instructions,

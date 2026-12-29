@@ -1,5 +1,5 @@
 import asyncio
-import threading
+import time
 
 import pytest
 from agent_framework import (AgentMiddleware, AgentResponse, ChatMiddleware, ChatResponse,
@@ -716,60 +716,33 @@ def test_a_failing_check_reports_no_limit(tmp_path):
     assert result.error is None and result.final_text == "partial"
 
 
-@pytest.fixture
-def slow_open(monkeypatch):
-    """Opening a workspace takes until ``go`` is set, as when it holds very many files."""
+def test_a_client_that_leaves_while_a_conversation_opens_leaves_nothing_behind(tmp_path,
+                                                                               monkeypatch):
+    from sheath import Sheath
     from sheath.session import Session
 
-    create, sessions = Session.create, []
-    started, go = threading.Event(), threading.Event()
+    create, opening = Session.create, []
 
-    def slow(*args, **kwargs):
-        started.set()
-        go.wait(2)
-        sessions.append(create(*args, **kwargs))
-        return sessions[-1]
+    def left(*args, **kwargs):
+        # A web framework cancels more than once when its client disconnects.
+        for task in opening:
+            for _ in range(2):
+                task.get_loop().call_soon_threadsafe(task.cancel)
+                time.sleep(0.05)
+        return create(*args, **kwargs)
 
-    monkeypatch.setattr(Session, "create", slow)
-    return started, go, sessions
-
-
-def _open(tmp_path):
-    return Conversation.acreate(id="c", config=SheathConfig(root_dir=tmp_path / "r", cleanup=True),
-                                client=StubChatClient([text("ok")]), bundles=("files",))
-
-
-def test_opening_a_workspace_does_not_block_the_event_loop(tmp_path, slow_open):
-    started, go, _ = slow_open
+    monkeypatch.setattr(Session, "create", left)
+    sheath = Sheath(client=StubChatClient([text("ok")]), bundles=("files",),
+                    config=SheathConfig(root_dir=tmp_path))
 
     async def run():
-        opening = asyncio.create_task(_open(tmp_path))
-        while not started.is_set():
-            await asyncio.sleep(0.001)
-        ran_meanwhile = not opening.done()
-        go.set()
-        await (await opening).aclose()
-        return ran_meanwhile
+        for thread in ("gone", "back"):
+            opening[:] = [asyncio.create_task(sheath.aopen(thread))]
+            await asyncio.wait(opening)
+        opening.clear()
+        answer = (await (await sheath.aopen("back")).aask("hi")).final_text
+        await sheath._sessions().aclose()
+        return answer
 
-    assert asyncio.run(run())
-
-
-def test_a_cancelled_open_leaves_no_workspace_behind(tmp_path, slow_open):
-    # The thread that opens it can't be stopped, so the cancelled call waits for it. Otherwise the
-    # same id could be opened again while the first is still being set up.
-    started, go, sessions = slow_open
-
-    async def run():
-        opening = asyncio.create_task(_open(tmp_path))
-        while not started.is_set():
-            await asyncio.sleep(0.001)
-        opening.cancel()
-        await asyncio.sleep(0.05)
-        waited = not opening.done()
-        go.set()
-        with pytest.raises(asyncio.CancelledError):
-            await opening
-        return waited
-
-    assert asyncio.run(run())
-    assert len(sessions) == 1 and not (tmp_path / "r").exists()
+    assert asyncio.run(run()) == "ok"
+    assert list((tmp_path / ".sheath" / "sessions").iterdir()) == []
