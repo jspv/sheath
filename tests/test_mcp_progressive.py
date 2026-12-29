@@ -72,9 +72,10 @@ def test_progressive_disclosure_without_the_seam_fails_closed():
     from sheath.session import _every_mcp_function
 
     class _NoSeam:   # a future MAF that renamed _filtered_functions
+        name = "web"
         use_progressive_disclosure = True
 
-    with pytest.raises(RuntimeError, match="spill parser"):
+    with pytest.raises(RuntimeError, match="MCP server 'web' .*spill parser"):
         _every_mcp_function(_NoSeam(), [])
 
 

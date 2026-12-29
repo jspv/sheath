@@ -926,7 +926,7 @@ class Session:
         try:
             await tool.connect()
         except Exception as e:  # noqa: BLE001 - add context naming the server, then re-raise
-            raise RuntimeError(f"failed to connect MCP server {tool!r}: {e}") from e
+            raise RuntimeError(f"failed to connect MCP server {server!r}: {e}") from e
         # Register before the parser loop so aclose() still closes this server if the loop raises.
         self._mcp_connected.append(tool)
         functions = list(tool.functions)
@@ -1012,7 +1012,7 @@ def _every_mcp_function(tool: Any, visible: list) -> list:
     filtered = getattr(tool, "_filtered_functions", None)
     if filtered is None:
         raise RuntimeError(
-            f"MCP server {tool!r} uses progressive disclosure, but this agent-framework version has "
+            f"MCP server {getattr(tool, 'name', None) or tool!r} uses progressive disclosure, but this agent-framework version has "
             "no _filtered_functions(); deferred tools could not be given the spill parser")
     seen = {id(ft) for ft in visible}
     return visible + [ft for ft in filtered() if id(ft) not in seen]

@@ -73,6 +73,7 @@ def test_mcp_closed_even_on_error(tmp_path):
 
 class _BadMCPTool:
     """An MCP server that fails to connect."""
+    name = "crm"
     functions: list = []
 
     def __init__(self):
@@ -91,7 +92,7 @@ def test_mcp_connect_failure_names_server_and_closes_prior(tmp_path):
     bad = _BadMCPTool()
 
     async def run():
-        with pytest.raises(RuntimeError, match="failed to connect MCP server"):
+        with pytest.raises(RuntimeError, match="failed to connect MCP server 'crm': server unreachable"):
             async with Session.create(cfg) as sess:
                 # good connects first (registered), then bad fails -> error propagates
                 await sess.create_agent(
