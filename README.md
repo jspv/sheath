@@ -940,6 +940,12 @@ With every extra installed, a few tests still skip: the three `search` tests tha
 
 CI (`.github/workflows/tests.yml`) runs lint and the suite, split into four parallel parts, on every push and pull request, and publishing requires it. The container-tier tests run there when a runtime is usable (ubuntu-latest has one) and build the sandbox image; they skip only when none is.
 
+**The newest packages.** `uv.lock` pins what the suite runs with, but a new install gets the newest versions that `pyproject.toml` allows. This runs the suite with those, in a temporary environment; it needs the network to install them, and takes `SHEATH_TEST_PART` and pytest arguments:
+
+```bash
+bash scripts/test-newest.sh
+```
+
 **The official MCP test server.** `tests/test_mcp_everything.py` runs sheath against `@modelcontextprotocol/server-everything`, over stdio and streamable HTTP, with a scripted model. It needs Node 24 or later; without the server installed the tests skip, and `SHEATH_REQUIRE_INTEGRATION=1` makes them fail instead:
 
 ```bash

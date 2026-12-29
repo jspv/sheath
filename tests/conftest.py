@@ -9,6 +9,8 @@ tests do), and a test asserting denial can use a literal IP, which skips resolut
 entirely.
 """
 
+import importlib
+import importlib.util
 import os
 import re
 import zlib
@@ -113,33 +115,36 @@ _LOOPBACK = {"127.0.0.1", "localhost", "::1", "[::1]"}
 
 @pytest.fixture(autouse=True)
 def _no_real_http(monkeypatch):
-    """Fail any HTTP request httpx would send over the network (the OpenAI client included).
+    """Fail any HTTP request that httpx or httpx2 would send over the network (the OpenAI client,
+    which uses one of them, included).
 
-    Tests answer requests with an ``httpx.MockTransport`` or a stub (``profile_helpers.
-    stub_http``); a request that reaches httpx's real transports means a code path built a
-    client nobody stubbed -- once, the default OpenAI client, sent with OPENAI_API_KEY.
-    Loopback stays allowed for local test servers; the opt-in live tests are exempt.
+    Tests answer requests with a ``MockTransport`` or a stub (``profile_helpers.stub_http``);
+    a request that reaches the real transports means a code path built a client nobody
+    stubbed -- once, the default OpenAI client, sent with OPENAI_API_KEY. Loopback stays
+    allowed for local test servers; the opt-in live tests are exempt.
     """
-    import os
-
-    import httpx
-
     if any(os.environ.get(flag) == "1" for flag in _LIVE_FLAGS):
         return
-    real_async = httpx.AsyncHTTPTransport.handle_async_request
-    real_sync = httpx.HTTPTransport.handle_request
 
-    def _check(request):
+    def check(request):
         if request.url.host not in _LOOPBACK:
             raise AssertionError(f"test sent a real HTTP request to {request.url.host}")
 
-    async def handle_async(self, request):
-        _check(request)
-        return await real_async(self, request)
+    def guard(library):
+        real_async = library.AsyncHTTPTransport.handle_async_request
+        real_sync = library.HTTPTransport.handle_request
 
-    def handle_sync(self, request):
-        _check(request)
-        return real_sync(self, request)
+        async def handle_async(self, request):
+            check(request)
+            return await real_async(self, request)
 
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle_async)
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle_sync)
+        def handle_sync(self, request):
+            check(request)
+            return real_sync(self, request)
+
+        monkeypatch.setattr(library.AsyncHTTPTransport, "handle_async_request", handle_async)
+        monkeypatch.setattr(library.HTTPTransport, "handle_request", handle_sync)
+
+    for name in ("httpx", "httpx2"):
+        if importlib.util.find_spec(name) is not None:
+            guard(importlib.import_module(name))
