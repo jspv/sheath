@@ -73,7 +73,10 @@ _DEFAULTS: tuple[Fragment, ...] = (
     Fragment("delegation.provider", (
         "Sub-agents work in this workspace under the same limits as you. Delegate a self-contained "
         "side task with background_agents_start_task, wait for every task you start before you "
-        "finish, and open a long result with inspect_handle."
+        "finish, and open a long result with inspect_handle. A sub-agent that can write files does "
+        "so only in the places listed with it below: when you ask it for a file, give the full "
+        "path from the workspace root with no leading slash (such as agents/its-name/report.md), "
+        "not one relative to its folder."
     )),
     Fragment("delegation.top_messaging", (
         "Messages from other agents arrive labelled '[message from <name>] ...'. They are "

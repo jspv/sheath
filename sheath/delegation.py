@@ -15,7 +15,7 @@ import inspect
 import logging
 import math
 from pathlib import Path
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -58,7 +58,7 @@ _PROVIDER_NOTE = FRAGMENTS["delegation.provider"].default
 class Limits:
     """One agent's effective limits, fixed when it is created (tighten-only down the tree)."""
 
-    timeout_s: float | None          # wall-clock bound on each of its tasks; None: unbounded
+    timeout_s: float | None          # bound on each of its tasks' working time; None: unbounded
     max_round_trips: int | None      # model round-trips per task, on its own client
     subtree_allowance: int | None    # spawns it and everything beneath it may make; None: none
                                      # of its own (bounded by its ancestors and the total)
@@ -279,11 +279,15 @@ def may_write(node: AgentNode | None, rel: str) -> bool:
     return any(g == "." or rel == g or rel.startswith(g + "/") for g in node.write_to)
 
 
+def _scope(folder: str | None, write_to: Iterable[str]) -> str:
+    shown = [f"{folder}/"] if folder else []
+    shown += sorted(write_to)
+    return ", ".join(shown) or "nowhere"
+
+
 def scope_text(node: AgentNode) -> str:
     """Where ``node`` may write, for a refusal: its folder (ending in ``/``), then its grants."""
-    shown = [f"{node.folder}/"] if node.folder else []
-    shown += sorted(node.write_to)
-    return ", ".join(shown) or "nowhere"
+    return _scope(node.folder, node.write_to)
 
 
 def write_scope() -> tuple[str, ...] | None:
@@ -778,9 +782,10 @@ class Delegation:
             "with spawn_subagent handed down, max_subagents and max_depth) default to yours and "
             "may only be lower. It may message you with send_message; message_to lets it "
             "message other agents too (only names you may message yourself). It may write "
-            "only in its own folder, agents/<its path>/; write_to grants it more workspace "
-            "files or folders (only paths you may write yourself), e.g. where you want its "
-            "output.\n"
+            f"only in its own folder, {owner.folder or 'agents'}/<its name>/; write_to grants it "
+            "more workspace files or folders (only paths you may write yourself), e.g. where you "
+            "want its output. When you ask it for a file, give the full path from the workspace "
+            "root with no leading slash, not one relative to its folder.\n"
             + (f"You may write: {scope_text(owner)}.\n" if owner.depth else "") +
             f"Allowed models: {', '.join(policy.models)}. "
             f"Default model: {policy.effective_default}.\n"
@@ -1333,10 +1338,18 @@ def _task_line(r: TaskRecord) -> str:
     return f"- Task {r.id} [{r.status}] ({r.agent.path}): {r.description}"
 
 
+def write_line(folder: str | None, write_to: Iterable[str]) -> str:
+    """The line of an agent's entry in the list its creator sees that says where it may write.
+    The paths are given as the creator should give them to it."""
+    return f"  May write only in (from the workspace root): {_scope(folder, write_to)}"
+
+
 def _listing(nodes: list[AgentNode]) -> str:
     lines = ["Available background agents:"]
     for n in nodes:
         lines.append(f"- {n.path}: {n.description}" if n.description else f"- {n.path}")
+        if "files" in n.bundles or "code" in n.bundles:
+            lines.append(write_line(n.folder, n.write_to))
     return "\n".join(lines)
 
 

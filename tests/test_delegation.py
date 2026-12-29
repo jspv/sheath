@@ -58,7 +58,9 @@ def test_declared_subagents_run_on_sheath_provider(tmp_path):
                if not asyncio.iscoroutinefunction(t.func))
     joined = "\n".join(ctx.instructions)
     assert "background_agents_start_task" in joined
-    assert "Available background agents:\n- a: does things\n- b: other" in joined
+    assert ("Available background agents:\n"
+            "- a: does things\n  May write only in (from the workspace root): agents/a/\n"
+            "- b: other\n  May write only in (from the workspace root): agents/b/") in joined
 
 
 def test_return_strings_match_maf(tmp_path):

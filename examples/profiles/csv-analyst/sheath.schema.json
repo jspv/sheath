@@ -190,7 +190,7 @@
         "subagent_task_timeout_s": {
           "type": "number",
           "default": 600.0,
-          "description": "Wall-clock bound, in seconds, on one sub-agent task once it has a slot."
+          "description": "Bound, in seconds, on one sub-agent task's working time, from when it gets a slot."
         },
         "max_emit_bytes": {
           "type": "integer",

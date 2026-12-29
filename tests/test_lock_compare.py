@@ -910,6 +910,22 @@ def test_a_role_description_edit_is_its_config_line_only(tmp_path):
     assert [x.where for x in report.drifts if x.kind != "version"] == ["role.r.description"]
 
 
+def test_a_grant_is_not_reported_as_unexplained_text(tmp_path):
+    """The top agent is told where each role may write: a new grant is explained by its own
+    lines, not text from nowhere."""
+    d = write_profile(tmp_path, BASE_TOML, {
+        "agents/r.toml": 'description = "Checks."\nwrite_to = ["a"]\n',
+        "agents/rr.toml": 'description = "Reads."\n'})
+    locked = _full_of(d)
+    _edit(d / "agents/r.toml", '["a"]', '["a", "out"]')
+    current = _full_of(d)
+    top = next(a for a in current.agents if a.path == "")
+    assert "agents/r/, a, out" in top.instructions
+    drifts = compare(locked, current).drifts
+    assert "role.r.write_to" in [x.where for x in drifts]
+    assert not [x.detail for x in drifts if "as sent" in x.detail]
+
+
 def _sent(agent_instructions: str | None, extra: str = "") -> AgentLock:
     text = CORE + "\n\n" + (agent_instructions or "") + extra
     return dataclasses.replace(_agent(instructions=text), agent_instructions=agent_instructions)

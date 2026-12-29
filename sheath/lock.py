@@ -840,8 +840,10 @@ class _Comparer:
 
     def remainder(self, agent: AgentLock, lock: Lock) -> str:
         """``agent``'s instructions as sent without what other lines account for: each of its
-        fragments' text, its own instructions and the list of roles (each one's description is
-        config), longest first, blank lines dropped."""
+        fragments' text, its own instructions and the list of roles (each one's description and
+        grants are config), longest first, blank lines dropped."""
+        from .delegation import write_line
+
         text = agent.instructions or ""
         parts = [t for t in agent.fragments.values() if t]
         if agent.agent_instructions:
@@ -849,6 +851,7 @@ class _Comparer:
         for role in self.role_names_of(lock):
             desc = lock.config.get(f"role.{role}.description")
             parts.append(f"- {role}: {desc}" if isinstance(desc, str) and desc else f"- {role}")
+        parts += [write_line(f"agents/{a.path}", a.write_to) for a in lock.agents if a.path]
         parts.append(_LISTING)
         for part in sorted(set(parts), key=len, reverse=True):
             text = text.replace(part, "")

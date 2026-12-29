@@ -55,8 +55,8 @@ _FIELD_DOCS: Mapping[str, str] = {
     "SheathConfig.tool_loop_max_consecutive_errors": "Tool errors in a row that end a turn; "
                                                      "omit for the client's own setting.",
     "SheathConfig.subagent_max_concurrent": "Sub-agent tasks that may run at once.",
-    "SheathConfig.subagent_task_timeout_s": "Wall-clock bound, in seconds, on one sub-agent "
-                                            "task once it has a slot.",
+    "SheathConfig.subagent_task_timeout_s": "Bound, in seconds, on one sub-agent task's "
+                                            "working time, from when it gets a slot.",
     "SheathConfig.max_emit_bytes": "Largest emit payload from the sandbox.",
     "SheathConfig.max_control_bytes": "Largest new-handles file read from the sandbox.",
     "SheathConfig.max_new_handles": "Most handle records adopted from one run.",

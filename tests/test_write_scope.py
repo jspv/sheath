@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from contextlib import contextmanager
 
 import pytest
 
-from sheath import SheathConfig, Session
+from sheath import Override, PromptOverrides, SheathConfig, Session
 from sheath.bundles import subagent_instructions
 from sheath.delegation import CURRENT_RUN, AgentNode, RunState
 from sheath.subagents import SubagentSpec
@@ -269,3 +270,86 @@ def test_run_python_refusal_reaches_the_model(tmp_path):
 
     asyncio.run(asyncio.wait_for(main(), 5))
     assert got["p1"] == "Error: run_python requires either code= or path="
+
+
+# --- what the creator is told ------------------------------------------------------------------
+
+def _entry(instructions, path):
+    """The lines of ``path``'s entry in the agent list of an agent's instructions."""
+    listing = instructions.split("Available background agents:\n")[1].split("\n\n")[0]
+    return re.split(r"^- ", listing.split(f"- {path}: ", 1)[1], flags=re.MULTILINE)[0].strip()
+
+
+def _top_told(tmp_path, subagents, **kw):
+    top = InstrRec([text("done")])
+
+    async def main():
+        async with Session.create(SheathConfig(root_dir=tmp_path / "r")) as s:
+            agent = await s.create_agent(top, bundles=("code", "files", "web"),
+                                         subagents=subagents, **kw)
+            await agent.run("go", session=agent.create_session())
+
+    asyncio.run(asyncio.wait_for(main(), 5))
+    return top.instructions_seen[0]
+
+
+def _role(*bundles, **kw):
+    return SubagentSpec(description="d", client=Rec([text("r")]), bundles=bundles or None, **kw)
+
+
+def test_top_agent_told_where_each_role_may_write(tmp_path):
+    told = _top_told(tmp_path, {"north": _role("files"), "south": _role("code"),
+                                "both": _role(write_to=("reports", "a.md"))})
+    assert "agents/north/" in _entry(told, "north")
+    assert "agents/south/" in _entry(told, "south")
+    both = _entry(told, "both")
+    assert "agents/both/" in both and "reports" in both and "a.md" in both
+    assert "reports" not in _entry(told, "north")
+    assert "full path from the workspace root" in told
+
+
+def test_role_that_cannot_write_gets_no_folder(tmp_path):
+    told = _top_told(tmp_path, {"web": _role("web"), "north": _role("files")})
+    assert _entry(told, "web") == "d"
+
+
+def test_top_agent_told_the_folders_when_the_note_is_overridden(tmp_path):
+    ov = PromptOverrides(fragments={"delegation.provider": Override(replace="")})
+    told = _top_told(tmp_path, {"north": _role("files")}, prompt_overrides=ov)
+    entry = _entry(told, "north")
+    assert "agents/north/" in entry and "workspace root" in entry
+
+
+def _writes(folder):
+    return [_write(f"{folder}/tool.md", 1),
+            tool_call("run_python",
+                      {"code": f"open({folder + '/code.md'!r}, 'w').write('c')"}, "py")]
+
+
+def _files(root):
+    return sorted(p.relative_to(root).as_posix() for p in (root / "agents").rglob("*.md"))
+
+
+def test_full_path_is_written_as_given(tmp_path):
+    """The path the top agent is told to give, through both ways a role can write."""
+    subs = {"role": SubagentSpec(description="d", client=Rec([*_writes("agents/role"),
+                                                              text("ok")]))}
+    script = [start("role", 1), wait([1], 1), results(1, 1), text("done")]
+    sess, _, _ = run_tree(tmp_path, script, Queue(), subagents=subs, bundles=("code", "files"))
+    assert _files(sess.root) == ["agents/role/code.md", "agents/role/tool.md"]
+
+
+def test_agent_below_the_top_told_where_its_subagents_may_write(tmp_path):
+    child = Rec([*_writes("agents/lead/child"), text("child-done")])
+    lead = InstrRec([spawn("child", 1, description="d", write_to=["agents/lead/shared"]),
+                     wait([2], 1), results(2, 1), text("lead-1"), text("lead-2")])
+    script = [spawn("lead", 1, tools=["spawn_subagent"]), wait([1], 1), results(1, 1),
+              start("lead", 2), wait([3], 2), results(3, 2), text("done")]
+    sess, _, _ = run_tree(tmp_path, script, Queue(lead, child), bundles=("code", "files"))
+    # Before it spawns: the spawn tool names the folder, as the task is given in that call.
+    assert "agents/lead/<its name>/" in lead.calls[0]["spawn_subagent"]
+    assert "full path from the workspace root" in lead.calls[0]["spawn_subagent"]
+    # Its next task lists the sub-agent it made.
+    entry = _entry(lead.instructions_seen[-1], "lead/child")
+    assert "agents/lead/child/" in entry and "agents/lead/shared" in entry
+    assert _files(sess.root) == ["agents/lead/child/code.md", "agents/lead/child/tool.md"]
