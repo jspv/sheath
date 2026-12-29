@@ -73,11 +73,13 @@ def approval_needed(response: Any) -> str | None:
     """What a run that stopped at tools with ``approval_mode="always_require"`` needs, or None:
     ``tool 'pay' needs approval``."""
     contents = [c for m in getattr(response, "messages", None) or [] for c in m.contents]
-    answered = {c.call_id for c in contents if str(c.type) == "function_result"}
-    names = list(dict.fromkeys(
-        c.function_call.name for c in contents
-        if str(c.type) == "function_approval_request" and c.function_call is not None
-        and c.function_call.call_id not in answered))
+    pending: list[tuple[str | None, str]] = []
+    for c in contents:   # in order: a provider may use the id of an answered call again
+        if str(c.type) == "function_approval_request" and c.function_call is not None:
+            pending.append((c.function_call.call_id, c.function_call.name))
+        elif str(c.type) == "function_result":
+            pending = [p for p in pending if p[0] != c.call_id]
+    names = list(dict.fromkeys(name for _, name in pending))
     if not names:
         return None
     if len(names) == 1:

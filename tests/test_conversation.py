@@ -697,6 +697,17 @@ def test_a_tool_that_needs_approval_ends_the_run_with_an_error(tmp_path, said):
     assert paid == []
 
 
+def test_an_earlier_result_with_the_same_id_does_not_hide_a_needed_approval(tmp_path):
+    """Some providers use a call id again within a run."""
+    @tool(approval_mode="always_require")
+    def pay() -> str:
+        """Pay."""
+        raise AssertionError("ran without approval")
+
+    [result] = _ask(tmp_path, [_count(0), tool_call("pay", {}, "c0")], tools=[pay, count])
+    assert result.error == NEEDS_APPROVAL.format("tool 'pay' needs approval")
+
+
 def test_a_run_a_host_ends_at_a_tool_is_not_an_empty_answer(tmp_path):
     [result] = _ask(tmp_path, [_count()], agent_kwargs={"middleware": [_StopAtTool()]})
     assert result.error is None

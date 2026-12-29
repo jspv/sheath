@@ -23,7 +23,6 @@ import re
 import stat
 import time
 import weakref
-from contextlib import suppress
 from pathlib import Path
 
 from . import workspace
@@ -167,10 +166,15 @@ class RootLock:
 
 def join(root: Path | str) -> None:
     """Leave a file in a root that was there already, so that the session that made it does not
-    take it for unused and remove it. Best effort: a root that can't be written has no such file."""
+    take it for unused and remove it. Best effort: a root that can't be written has no such file.
+    ``FileNotFoundError`` if the root was removed meanwhile."""
     lock = RootLock(root)
-    with suppress(OSError):
+    try:
         os.close(lock._open(_RUNS))
+    except FileNotFoundError:
+        raise
+    except OSError:
+        pass
 
 
 # --- containers that may be running ----------------------------------------------------------------

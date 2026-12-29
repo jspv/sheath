@@ -64,7 +64,7 @@ When upgrading:
   has a `Result.error` that names the tool. Before, it ended with an empty answer and no error. When
   a sub-agent calls such a tool, its task fails, and its parent is told why.
 - **Fix:** a tool output with a top-level `accepted` key no longer gets lost on the next turn. The
-  model sees it as `{"result": <output>}`.
+  model, and the client in later message snapshots, see it as `{"result": <output>}`.
 - **Behavior change:** a replayed tool result goes to the nearest call before it with its id, and
   is dropped if there is none. Before, it could go to a later call.
 - **Fix:** the CopilotKit example runs again: its MCP server did not start with MCP SDK 2.x.
@@ -86,7 +86,7 @@ When upgrading:
   `UV_LINK_MODE=copy` and `--reinstall`, and restart the program. A workspace so large that the
   search takes over 10 s is refused too, until the program ends.
 - **Fix:** two sessions that open the same new `root_dir` at the same time no longer fail, and
-  one that can't open does not remove a root that another session uses.
+  one that can't open no longer removes a root that another session has written to.
 
 ## 0.6.0 — 2026-12-28
 

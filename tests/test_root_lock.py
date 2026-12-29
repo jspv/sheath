@@ -4,6 +4,7 @@ another may run, since it could swap a mounted path for a link. Fake runtime onl
 import errno
 import fcntl
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -470,3 +471,10 @@ def test_a_container_is_checked_when_its_program_may_have_failed(root, runtime, 
                         lambda *a, **k: BoundedRun("", "", code, False))
     _box(root, kind).run_code("1")
     assert ("rm" in runtime.steps()) is checked and _records(root) == []
+
+
+def test_joining_a_root_that_was_removed_meanwhile_is_an_error(root):
+    """Otherwise the session opens, and fails at its first write."""
+    shutil.rmtree(root)
+    with pytest.raises(FileNotFoundError):
+        root_lock.join(root)
