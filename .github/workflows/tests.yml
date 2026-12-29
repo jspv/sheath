@@ -203,5 +203,7 @@ jobs:
           sudo rm -f "$(command -v podman)"
           uv run python scripts/require_runtime.py docker
 
+      # The two files hold every test that needs a container runtime. What -rs lists as skipped
+      # needs a paid model.
       - name: Test
-        run: uv run pytest -p no:warnings --durations=10 tests/test_container_live.py tests/test_subagents_live.py
+        run: uv run pytest -p no:warnings -rs --durations=10 tests/test_container_live.py tests/test_subagents_live.py

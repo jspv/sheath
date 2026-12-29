@@ -22,17 +22,24 @@ from sheath.testing import StubChatClient, tool_call
 from tests.test_container_live import _RUNTIME, _SKIP_REASON, croot  # noqa: F401
 from tests.test_subagents import echo_results, results, start, wait
 
-live = pytest.mark.skipif(
-    os.environ.get("SHEATH_LIVE") != "1",
-    reason="set SHEATH_LIVE=1 (and OPENAI_API_KEY in .env) to run the live sub-agent test",
-)
+
+
+def live(without_a_model):
+    """For a test of what a real model does. ``without_a_model``: where the setup is tested."""
+    return pytest.mark.skipif(
+        os.environ.get("SHEATH_LIVE") != "1",
+        reason="needs a paid model (SHEATH_LIVE=1 and OPENAI_API_KEY in .env); scripted: "
+               + without_a_model,
+    )
+
+
 needs_container = pytest.mark.skipif(
     _RUNTIME is None, reason=f"no usable container runtime: {_SKIP_REASON}")
 
 _FIXTURE = str(Path(__file__).parent / "fixtures" / "mcp_deferred_server.py")
 
 
-@live
+@live("test_subagents.py::test_two_subagents_write_files_and_report")
 def test_live_delegates_word_count_to_subagent(tmp_path):
     """A real parent writes a file and has the `counter` sub-agent report its word count."""
     events: list = []
@@ -280,28 +287,28 @@ def test_a_roles_mcp_result_reaches_the_top_agent_as_a_handle(croot):  # noqa: F
 
 # --- with the real model -----------------------------------------------------------------------
 
-@live
+@live("test_two_overlapping_roles_run_code_in_containers")
 @needs_container
 def test_live_two_roles_in_parallel(croot):  # noqa: F811
     _parallel_roles(croot)
 
 
-@live
+@live("test_subagents.py::test_every_subagent_tool_call_reports_activity")
 def test_live_role_whose_tool_raises(tmp_path):
     _tool_that_raises(tmp_path / "r")
 
 
-@live
+@live("test_subagents.py::test_task_timeout_fails_with_message")
 def test_live_role_past_its_time_limit(tmp_path):
     _time_limit(tmp_path / "r")
 
 
-@live
+@live("test_subagents.py::test_continue_task_goes_through_wrapper")
 def test_live_continued_task(tmp_path):
     _continued_task(tmp_path / "r")
 
 
-@live
+@live("test_a_roles_mcp_result_reaches_the_top_agent_as_a_handle")
 @needs_container
 def test_live_role_with_its_own_mcp_server(croot):  # noqa: F811
     _own_mcp_server(croot)
