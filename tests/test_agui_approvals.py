@@ -3,6 +3,7 @@ goes out in one turn and the user's reply arrives in the next."""
 
 import asyncio
 import json
+from collections import Counter
 
 import pytest
 
@@ -87,6 +88,22 @@ def exchange(h):
             if c.type in ("function_call", "function_result")]
 
 
+def unpaired(h):
+    """For each model request, the ids that are not one call followed by one result."""
+    bad = []
+    for request in h.client.requests:
+        calls = [c.call_id for m in request.messages for c in m.contents
+                 if c.type == "function_call"]
+        results = [c.call_id for m in request.messages for c in m.contents
+                   if c.type == "function_result"]
+        bad.append(sorted((Counter(calls) - Counter(results)) + (Counter(results) - Counter(calls))))
+    return [ids for ids in bad if ids]
+
+
+def cancel(interrupt):
+    return {"interruptId": interrupt["id"], "status": "cancelled"}
+
+
 def run(h, scenario):
     async def main():
         try:
@@ -147,11 +164,64 @@ def test_the_same_reply_twice_runs_the_tool_once(sheath, ran):
         first = await ask(h, ASK)
         [pending] = interrupts(first)
         for _ in range(2):
-            await ask(h, history(first), resume=[reply(pending, True)])
+            events = await ask(h, history(first), resume=[reply(pending, True)])
+            assert errors(events) == []
             assert ran == ["a"]
 
     run(h, scenario)
-    assert ran == ["a"]
+    assert len(h.client.requests) == 2          # the repeat is answered without the model
+    assert unpaired(h) == []
+
+
+def test_the_same_rejection_twice(sheath, ran):
+    h = sheath(tool_call("delete_it", {"name": "a"}), text("left alone"))
+
+    async def scenario():
+        first = await ask(h, ASK)
+        [pending] = interrupts(first)
+        for _ in range(2):
+            events = await ask(h, history(first), resume=[reply(pending, False)])
+            assert errors(events) == []
+
+    run(h, scenario)
+    assert ran == []
+    assert unpaired(h) == []
+
+
+@pytest.mark.parametrize("approved, expected", [(True, ["a", "ping"]), (False, ["ping"])])
+def test_a_cancelled_approval_beside_an_answered_one(sheath, ran, approved, expected):
+    h = sheath([tool_call("delete_it", {"name": "a"}, "c1"), tool_call("ping", {}, "p1"),
+                tool_call("delete_it", {"name": "b"}, "c2")], text("all done"))
+
+    async def scenario():
+        first = await ask(h, ASK)
+        one, two = interrupts(first)
+        return await ask(h, history(first), resume=[reply(one, approved), cancel(two)])
+
+    second = run(h, scenario)
+    assert errors(second) == []
+    assert ran == expected
+    assert unpaired(h) == []
+    [result] = [c.result for m in h.client.requests[-1].messages for c in m.contents
+                if c.type == "function_result" and c.call_id == "c2"]
+    assert "cancelled by user" in result
+
+
+def test_an_undecided_entry_with_nothing_pending(sheath, ran):
+    h = sheath(text("hello"))
+    held = [*ASK, {"id": "a1", "role": "assistant", "toolCalls": [
+        {"id": "c", "type": "function",
+         "function": {"name": "delete_it", "arguments": '{"name": "a"}'}}]},
+        {"id": "u2", "role": "user", "content": "go on"}]
+
+    async def scenario():
+        return await ask(h, held, resume=[{"interruptId": "c", "status": "resolved",
+                                           "payload": {}}])
+
+    run(h, scenario)
+    assert ran == []
+    assert len(h.client.requests) == 1
+    assert unpaired(h) == []
 
 
 def test_a_reply_on_another_thread_is_refused(sheath, ran):
@@ -243,18 +313,21 @@ def test_an_approval_sent_as_a_confirm_changes_result(sheath, ran):
 
 @pytest.mark.parametrize("approved", [True, False])
 def test_an_approval_sent_as_the_result_of_the_gated_call(sheath, ran, approved):
-    h = sheath(tool_call("delete_it", {"name": "a"}), text("all done"))
+    h = sheath([tool_call("delete_it", {"name": "a"}, "c1"), tool_call("ping", {}, "p1")],
+               text("all done"))
 
     async def scenario():
         first = await ask(h, ASK)
         [pending] = interrupts(first)
-        return await ask(h, [*history(first),
-                             tool_result(pending["toolCallId"], accepted=approved)])
+        return [await ask(h, [*history(first),
+                              tool_result(pending["toolCallId"], accepted=approved)])
+                for _ in range(2)]
 
-    second = run(h, scenario)
-    assert errors(second) == []
-    assert ran == (["a"] if approved else [])
+    second, again = run(h, scenario)
+    assert errors(second) == errors(again) == []
+    assert ran == (["a", "ping"] if approved else ["ping"])
     assert answer(second) == "all done"
+    assert unpaired(h) == []
 
 
 def test_a_pending_approval_is_answered_or_cancelled_before_the_next_message(sheath, ran):
@@ -265,8 +338,7 @@ def test_a_pending_approval_is_answered_or_cancelled_before_the_next_message(she
         [pending] = interrupts(first)
         more = [*history(first), {"id": "u2", "role": "user", "content": "never mind"}]
         assert errors(await ask(h, more)) == ["APPROVAL_RESUME_REQUIRED"]
-        cancel = {"interruptId": pending["id"], "status": "cancelled"}
-        await ask(h, history(first), resume=[cancel])
+        await ask(h, history(first), resume=[cancel(pending)])
         return await ask(h, more)
 
     last = run(h, scenario)
