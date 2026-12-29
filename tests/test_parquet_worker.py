@@ -1622,7 +1622,7 @@ def test_a_refusal_ends_with_the_folder(tmp_path, ok, stand_in, monkeypatch):
 
 
 def test_a_refusal_is_not_tried_again_and_close_ends_the_search(tmp_path, workspace, monkeypatch):
-    (workspace / "file").write_text("")
+    (workspace / "folder" / "another").mkdir(parents=True)
     w, searches, scandir = ParquetWorker(workspace), [], os.scandir
     closer = threading.Thread(target=w.close)
 
@@ -1644,7 +1644,7 @@ def test_a_refusal_is_not_tried_again_and_close_ends_the_search(tmp_path, worksp
         searches.append(args)
         raise parquet_worker._changeable("pandas")
 
-    monkeypatch.setattr(parquet_worker, "_package_files", refused)
+    monkeypatch.setattr(parquet_worker, "_checked_packages", refused)
     del searches[:]
     with pytest.raises(ParquetWorkerUnavailableError, match="installed pandas"):
         w.describe(tmp_path / "p")
