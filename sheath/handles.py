@@ -382,10 +382,15 @@ class HandleStore:
     _DESCRIBERS = {"dataframe": "_describe_dataframe", "json": "_describe_textual",
                    "text": "_describe_textual", "binary": "_describe_binary"}
 
-    def __init__(self, root: Path | str) -> None:
+    def __init__(self, root: Path | str, *, refuse_links: bool = False) -> None:
+        """With ``refuse_links``, ``UnsafeRootError`` if ``root`` holds a hard link to a file that
+        the host runs. Without, dataframes of scripts can't be read then."""
         parquet_worker.load_packages()  # before there is a folder that scripts can write to
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
+        # Opens every Parquet file this process did not write. Before anything is made in the root,
+        # as it may refuse it.
+        self._parquet = ParquetWorker(self.root, refuse_links=refuse_links)
         # Creates handles/ and .sheath/ as real directories, or refuses the root if either
         # exists as a link: every write below lands inside one of them.
         workspace.ensure_layout(self.root)
@@ -393,8 +398,6 @@ class HandleStore:
         self._state = workspace.state_dir(self.root)
         self._handles: dict[str, Handle] = {}
         self._counter = 0
-        # Opens every Parquet file this process did not write.
-        self._parquet = ParquetWorker(self.root)
         self._unread: dict[str, Any] = {}  # manifest records that could not be looked at yet
         # Tool calls in one turn run on worker threads in parallel; every mutation of the
         # id counter, the handle map and the manifest happens under this lock. Large results are

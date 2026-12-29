@@ -35,7 +35,8 @@ class WorkspaceTamperedError(RuntimeError):
 
 
 class UnsafeRootError(ValueError):
-    """The workspace would hold code that this Python program loads. The message says which."""
+    """The workspace holds code that this Python program loads, or a hard link to some. The message
+    says which."""
 
 
 class ControlFileError(ValueError):

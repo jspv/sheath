@@ -1599,7 +1599,7 @@ def test_a_session_looks_for_links_before_its_scripts_run(tmp_path, workspace, m
     if how == "reopened":
         Session.create(SheathConfig(root_dir=workspace)).store.close()
     os.link(package, workspace / "x")
-    config = SheathConfig(root_dir=workspace)
+    config = SheathConfig(root_dir=workspace, allow_importable_root=True)   # else it is refused
     if how == "conversation":
         from sheath.conversation import Conversation
         from sheath.testing import StubChatClient, text

@@ -208,7 +208,7 @@ class Session:
         # .sheath/runs/run-XXXX behind, one per attempt. A root that already existed (a pinned
         # root_dir, a resumed thread) is never touched: it is not ours to delete.
         try:
-            store = HandleStore(root)
+            store = HandleStore(root, refuse_links=not config.allow_importable_root)
             if pre_existing:
                 root_lock.join(root)
             limits = ControlPlaneLimits(max_emit_bytes=config.max_emit_bytes,

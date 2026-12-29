@@ -115,14 +115,20 @@ When upgrading:
   only a Python object's address).
 - **Fix:** interrupting a run, for example with Ctrl-C, removes its container. Before, the script
   could go on running in it.
-- **Behavior change (security):** the host no longer reads dataframes from a workspace through
-  which a script could change Python, sheath or the packages that read them. That now includes a
-  workspace that holds the Python program or a link on the way to it, or that shares files with
-  those packages through hard links. The session still works, but dataframes from its scripts are
-  not kept, and a log warning says why. The usual cause is a virtual environment that `uv` made
-  inside the workspace. Use another `root_dir`, or install that environment again with
-  `UV_LINK_MODE=copy` and `--reinstall`, and restart the program. A workspace so large that the
-  search takes over 10 s is refused too, until the program ends.
+- **Behavior change (security):** a workspace that holds a hard link to a file of Python, sheath or
+  a package that reads dataframes (pandas, pyarrow and what they need) is refused: a one-shot run, a
+  `Session` or a conversation raises `UnsafeRootError`. A script could change through it what the
+  host runs next. The link can come from a virtual environment inside the workspace: `uv` makes hard
+  links on Linux when the disk has no copy-on-write, but not by default on a Mac. Use another
+  `root_dir`, or install that environment again with `UV_LINK_MODE=copy` and `--reinstall`. To accept
+  the risk, set `SheathConfig(allow_importable_root=True)`, which now counts for conversations too:
+  the session opens, but dataframes from its scripts are not kept. Hard links to the standard library
+  or to other libraries of the host are not detected.
+- **Behavior change (security):** the host no longer reads dataframes from a workspace that holds the
+  Python program or a link on the way to it, to sheath or to the packages that read them. The session
+  opens, but dataframes from its scripts are not kept, and a log warning says why. Use another
+  `root_dir` and restart the program. The same goes, until the program ends, for a workspace so large
+  that the search for such links takes over 10 s.
 - **Fix:** two sessions that open the same new `root_dir` at the same time no longer fail, and
   one that can't open no longer removes a root that another session has written to.
 

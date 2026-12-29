@@ -135,9 +135,11 @@ class SheathConfig:
     max_input_tree_files: int = 50_000             # most files add_input_tree() will stage
     max_input_tree_bytes: int = 1024 * 1024 * 1024  # most bytes add_input_tree() will stage
     root_dir: Path | None = None  # None -> a fresh one-shot dir ./.sheath/runs/run-XXXXXXXX
-    # Accept a workspace that holds code this Python program loads (a folder it imports from, or
-    # its environment), where what the model writes could run outside the sandbox. By default
-    # that raises UnsafeRootError. Conversations have folders of their own, so it is not for them.
+    # Accept a workspace through which what the model writes could run outside the sandbox. By
+    # default these raise UnsafeRootError: a root_dir that holds code this Python program loads (a
+    # folder it imports from, or its environment), and any workspace, a conversation's too, with a
+    # hard link to a file of Python, sheath or a package that reads dataframes. With such a link,
+    # dataframes from scripts are not kept even if this is set.
     allow_importable_root: bool = False
     cleanup: bool = False  # delete the root on async-context exit, if the session made it
     idle_ttl_s: float | None = None  # continuous-session idle TTL (None = never expire)
