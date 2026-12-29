@@ -14,31 +14,29 @@ import errno
 import os
 import secrets
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
 # With O_DIRECTORY, a FIFO in a folder's place is refused instead of waited for.
-_FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_LISTED = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+# To pass through a folder, the right to search it is enough: O_PATH on Linux, O_SEARCH on macOS.
+_FOLDER = (getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0)) | _LISTED
+
+_MAX_LEVELS = 64          # of folders in a walk, each held open
+_MAX_PATH_BYTES = 1024    # of a path below the root in a walk: macOS's PATH_MAX, Linux has 4096
+
+
+class LinkedPathError(ValueError):
+    """A part of the path is a symbolic link."""
 
 
 @contextmanager
 def folder_at(root: Path, parts: tuple[str, ...], *, make: bool = False) -> Iterator[int]:
-    """A descriptor of the folder ``parts`` under ``root``. With ``make``, missing folders are
-    created. ``ValueError`` if a part is a link."""
-    top = os.open(root, _FOLDER)
-    try:
-        with _folder_below(top, root, parts, make=make) as fd:
-            yield fd
-    finally:
-        os.close(top)
-
-
-@contextmanager
-def _folder_below(top: int, path: Path, parts: tuple[str, ...], *,
-                  make: bool = False) -> Iterator[int]:
-    """``folder_at``, from the open folder ``top``. ``path`` names it in errors only."""
-    fd = os.dup(top)
+    """A descriptor of the folder ``parts`` under ``root``, to use as ``dir_fd``: it can't be
+    listed (see ``walk``). With ``make``, missing folders are created. ``LinkedPathError`` if a
+    part is a link."""
+    fd = os.open(root, _FOLDER)
     try:
         for depth, part in enumerate(parts, start=1):
             if part == ".." or "/" in part:   # either would leave the folder
@@ -46,10 +44,10 @@ def _folder_below(top: int, path: Path, parts: tuple[str, ...], *,
             try:
                 inner = _open_folder(part, fd, make)
             except OSError as e:
-                if e.errno == errno.ELOOP or (e.errno == errno.ENOTDIR and _is_link(part, fd)):
-                    raise ValueError(f"{'/'.join(parts[:depth])!r} changed, or is a symbolic "
-                                     "link; refusing to follow it") from e
-                e.filename = str(path.joinpath(*parts[:depth]))
+                if _met_link(e, part, fd):
+                    raise LinkedPathError(f"{'/'.join(parts[:depth])!r} changed, or is a "
+                                          "symbolic link; refusing to follow it") from e
+                e.filename = str(root.joinpath(*parts[:depth]))
                 if make and depth == len(parts) and e.errno == errno.ENOTDIR:   # as mkdir says it
                     raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST),
                                           e.filename) from e
@@ -72,7 +70,10 @@ def _open_folder(name: str, parent: int, make: bool) -> int:
     return os.open(name, _FOLDER, dir_fd=parent)
 
 
-def _is_link(name: str, parent: int) -> bool:
+def _met_link(error: OSError, name: str, parent: int) -> bool:
+    """Whether opening the folder ``name`` failed because it is a link."""
+    if error.errno != errno.ENOTDIR:   # what Linux says, also of a file
+        return error.errno == errno.ELOOP
     try:
         return stat.S_ISLNK(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode)
     except OSError:
@@ -145,39 +146,92 @@ def _create_temp(folder: int, target: Path, perms: int) -> tuple[int, str]:
     raise FileExistsError(errno.EEXIST, "no usable temporary name", str(target.parent))
 
 
-def walk_files(root: Path, base: Path) -> Iterator[Path]:
-    """The regular files below the folder ``base``, at any depth, in the order of their paths;
-    or ``base`` itself if it is one. Links are skipped, as is a folder that vanished or can't
-    be read; a missing ``base`` yields nothing. ``ValueError`` if ``base`` is or goes through a
-    link. A path may have changed since: open it with ``open_file``."""
+def walk(root: Path, parts: tuple[str, ...],
+         missed: Callable[[tuple[str, ...], Exception | None], None],
+         ) -> Iterator[tuple[tuple[str, ...], int, bool]]:
+    """All that is not a folder below the folder ``parts``, in the order of the paths: its path
+    from there, the open folder that holds it (until the next one is asked for) and whether it
+    is a regular file.
+
+    ``missed`` is told each path that was not looked into, ``()`` being the start, and why: the
+    error, ``LinkedPathError`` for a link, or ``None`` if it lies deeper than ``_MAX_LEVELS`` or
+    its path is longer than ``_MAX_PATH_BYTES``. A script may have made the tree, so each folder
+    is opened once, however deep, and no more than ``_MAX_LEVELS`` are open at a time.
+    """
+    levels: list[tuple[int, Iterator[tuple[str, bool, bool]]]] = []   # open, and what is left
+    below: tuple[str, ...] = ()
+    try:
+        try:
+            with folder_at(root, parts) as start:
+                levels.append(_list_folder(".", start))
+        except (OSError, LinkedPathError) as e:
+            missed((), e)
+        while levels:
+            folder, left = levels[-1]
+            name, is_folder, is_file = next(left, ("", False, False))
+            if not name:
+                os.close(levels.pop()[0])
+                below = below[:-1]
+                continue
+            path = (*below, name)
+            too_long = len(os.fsencode("/".join((*parts, *path)))) > _MAX_PATH_BYTES
+            if too_long or (is_folder and len(levels) == _MAX_LEVELS):
+                missed(path, None)
+            elif is_folder:
+                try:
+                    levels.append(_list_folder(name, folder))
+                    below = path
+                except (OSError, LinkedPathError) as e:
+                    missed(path, e)
+            else:
+                yield path, folder, is_file
+    finally:
+        for folder, _ in levels:
+            os.close(folder)
+
+
+def _list_folder(name: str, parent: int) -> tuple[int, Iterator[tuple[str, bool, bool]]]:
+    """Open a folder and list it by name: each name, if it is a folder and if a regular file."""
+    try:
+        fd = os.open(name, _LISTED, dir_fd=parent)
+    except OSError as e:
+        if _met_link(e, name, parent):
+            raise LinkedPathError(f"{name!r} is a symbolic link") from e
+        raise
+    try:
+        with os.scandir(fd) as entries:
+            return fd, iter(sorted((e.name, e.is_dir(follow_symlinks=False),
+                                    e.is_file(follow_symlinks=False)) for e in entries))
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def walk_files(root: Path, base: Path, beyond: Callable[[Path], None]) -> Iterator[Path]:
+    """The regular files below the folder ``base``, in the order of their paths; or ``base``
+    itself if it is one. Links are skipped, as is a folder that vanished or can't be read; a
+    missing ``base`` yields nothing. ``LinkedPathError`` if ``base`` is or goes through a link.
+    ``beyond`` is told each folder or file left out because it is too deep or its path too long
+    (see ``walk``). A path may have changed since: open it with ``open_file``."""
     unreadable = (FileNotFoundError, NotADirectoryError, PermissionError)
     parts = base.relative_to(root).parts
-    try:
-        if parts:
+    if parts:
+        try:
             with folder_at(root, parts[:-1]) as parent:
                 st = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
-            if stat.S_ISREG(st.st_mode):
-                yield base
-                return
-        with folder_at(root, parts) as top:
-            pending: list[tuple[tuple[str, ...], bool]] = [((), True)]
-            while pending:
-                below, is_folder = pending.pop()
-                if not is_folder:
-                    yield base.joinpath(*below)
-                    continue
-                try:
-                    with _folder_below(top, base, below) as folder:
-                        found = _entries(folder)
-                except (*unreadable, ValueError):
-                    continue
-                pending += [((*below, name), kind) for name, kind in reversed(found)]
-    except unreadable:
-        return
+        except unreadable:
+            return
+        if stat.S_ISREG(st.st_mode):
+            yield base
+            return
 
+    def missed(below: tuple[str, ...], error: Exception | None) -> None:
+        if error is None:
+            beyond(base.joinpath(*below))
+        elif not isinstance(error, unreadable) and not (below and
+                                                        isinstance(error, LinkedPathError)):
+            raise error
 
-def _entries(folder: int) -> list[tuple[str, bool]]:
-    """The regular files and folders in an open folder, by name, and whether each is a folder."""
-    with os.scandir(folder) as entries:
-        return sorted((e.name, e.is_dir(follow_symlinks=False)) for e in entries
-                      if e.is_dir(follow_symlinks=False) or e.is_file(follow_symlinks=False))
+    for below, _, is_file in walk(root, parts, missed):
+        if is_file:
+            yield base.joinpath(*below)

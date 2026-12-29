@@ -6,6 +6,7 @@ import time
 import pytest
 
 from sheath import SheathConfig, PathEscapesRootError, Session
+from sheath.nofollow import folder_at
 from sheath.tools.files import list_files, read_file, write_file
 
 
@@ -778,3 +779,82 @@ def test_errors_for_a_missing_file_and_a_file_in_the_way(tmp_path):
     for tool in (lambda: read_file(sess, "."), lambda: write_file(sess, ".", "x")):
         with pytest.raises(ValueError, match="not a regular file: '.'"):
             tool()
+
+
+# --- a tree made to be slow to list ------------------------------------------------------
+
+def _chain(sess, first, depth, name="n"):
+    with folder_at(sess.root, (first, *(name,) * depth), make=True) as fd:
+        os.close(os.open("f.txt", os.O_CREAT | os.O_WRONLY, 0o600, dir_fd=fd))
+
+
+def test_list_files_opens_a_deep_folder_once_and_says_what_it_left_out(tmp_path, monkeypatch):
+    sess = _session(tmp_path)
+    for i in range(5):
+        _chain(sess, f"deep{i}", 200)
+        _chain(sess, f"fine{i}", 50)
+    real, opened, most = os.open, [], []
+
+    def counting(*args, **kwargs):
+        opened.append(args[0])
+        most.append(len(os.listdir("/dev/fd")))
+        return real(*args, **kwargs)
+
+    before = len(os.listdir("/dev/fd"))
+    monkeypatch.setattr(os, "open", counting)
+    listed = list_files(sess)
+    monkeypatch.undo()
+    assert len(opened) < 5 * (64 + 52) + 50   # once per folder, not once per folder above it
+    assert max(most) < before + 80
+    assert listed[:-1] == [f"fine{i}/" + "n/" * 50 + "f.txt" for i in range(5)]
+    assert listed[-1] == ("... [5 folders or files not reached: too deep, or their path is too "
+                          "long; list a folder further down]")
+    assert list_files(sess, "deep0/" + "n/" * 150) == ["deep0/" + "n/" * 200 + "f.txt"]
+
+
+def test_list_files_leaves_out_paths_too_long_to_use(tmp_path):
+    sess = _session(tmp_path)
+    write_file(sess, "a.txt", "x")
+    _chain(sess, "long", 9, "\u00e9" * 60)   # counted in bytes: 120 each
+    listed = list_files(sess)
+    assert listed[0] == "a.txt" and "1 folders or files not reached" in listed[1]
+    assert len(listed) == 2
+
+
+def test_list_files_does_not_mention_what_is_too_deep_in_its_own_state(tmp_path):
+    sess = _session(tmp_path)
+    write_file(sess, "a.txt", "x")
+    _chain(sess, ".sheath", 100)
+    assert list_files(sess) == ["a.txt"]
+
+
+def test_read_file_ignores_a_link_put_into_the_state_of_a_running_script(tmp_path, monkeypatch):
+    sess = _session(tmp_path)
+    write_file(sess, "a.txt", "own\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    os.link(sess.root / "a.txt", outside / "a.txt")
+    run = sess.root / ".sheath/runs/one"
+    (run / "d").mkdir(parents=True)
+    real = os.lstat, os.open
+
+    def swap():
+        if not (run / "d").is_symlink():
+            (run / "d").rmdir()
+            (run / "d").symlink_to(outside)
+
+    def lstat(path, *args, **kwargs):
+        found = real[0](path, *args, **kwargs)
+        if os.fspath(path) == str(run / "d"):
+            swap()
+        return found
+
+    def opening(path, *args, **kwargs):
+        if path == "d":
+            swap()
+        return real[1](path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(os, "open", opening)
+    assert read_file(sess, "a.txt") == "own\n"
+    assert real[0](run / "d").st_mode & 0o170000 == 0o120000   # it was swapped

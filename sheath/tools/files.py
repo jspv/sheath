@@ -211,7 +211,7 @@ def list_files(session: Session, path: str = ".", pattern: str | None = None) ->
     ``pattern`` is a glob matched against each path relative to ``path``: ``*`` stays within
     one directory and ``**`` spans any number (``**/*.csv``, ``data/*.json``). Links and
     sheath's private state directory are skipped. At most ``_MAX_LISTED`` paths are returned,
-    followed by a note saying how many were left out.
+    followed by a note saying how many were left out, and one if some lie too deep to reach.
     """
     matcher = _compile_glob(pattern) if pattern else None
     with session.file_io():
@@ -220,8 +220,13 @@ def list_files(session: Session, path: str = ".", pattern: str | None = None) ->
         if state.holding(base) is not None:
             return []
         out: list[str] = []
-        extra = 0
-        for p in walk_files(session.root, base):
+        extra = unreached = 0
+
+        def beyond(p: Path) -> None:
+            nonlocal unreached
+            unreached += state.holding(p) is None
+
+        for p in walk_files(session.root, base, beyond):
             if state.holding(p) is not None:
                 continue
             below = base.name if p == base else p.relative_to(base).as_posix()
@@ -234,6 +239,9 @@ def list_files(session: Session, path: str = ".", pattern: str | None = None) ->
     if extra:
         out.append(f"... [{extra} more files not shown; list a subdirectory or narrow the "
                    "pattern]")
+    if unreached:
+        out.append(f"... [{unreached} folders or files not reached: too deep, or their path is "
+                   "too long; list a folder further down]")
     return out
 
 

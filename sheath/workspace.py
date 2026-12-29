@@ -19,7 +19,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath
 
-from .nofollow import folder_at
+from .nofollow import LinkedPathError, folder_at, walk
 from .paths import validate_segment
 
 PROTECTED_DIRS: tuple[str, ...] = ("handles", "inputs", ".scripts", ".sheath")
@@ -174,32 +174,26 @@ class ProtectedFiles:
 
     def _links(self) -> dict[tuple[int, int], str]:
         """The files in the directories that have a second name somewhere, by identity. If a
-        directory cannot be listed, any file with a second name counts as being in it."""
+        directory cannot be listed, any file with a second name counts as being in it. A running
+        script can write in its own folder of ``.sheath/runs``, so no link is followed."""
         if self._linked is None:
             self._linked = {}
             for name in self._ids.values():
-                pending = [self._root / name]
-                while pending:
-                    folder = pending.pop()
-                    try:
-                        entries = os.listdir(folder)
-                    except FileNotFoundError:   # removed meanwhile
-                        continue
-                    except OSError:
+                def missed(below: tuple[str, ...], error: Exception | None,
+                           name: str = name) -> None:
+                    # Not if it was removed or replaced meanwhile: it holds nothing then.
+                    if not isinstance(error, (FileNotFoundError, NotADirectoryError,
+                                              LinkedPathError)):
                         self._unlisted = name
+
+                for below, folder, _ in walk(self._root, (name,), missed):
+                    try:
+                        st = os.stat(below[-1], dir_fd=folder, follow_symlinks=False)
+                    except OSError as e:
+                        missed(below, e)
                         continue
-                    for entry in entries:
-                        try:
-                            st = os.lstat(folder / entry)
-                        except FileNotFoundError:
-                            continue
-                        except OSError:
-                            self._unlisted = name
-                            continue
-                        if stat.S_ISDIR(st.st_mode):
-                            pending.append(folder / entry)
-                        elif st.st_nlink > 1:
-                            self._linked[(st.st_dev, st.st_ino)] = name
+                    if st.st_nlink > 1 and not stat.S_ISDIR(st.st_mode):
+                        self._linked[(st.st_dev, st.st_ino)] = name
         return self._linked
 
 
@@ -384,6 +378,9 @@ def prepare_writable(root: Path, scope: tuple[str, ...], *,
                 continue
             try:
                 st = _make_writable(root, parts, folder=rel == own, made=made)
+            except LinkedPathError as e:   # it became one just now
+                raise ValueError(f"run_python cannot run: {rel!r}, where you may write, is or "
+                                 "goes through a symbolic link") from e
             except OSError as e:
                 raise ValueError(f"run_python cannot run: {rel!r}, where you may write, cannot "
                                  f"be used ({e.strerror})") from e
@@ -398,7 +395,7 @@ def prepare_writable(root: Path, scope: tuple[str, ...], *,
 
 def _remove_empty(root: Path, parts: tuple[str, ...]) -> None:
     """Remove a file or folder under ``root`` if it is empty, without following a link."""
-    with suppress(OSError, ValueError), folder_at(root, parts[:-1]) as parent:
+    with suppress(OSError, LinkedPathError), folder_at(root, parts[:-1]) as parent:
         st = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
         if stat.S_ISDIR(st.st_mode):
             os.rmdir(parts[-1], dir_fd=parent)   # refuses one that holds anything

@@ -1,5 +1,7 @@
+import contextlib
 import io
 import os
+from pathlib import Path
 
 import pytest
 
@@ -267,3 +269,53 @@ def test_a_linked_file_is_protected_when_the_directory_cannot_be_listed(tmp_path
         assert ProtectedFiles(root).holding(root / "a", os.lstat(root / "a")) is not None
     finally:
         hidden.chmod(0o755)
+
+
+def _state_with_a_run(tmp_path):
+    """A root whose file ``a`` has a second name outside, and the folder of a running script,
+    which can change it at any moment (it is mounted read-write as /sheath-run)."""
+    root = tmp_path.resolve() / "r"
+    root.mkdir()
+    ensure_layout(root)
+    (root / "a").write_text("x")
+    outside = tmp_path.resolve() / "outside"
+    outside.mkdir()
+    os.link(root / "a", outside / "a")
+    run = new_run_dir(root)
+    (run / "d").mkdir()
+    return root, outside, run
+
+
+def test_looking_for_linked_files_never_leaves_the_state_folder(tmp_path, monkeypatch):
+    root, outside, run = _state_with_a_run(tmp_path)
+    lstat, scandir = os.lstat, os.scandir
+
+    def swap():   # just after d was seen to be a folder
+        if not (run / "d").is_symlink():
+            (run / "d").rmdir()
+            (run / "d").symlink_to(outside)
+
+    def lstat_then_swap(path, *args, **kwargs):
+        found = lstat(path, *args, **kwargs)
+        if Path(path) == run / "d":
+            swap()
+        return found
+
+    def scandir_then_swap(path):
+        found = list(scandir(path))
+        if "d" in [entry.name for entry in found]:
+            swap()
+        return contextlib.nullcontext(found)
+
+    monkeypatch.setattr(os, "lstat", lstat_then_swap)
+    monkeypatch.setattr(os, "scandir", scandir_then_swap)
+    assert ProtectedFiles(root).holding(root / "a", os.stat(root / "a")) is None
+    assert (run / "d").is_symlink()
+
+
+def test_a_linked_file_is_protected_when_the_state_is_too_deep_to_search(tmp_path):
+    root, _, run = _state_with_a_run(tmp_path)
+    linked = os.stat(root / "a")
+    assert ProtectedFiles(root).holding(root / "a", linked) is None
+    (run / "/".join("d" * 70)).mkdir(parents=True)
+    assert ProtectedFiles(root).holding(root / "a", linked) == ".sheath"

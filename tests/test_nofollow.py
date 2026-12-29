@@ -28,9 +28,13 @@ def _outside(root):
     return {p.name: p.read_text() for p in (root.parent / "outside").iterdir()}
 
 
+def _none_beyond(path):
+    raise AssertionError(f"left out: {path}")
+
+
 def test_folder_at_opens_and_makes_folders(root):
     with folder_at(root, ("a", "b")) as fd:
-        assert os.listdir(fd) == ["f.txt"]
+        assert os.path.samestat(os.fstat(fd), os.stat(root / "a/b"))
     with folder_at(root, ()) as fd:
         assert os.path.samestat(os.fstat(fd), os.stat(root))
     with pytest.raises(FileNotFoundError, match="r/a/new'"), folder_at(root, ("a", "new", "x")):
@@ -94,7 +98,10 @@ def test_no_descriptor_stays_open(linked):
             pass
         os.close(open_file(linked, linked / "a/b/f.txt", os.O_RDONLY, "f"))
         replace_file(linked, linked / "a/b/f.txt", b"x", None)
-        list(walk_files(linked, linked))
+        list(walk_files(linked, linked, _none_beyond))
+        stopped = walk_files(linked, linked, _none_beyond)
+        next(stopped)   # two folders down
+        stopped.close()
         for rel in ("link/f.txt", "a/b", "link"):
             with pytest.raises(ValueError):
                 open_file(linked, linked / rel, os.O_RDONLY, rel)
@@ -120,10 +127,13 @@ def test_open_file_opens_only_a_regular_file(linked):
         open_file(linked, linked / "a/none", os.O_RDONLY, "shown")
 
 
-def test_replace_file_replaces_a_link_and_keeps_the_mode(linked):
+def test_replace_file_replaces_a_link_and_keeps_the_mode(linked, monkeypatch):
+    real, modes = os.fchmod, []
+    monkeypatch.setattr(os, "fchmod", lambda fd, mode: (modes.append(mode), real(fd, mode)))
     target = linked / "a/one"
     target.symlink_to(linked.parent / "outside/f.txt")
-    replace_file(linked, target, b"new", 0o4640)
+    replace_file(linked, target, b"new", 0o107640)
+    assert modes == [0o640]   # asked for exactly this: a write can clear setuid by itself
     assert not target.is_symlink() and target.read_bytes() == b"new"
     assert os.stat(target).st_mode & 0o7777 == 0o640
     with pytest.raises(ValueError, match="link"):
@@ -131,16 +141,24 @@ def test_replace_file_replaces_a_link_and_keeps_the_mode(linked):
     assert _outside(linked) == {"f.txt": "secret"}
 
 
-def test_replace_file_stays_in_the_folder_it_opened(root, monkeypatch):
+@pytest.mark.parametrize("moment", ["before", "after"])
+def test_replace_file_stays_in_the_folder_it_opened(root, monkeypatch, moment):
     real = nofollow._create_temp
 
-    def then_swap(*args):
-        made = real(*args)
+    def swap():
         (root / "a/b").rename(root / "a/moved")
         (root / "a/b").symlink_to(root.parent / "outside")
+
+    def and_swap(*args):
+        if moment == "before":
+            swap()
+        made = real(*args)
+        assert _outside(root) == {"f.txt": "secret"}   # no temp file there either
+        if moment == "after":
+            swap()
         return made
 
-    monkeypatch.setattr(nofollow, "_create_temp", then_swap)
+    monkeypatch.setattr(nofollow, "_create_temp", and_swap)
     replace_file(root, root / "a/b/f.txt", b"new", None)
     assert _outside(root) == {"f.txt": "secret"}
     assert os.listdir(root / "a/moved") == ["f.txt"]
@@ -165,39 +183,25 @@ def test_walk_files_yields_regular_files_in_path_order(linked):
         (linked / rel).write_text("x")
     (linked / "a/one").symlink_to(linked / "a.txt")
     os.mkfifo(linked / "a/pipe")
-    found = list(walk_files(linked, linked))
+    found = list(walk_files(linked, linked, _none_beyond))
     assert found == sorted(found)
     assert [p.relative_to(linked).as_posix() for p in found] == [
         "a/b/deep/er/g", "a/b/f.txt", "a/z", "a-b/c", "a.txt"]
-    assert list(walk_files(linked, linked / "a.txt")) == [linked / "a.txt"]
-    assert list(walk_files(linked, linked / "none")) == []
+    assert list(walk_files(linked, linked / "a.txt", _none_beyond)) == [linked / "a.txt"]
+    assert list(walk_files(linked, linked / "none", _none_beyond)) == []
     for rel in ("link", "link/f.txt", "a/one"):
         with pytest.raises(ValueError, match="link"):
-            list(walk_files(linked, linked / rel))
+            list(walk_files(linked, linked / rel, _none_beyond))
 
 
 def test_walk_files_goes_on_in_the_folder_it_opened(root):
     (root / "a/c").mkdir()
     (root / "a/c/g.txt").write_text("own")
-    walk = walk_files(root, root / "a")
+    walk = walk_files(root, root / "a", _none_beyond)
     assert next(walk) == root / "a/b/f.txt"
     (root / "a").rename(root / "moved")
     (root / "a").symlink_to(root.parent / "outside")
     assert list(walk) == [root / "a/c/g.txt"]
-
-
-def test_walk_files_survives_a_very_deep_tree(root):
-    # A folder per level must not cost a descriptor per level.
-    resource = pytest.importorskip("resource")
-    parts = ("n",) * 300
-    with folder_at(root, parts, make=True) as fd:
-        os.close(os.open("f", os.O_CREAT | os.O_WRONLY, 0o600, dir_fd=fd))
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (200, hard))
-    try:
-        assert list(walk_files(root, root / "n")) == [root.joinpath(*parts, "f")]
-    finally:
-        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 def test_prepare_writable_cleans_up_when_a_folder_it_made_became_a_link(root):
@@ -208,3 +212,32 @@ def test_prepare_writable_cleans_up_when_a_folder_it_made_became_a_link(root):
         (root / "new").symlink_to(root.parent / "outside")
         (root.parent / "outside/x").mkdir()
     assert (root.parent / "outside/x").is_dir()
+
+
+def test_prepare_writable_says_what_cannot_run_when_a_folder_becomes_a_link(root, monkeypatch):
+    ensure_layout(root)
+    real = os.stat
+
+    def stat_then_swap(path, *args, **kwargs):
+        found = real(path, *args, **kwargs)
+        if path == "a" and not (root / "a").is_symlink():
+            (root / "a").rename(root / "moved")
+            (root / "a").symlink_to(root.parent / "outside")
+        return found
+
+    monkeypatch.setattr(os, "stat", stat_then_swap)
+    with pytest.raises(ValueError, match="^run_python cannot run: 'a/b', where you may write, "
+                                         "is or goes through a symbolic link$"):
+        with prepare_writable(root, ("a/b",)):
+            pass
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read any folder")
+def test_a_folder_that_can_only_be_passed_through(root):
+    (root / "a").chmod(0o311)
+    try:
+        os.close(open_file(root, root / "a/b/f.txt", os.O_RDONLY, "f"))
+        replace_file(root, root / "a/new", b"x", None)
+        assert (root / "a/new").read_bytes() == b"x"
+    finally:
+        (root / "a").chmod(0o755)
