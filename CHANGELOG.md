@@ -34,6 +34,10 @@ When upgrading:
   they left running there. Sub-agents' runs can't detect those containers or keep them out.
 - If a profile with sub-agent roles or `[spawn]` has a `sheath.lock`, run `sheath lock <dir>`
   again: sheath's own instructions to the agent changed, so the old lock reports drift.
+- A workspace with a hard link to the host's Python program, sheath or its dataframe packages is
+  refused. Use another `root_dir`, reinstall the environment in it with copies, or accept the risk
+  with `allow_importable_root=True`: see "MCP, containers and dataframes" below.
+- Some sub-agent settings that were accepted or ignored now raise: see "Sub-agents" below.
 
 ### Sub-agents
 - Sub-agents that you declare (`SubagentSpec`, or role files `agents/<name>.toml`) are no longer
@@ -53,6 +57,9 @@ When upgrading:
   | `subagent_task_timeout_s` of `nan`, `inf` or `True` | a number above 0, or `None` for no bound |
   | `subagent_max_concurrent` such as `1.5` or `True` | an integer of at least 1 |
   | `tools` that is not a tuple or list, such as a set | `tools=(a, b)` |
+
+  With `spawn=` alone, 0 and negative values of `subagent_max_concurrent` and
+  `subagent_task_timeout_s` are now refused too, as they already were with `subagents=`.
 
 - **Behavior change:** with the `container` sandbox, code that a sub-agent runs with `run_python`
   can write only in its own folder and the paths granted with `write_to`, as its file tools
@@ -115,14 +122,18 @@ When upgrading:
   only a Python object's address).
 - **Fix:** interrupting a run, for example with Ctrl-C, removes its container. Before, the script
   could go on running in it.
+- **Fix:** a script that fails without writing to stderr, as with `sys.exit(1)`, now has an `error`
+  with its exit code. Before, `error` was empty. It also says so if the script's output could not be
+  read in full.
 - **Behavior change (security):** a workspace that holds a hard link to the Python program itself, or
   to a file of sheath or of a package that reads dataframes (pandas, pyarrow and what they need), is
   refused: a one-shot run, a `Session` or a conversation raises `UnsafeRootError`. A script could
   change through it what the host runs next. The link can come from a virtual environment inside the
-  workspace: `uv` makes hard links on Linux when the disk has no copy-on-write, but not by default on
-  a Mac. Use another `root_dir`, or set `link-mode = "copy"` for `uv` (under `[tool.uv]` in
-  `pyproject.toml`, or in `~/.config/uv/uv.toml` for all projects) and run `uv sync --reinstall` once
-  in that environment. To accept the risk, set `SheathConfig(allow_importable_root=True)`, which now
+  workspace: some installers make hard links, such as `uv` on many Linux disks, though not by default
+  on a Mac. Use another `root_dir`, or set `link-mode = "copy"` for `uv` (under `[tool.uv]` in
+  `pyproject.toml`, or in `~/.config/uv/uv.toml` for all projects) and reinstall that environment
+  once: `uv sync --reinstall`, or `uv pip install --reinstall` with all its packages if it was made
+  with `uv venv`. To accept the risk, set `SheathConfig(allow_importable_root=True)`, which now
   counts for conversations too: the session opens, but dataframes from its scripts are not kept. Hard
   links to the standard library or to other libraries of the host are not detected.
 - **Behavior change (security):** the host no longer reads dataframes from a workspace that holds the

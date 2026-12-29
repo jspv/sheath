@@ -765,9 +765,11 @@ class ParquetWorker:
                 raise UnsafeRootError(
                     f"the workspace {str(self._workspace)!r} {e.given.link}. A script in the "
                     "sandbox could change that file, which this Python program runs outside it. "
-                    "Use another root_dir. Or, if uv made the link, set link-mode = \"copy\" (or "
-                    "UV_LINK_MODE=copy) and run uv sync --reinstall there. To accept the risk, set "
-                    "SheathConfig(allow_importable_root=True).") from None
+                    "Use another root_dir, or reinstall that environment with copies (for uv: set "
+                    "link-mode = \"copy\" or UV_LINK_MODE=copy, then uv sync --reinstall, or uv pip "
+                    "install --reinstall with its packages). To accept the risk, set "
+                    "SheathConfig(allow_importable_root=True). See \"Hard links to the host's "
+                    "code\" in sheath's README.") from None
             with _memory:
                 # Whatever the reason: a script may use a link and remove it before the next check.
                 # Not if the error will pass and there was no link to begin with.
