@@ -27,7 +27,12 @@ results of any type, and a session transcript that is **on by default**. When up
 - `SpillLimitExceeded` is gone: read `Result.warnings`. An unfinished run now sets `Result.error`.
 - If the transcript must not hold content, set `SheathConfig(transcript="metadata")` or `"off"`.
 
-## Unreleased
+0.6.1 fixes tool approvals over AG-UI, keeps the host's file tools and sub-agents' scripts inside
+the paths they may use when sessions share a workspace, and refuses a workspace that shares files
+with the host's Python. Sub-agents that you declare are no longer experimental. Read "When
+upgrading" below: some setups that worked now raise.
+
+## 0.6.1 — 2026-12-29
 
 When upgrading:
 - Stop programs that still use sheath 0.6.0 on a workspace, and remove any `sheath-...` container
@@ -124,7 +129,7 @@ When upgrading:
   could go on running in it.
 - **Fix:** Docker and Podman no longer keep a copy of what a script prints in a log of their own.
   Podman's could outlast the container, and Docker's has no size limit by default. So `docker logs`
-  and `podman logs` show nothing for sheath's containers.
+  and `podman logs` can't read the output of sheath's containers.
 - **Fix:** a script that fails without writing to stderr, as with `sys.exit(1)`, now has an `error`
   with its exit code. Before, `error` was empty. That message also says so if the script's output
   could not be read in full; the one for a script that crashed or was killed does not.

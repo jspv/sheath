@@ -1,6 +1,6 @@
 # Roadmap
 
-Status of work beyond the shipped v0.6.0 surface. The README documents what exists;
+Status of work beyond the shipped v0.6.1 surface. The README documents what exists;
 this file tracks what doesn't yet. Per-item design specs and phased plans live in
 `docs/superpowers/specs/` and `docs/superpowers/plans/`.
 
@@ -8,7 +8,7 @@ Last reviewed: 2026-12-29 (against agent-framework-core 1.29.0).
 
 ## Delivered
 
-### Core integrations, tested before every release (unreleased)
+### Core integrations, tested before every release (0.6.1)
 Design: [`2026-12-28-core-integrations-design.md`](superpowers/specs/2026-12-28-core-integrations-design.md).
 Plan: [`2026-12-28-core-integrations.md`](superpowers/plans/2026-12-28-core-integrations.md).
 AG-UI tool approvals resume. The CopilotKit example (in a browser too), the official MCP test server, the newest

@@ -34,7 +34,7 @@ def test_run_argv_maps_userns_for_podman_only(tmp_path):
 
 @pytest.mark.parametrize("runtime", ["podman", "docker"])
 def test_no_log_is_kept_of_what_a_script_prints(tmp_path, runtime):
-    # By default both keep a copy after the container is gone, docker with no size limit.
+    # By default both keep a copy, docker's with no size limit.
     cfg = SandboxConfig(backend="container")
     sb = ContainerSandbox(root=tmp_path, store=None, config=cfg, runtime=runtime)
     argv = sb._build_run_argv(_ctx(tmp_path, cfg), "img:abc", layer=None)
