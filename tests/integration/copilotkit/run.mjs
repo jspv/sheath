@@ -146,8 +146,13 @@ const checks = {
   // CopilotKit lets the run finish, so that a reloaded page can pick it up.)
   async "a dropped request frees the thread"() {
     const chat = new Chat();
-    const slow = chat.say("slow"); // a minute long
-    while (chat.deltas.length < 2) await sleep(50);
+    let ended = false;
+    const slow = chat.say("slow").finally(() => void (ended = true)); // a minute long
+    while (chat.deltas.length < 2 && !ended) await sleep(50);
+    if (ended) {
+      await slow; // throws if the request failed
+      throw new Error(`the slow reply ended early: ${JSON.stringify(chat.reply)}`);
+    }
     chat.agent.abortRun();
     await slow;
     const start = Date.now();

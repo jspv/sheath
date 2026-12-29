@@ -75,11 +75,17 @@ cd "$app"
   fi
 } >"$work/install.log" 2>&1
 command rm -f "$work/install.log" # a later failure is not about this
-node -p '["@copilotkit/runtime", "@ag-ui/client", "next"].map((name) =>
+node -p '["@copilotkit/core", "@copilotkit/runtime", "@ag-ui/client", "next"].map((name) =>
   `${name} ${require(`./node_modules/${name}/package.json`).version}`).join(", ")'
 
+next=node_modules/next/dist/bin/next
+node "$next" build >"$work/build.log" 2>&1
+command rm -f "$work/build.log"
+
 # Python and Next are started directly, not through uv or npx, so that $! is the server itself.
-python=$(cd "$repo" && uv run --frozen python -c 'import sys; print(sys.executable)')
+python=$(cd "$repo" && uv run --frozen --extra agui python -c 'import sys; print(sys.executable)')
+# The ports are picked last, so that nothing else takes them during the build. The frontend reads
+# SHEATH_AGENT_URL when it starts.
 read -r backend_port frontend_port < <("$python" -c '
 import socket
 held = [socket.create_server(("127.0.0.1", 0)) for _ in range(2)]
@@ -87,10 +93,6 @@ print(*(s.getsockname()[1] for s in held))')
 backend=http://127.0.0.1:$backend_port
 frontend=http://127.0.0.1:$frontend_port
 export SHEATH_AGENT_URL=$backend/agent
-
-next=node_modules/next/dist/bin/next
-node "$next" build >"$work/build.log" 2>&1
-command rm -f "$work/build.log"
 
 PORT=$backend_port "$python" "$here/scripted_backend.py" >"$work/backend.log" 2>&1 &
 servers+=($!)
