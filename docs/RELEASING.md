@@ -15,12 +15,13 @@ stands in for the real one.
 | `test` | Lint, and the suite without its live tests (real Docling is one of them), on Python 3.12 and 3.13, with the versions in `uv.lock`; the container sandbox with Podman |
 | `copilotkit` | The CopilotKit example, built and driven by CopilotKit's own client: streaming, a second turn, a frontend tool, approvals, status, a dropped request. With the locked versions and the newest |
 | `browser` | The example's page in a headless browser: approving and rejecting, two calls at once, hidden characters in the prompt. With the locked versions and the newest |
-| `mcp` | The official MCP test server, over stdio and HTTP |
-| `newest` | The same suite with the newest packages `pyproject.toml` allows, on Python 3.13 |
+| `mcp` | The official MCP test server, over stdio and HTTP. With the packages in `uv.lock` and the newest |
+| `newest` | The same suite with the newest packages `pyproject.toml` allows, on Python 3.13. Without the official MCP server, which `mcp` tests |
 | `docker` | The container sandbox with Docker |
 
-The `latest` runs of `copilotkit` and `browser`, and `newest`, install what was published that day, so they can fail without a
-change in sheath. Find out why before releasing: new users get those versions.
+The `latest` runs of `copilotkit` and `browser`, the `newest` run of `mcp`, and `newest` install
+what was published that day, so they can fail without a change in sheath. Find out why
+before releasing: new users get those versions.
 
 ## What to run by hand
 

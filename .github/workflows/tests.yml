@@ -111,9 +111,15 @@ jobs:
         run: bash tests/integration/copilotkit/browser.sh scripted ${{ matrix.versions }}
 
   mcp:
-    name: Official MCP test server
+    name: Official MCP test server (${{ matrix.packages }} packages)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # The versions in uv.lock, and the newest ones pyproject.toml allows. The `newest` job
+        # below skips these tests: it doesn't install the server.
+        packages: [locked, newest]
     steps:
       - uses: actions/checkout@v5
 
@@ -131,14 +137,20 @@ jobs:
         working-directory: tests/integration/mcp
         run: npm ci --ignore-scripts
 
-      - name: Sync
-        run: uv sync --locked --prerelease=allow --extra agui
-
       # With the variable set, a server that is not there fails the tests instead of skipping them.
       - name: Test
+        if: matrix.packages == 'locked'
         env:
           SHEATH_REQUIRE_INTEGRATION: "1"
-        run: uv run pytest -p no:warnings tests/test_mcp_everything.py
+        run: |
+          uv sync --locked --prerelease=allow --extra agui
+          uv run pytest -p no:warnings tests/test_mcp_everything.py
+
+      - name: Test with the newest packages
+        if: matrix.packages == 'newest'
+        env:
+          SHEATH_REQUIRE_INTEGRATION: "1"
+        run: bash scripts/test-newest.sh -p no:warnings tests/test_mcp_everything.py
 
   newest:
     name: Newest packages (part ${{ matrix.part }})
