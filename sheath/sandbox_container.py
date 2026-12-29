@@ -90,6 +90,9 @@ class ContainerSandbox(_OrchestratedSandbox):
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--pids-limit", str(_PIDS_LIMIT),
             "--memory", f"{cfg.max_memory_mb}m", "--cpus", str(cfg.max_cpus),
+            # By default the runtime keeps a copy of all output, docker with no size limit. The host
+            # reads the output itself.
+            "--log-driver", "none",
         ]
         # Rootless podman maps the host user to container-root by default, so a bind-mounted
         # session root (owned by the host uid, 0600 scripts) is unreadable/unwritable to the
@@ -99,8 +102,6 @@ class ContainerSandbox(_OrchestratedSandbox):
         # Podman's "rm -f" otherwise gives a script 10 s more to stop; docker's kills at once.
         if self._runtime == "podman":
             argv += ["--userns=keep-id", "--stop-timeout", "0"]
-        else:   # docker copies all output to a file with no size limit; the host reads it itself
-            argv += ["--log-driver", "none"]
         scoped = ctx.writable is not None   # a sub-agent: only these paths, not the workspace
         argv += [
             "--user", f"{os.getuid()}:{os.getgid()}",

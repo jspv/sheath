@@ -122,8 +122,9 @@ When upgrading:
   only a Python object's address).
 - **Fix:** interrupting a run, for example with Ctrl-C, removes its container. Before, the script
   could go on running in it.
-- **Fix:** with Docker, a script that prints without end no longer fills the disk with Docker's own log
-  of its output.
+- **Fix:** Docker and Podman no longer keep a copy of what a script prints in a log of their own.
+  Podman's could outlast the container, and Docker's has no size limit by default. So `docker logs`
+  and `podman logs` show nothing for sheath's containers.
 - **Fix:** a script that fails without writing to stderr, as with `sys.exit(1)`, now has an `error`
   with its exit code. Before, `error` was empty. That message also says so if the script's output
   could not be read in full; the one for a script that crashed or was killed does not.
