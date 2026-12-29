@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import functools
 import importlib.util
 import json
 import logging
@@ -31,11 +32,13 @@ import resource
 import secrets
 import selectors
 import signal
+import stat
 import subprocess
 import sys
 import threading
 import time
 import weakref
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +63,7 @@ MAX_GROUP_BYTES = 16 * 1024 * 1024
 # many turned into Python objects, which take far more memory.
 MAX_DECODED_ITEMS = 16_000_000
 MAX_SHOWN_ITEMS = 1_000_000
+MAX_SEARCH_SECONDS = 10.0   # to look through the workspace for hard links to the reader's code
 
 _START_SECONDS = 30.0       # importing pandas and pyarrow, on a slow disk
 _IDLE_SECONDS = 30.0        # an unused process is stopped after this
@@ -427,9 +431,11 @@ def load_packages() -> None:
 
 def _package_files(workspace: Path | None) -> list[str]:
     """``name=file`` for each of ``_PACKAGES`` that the host has loaded, from the module itself.
-    Raises if a script could change one, this script or the standard library: if it is in
-    ``workspace``, or ``workspace`` is in it."""
+    Raises if a script could change one, this script, the standard library or the Python program: if
+    it is in ``workspace``, or ``workspace`` is in it. For the program, a link on the way to it
+    counts too, and for all but the standard library, a hard link in ``workspace``."""
     out = []
+    places = []
     code = [("Python", os.__file__), ("sheath", __file__)]
     code += [(name, getattr(sys.modules.get(name), "__file__", None)) for name in _PACKAGES]
     for name, file in code:
@@ -443,12 +449,111 @@ def _package_files(workspace: Path | None) -> list[str]:
             parts = [*homes, *(home.with_name(f"{name}.libs") for home in homes)]
             if (any(_within(home, workspace) for home in homes)
                     or any(_within(workspace, part) for part in parts)):
-                raise ParquetWorkerUnavailableError(
-                    f"the Parquet reader could not start: scripts in the workspace can change the "
-                    f"installed {name}; set root_dir to a folder apart from it")
+                raise _changeable(name)
+            if name in _PACKAGES and not alone:
+                places += [(name, real.parent), (name, real.parent.with_name(f"{name}.libs"))]
+            elif name != "Python":
+                places.append((name, real))
         if name in _PACKAGES:
             out.append(f"{name}={real}")
+    if workspace is not None:
+        if sys.executable:
+            if any(_same(folder, workspace) for folder in _folders_on_the_way(sys.executable)):
+                raise _changeable("Python")
+            places.append(("Python", Path(os.path.realpath(sys.executable))))
+        _refuse_hard_links(workspace, tuple(places))
     return out
+
+
+def _changeable(name: str) -> ParquetWorkerUnavailableError:
+    return ParquetWorkerUnavailableError(
+        f"the Parquet reader could not start: scripts in the workspace can change the "
+        f"installed {name}; set root_dir to a folder apart from it")
+
+
+def _folders_on_the_way(file: str) -> Iterator[Path]:
+    """Every folder in which a name is looked up to open ``file``, those of links included."""
+    folder, *names = Path(os.path.abspath(file)).parts
+    folder, names = Path(folder), names[::-1]
+    links = 0
+    while names:
+        name = names.pop()
+        if name == "..":     # of a link's target; ``folder`` itself never leads through a link
+            folder = folder.parent
+            continue
+        yield folder
+        try:
+            target = Path(os.readlink(folder / name))
+        except OSError:      # not a link
+            folder = folder / name
+            continue
+        links += 1
+        if links > 40:       # as many as Linux follows (macOS: 32)
+            return
+        if target.is_absolute():
+            folder = Path(target.anchor)
+            target = target.relative_to(folder)
+        names += target.parts[::-1]
+
+
+def _refuse_hard_links(workspace: Path, places: tuple[tuple[str, Path], ...]) -> None:
+    """Raise if a file in ``workspace`` is one of those in ``places``, under whatever name."""
+    ids, devices = _files_in(places)
+    try:
+        if os.stat(workspace).st_dev not in devices:     # hard links don't lead to other devices
+            return
+    except OSError:      # it is gone
+        return
+    deadline = time.monotonic() + MAX_SEARCH_SECONDS
+    waiting = [os.fspath(workspace)]
+    while waiting:
+        try:
+            with os.scandir(waiting.pop()) as entries:
+                for entry in entries:
+                    if time.monotonic() > deadline:
+                        raise ParquetWorkerUnavailableError(
+                            "the Parquet reader could not start: the workspace holds too many "
+                            "files to search")
+                    if entry.is_dir(follow_symlinks=False):
+                        waiting.append(entry.path)
+                        continue
+                    with contextlib.suppress(FileNotFoundError):     # removed meanwhile
+                        st = entry.stat(follow_symlinks=False)
+                        if name := ids.get((st.st_dev, st.st_ino)):
+                            raise _changeable(name)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:      # a script may have closed it, to hide a link
+            raise ParquetWorkerUnavailableError(
+                "the Parquet reader could not start: a folder in the workspace could not be "
+                "searched") from None
+
+
+@functools.lru_cache(maxsize=4)
+def _files_in(places: tuple[tuple[str, Path], ...]) -> tuple[dict[tuple[int, int], str], set[int]]:
+    """The files that ``places`` (a name, and a file or folder) hold, by identity, and the devices
+    they are on. Kept, as it takes a while; a file with one name now can get another later."""
+    ids: dict[tuple[int, int], str] = {}
+    devices = set()
+    for name, place in places:
+        files = [place]
+        if place.is_dir():
+            files = [Path(folder, file) for folder, _, found in os.walk(place) for file in found]
+        for file in files:
+            with contextlib.suppress(OSError):
+                st = os.stat(file)       # of the file itself, where an installer left a link
+                if stat.S_ISREG(st.st_mode):
+                    ids[st.st_dev, st.st_ino] = name
+                    # The folder's too: an overlay filesystem gives its files other devices.
+                    devices |= {st.st_dev, os.stat(file.parent).st_dev}
+    return ids, devices
+
+
+def _same(path: Path, other: Path) -> bool:
+    try:
+        return os.path.samefile(path, other)
+    except OSError:
+        return False
 
 
 def _within(path: Path, folder: Path) -> bool:

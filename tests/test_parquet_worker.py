@@ -1387,6 +1387,165 @@ def test_reader_does_not_start_if_a_script_could_change_its_own_code(ok, name, r
         ParquetWorker(root).describe(ok)
 
 
+@pytest.fixture
+def workspace(tmp_path):
+    folder = tmp_path / "workspace"
+    folder.mkdir()
+    return folder
+
+
+def _refuses(workspace, name, monkeypatch):
+    """The reader refuses ``workspace``, because of ``name``, before it starts a process."""
+    monkeypatch.setattr(parquet_worker.subprocess, "Popen", None)
+    with pytest.raises(ParquetWorkerUnavailableError) as e:
+        ParquetWorker(workspace).describe(workspace / "p")
+    assert f"scripts in the workspace can change the installed {name};" in str(e.value)
+    assert str(workspace) not in str(e.value)     # the model may see it
+
+
+def test_a_workspace_with_the_python_program_is_refused(workspace, monkeypatch):
+    program = workspace / "bin" / "python"
+    program.parent.mkdir()
+    program.write_text("")
+    monkeypatch.setattr(sys, "executable", str(program))
+    _refuses(workspace, "Python", monkeypatch)
+
+
+@pytest.mark.parametrize("hop", ["program", "its folder", "relative"])
+def test_a_workspace_with_a_link_on_the_way_to_python_is_refused(tmp_path, workspace, monkeypatch,
+                                                                 hop):
+    # Neither the program's first name nor its real place is in the workspace.
+    real = Path(os.path.realpath(sys.executable))
+    program = tmp_path / "python"
+    if hop == "its folder":
+        (workspace / "bin").symlink_to(real.parent)
+        (tmp_path / "bin").symlink_to(workspace / "bin")
+        program = tmp_path / "bin" / real.name
+    else:
+        (workspace / "python").symlink_to(real)
+        program.symlink_to("workspace/python" if hop == "relative" else workspace / "python")
+    monkeypatch.setattr(sys, "executable", str(program))
+    _refuses(workspace, "Python", monkeypatch)
+
+
+def test_a_workspace_with_pythons_real_location_is_refused(tmp_path, workspace, monkeypatch):
+    (workspace / "python").write_text("")
+    (tmp_path / "python").symlink_to(workspace / "python")
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
+    _refuses(workspace, "Python", monkeypatch)
+
+
+def test_a_workspace_beside_python_is_accepted(tmp_path, ok, monkeypatch):
+    folder = tmp_path / "bin"
+    (folder / "workspace").mkdir(parents=True)
+    (folder / "python").symlink_to(sys.executable)
+    monkeypatch.setattr(sys, "executable", str(folder / "python"))
+    w = ParquetWorker(folder / "workspace")
+    assert w.describe(ok)["n_rows"] == 2
+    w.close()
+
+
+def test_links_to_python_that_go_round_do_not_hang_the_check(tmp_path, workspace, monkeypatch):
+    (tmp_path / "a").symlink_to("b")
+    (tmp_path / "b").symlink_to("a")
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "a"))
+    with pytest.raises(ParquetWorkerUnavailableError, match="could not start"):
+        ParquetWorker(workspace).describe(workspace / "p")
+
+
+@pytest.fixture
+def stand_in(tmp_path, monkeypatch):
+    """A folder that the host seems to have loaded pandas from."""
+    folder = tmp_path / "site" / "pandas"
+    (folder / "sub").mkdir(parents=True)
+    (tmp_path / "site" / "pandas.libs").mkdir()
+    for name in ("__init__.py", "sub/part.py", "../pandas.libs/lib.so"):
+        (folder / name).write_text("")
+    module = type(sys)("pandas")
+    module.__file__ = str(folder / "__init__.py")
+    monkeypatch.setitem(sys.modules, "pandas", module)
+    return folder
+
+
+@pytest.mark.parametrize("file", ["__init__.py", "sub/part.py", "../pandas.libs/lib.so"])
+def test_a_hard_link_to_a_package_file_is_refused(workspace, stand_in, monkeypatch, file):
+    parquet_worker._package_files(workspace)     # accepted, and the package's files are known
+    (workspace / "deep" / "er").mkdir(parents=True)
+    os.link(stand_in / file, workspace / "deep" / "er" / "x")
+    _refuses(workspace, "pandas", monkeypatch)
+
+
+def test_a_hard_link_to_the_readers_own_script_is_refused(tmp_path, workspace, monkeypatch):
+    apart = tmp_path / "apart"
+    apart.mkdir()
+    _fake(apart, monkeypatch, "")
+    os.link(apart / "fake.py", workspace / "x")
+    _refuses(workspace, "sheath", monkeypatch)
+
+
+def test_a_hard_link_to_the_python_program_is_refused(tmp_path, workspace, monkeypatch):
+    (tmp_path / "real").write_text("")
+    (tmp_path / "python").symlink_to("real")
+    os.link(tmp_path / "real", workspace / "x")
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
+    _refuses(workspace, "Python", monkeypatch)
+
+
+def test_a_package_whose_files_are_links_into_the_workspace_is_refused(workspace, stand_in,
+                                                                       monkeypatch):
+    # As an installer can leave it, with its cache of packages in the workspace.
+    (workspace / "part.py").write_text("")
+    (stand_in / "linked.py").symlink_to(workspace / "part.py")
+    _refuses(workspace, "pandas", monkeypatch)
+
+
+def test_hard_linked_packages_elsewhere_are_accepted(tmp_path, workspace, stand_in):
+    # Installers link packages to a cache of theirs, and a workspace may hold links of its own.
+    os.link(stand_in / "sub" / "part.py", tmp_path / "cache")
+    (workspace / "one").write_text("")
+    os.link(workspace / "one", workspace / "two")
+    (workspace / "site").symlink_to(stand_in.parent)      # leads nowhere in the sandbox
+    assert parquet_worker._package_files(workspace)
+
+
+def test_a_workspace_that_cannot_be_searched_is_refused(workspace, monkeypatch):
+    # A script could hide a hard link there.
+    monkeypatch.setattr(parquet_worker.subprocess, "Popen", None)
+    closed = workspace / "closed"
+    closed.mkdir()
+    closed.chmod(0)
+    try:
+        if os.access(closed, os.R_OK):
+            pytest.skip("this user may list any folder")
+        with pytest.raises(ParquetWorkerUnavailableError, match="could not be searched"):
+            ParquetWorker(workspace).describe(workspace / "p")
+    finally:
+        closed.chmod(0o700)
+
+
+def test_a_workspace_on_another_device_is_not_searched(workspace, stand_in, monkeypatch):
+    # A real hard link cannot lead there, so the search would only take time. This one would be found.
+    os.link(stand_in / "sub" / "part.py", workspace / "x")
+    known = parquet_worker._files_in
+    monkeypatch.setattr(parquet_worker, "_files_in", lambda places: (known(places)[0], {-1}))
+    assert parquet_worker._package_files(workspace)
+
+
+def test_a_workspace_that_is_gone_does_not_stop_the_reader(ok, workspace):
+    workspace.rmdir()
+    w = ParquetWorker(workspace)
+    assert w.describe(ok)["n_rows"] == 2
+    w.close()
+
+
+def test_a_workspace_that_takes_too_long_to_search_is_refused(workspace, monkeypatch):
+    monkeypatch.setattr(parquet_worker.subprocess, "Popen", None)
+    monkeypatch.setattr(parquet_worker, "MAX_SEARCH_SECONDS", -1.0)
+    (workspace / "file").write_text("")
+    with pytest.raises(ParquetWorkerUnavailableError, match="too many files"):
+        ParquetWorker(workspace).describe(workspace / "p")
+
+
 def test_close_ends_every_request_made_before_it(tmp_path, ok, monkeypatch, caplog):
     started = tmp_path / "started"
     _fake(tmp_path, monkeypatch, f"""
