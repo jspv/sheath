@@ -43,7 +43,7 @@ dependencies = [
 
 [project.optional-dependencies]
 docling = ["docling>=2.0"]         # heavy + downloads models; opt-in. Enables read_document.
-agui = ["agent-framework-ag-ui>=1.9.0"]
+agui = ["agent-framework-ag-ui>=1.9.0,<1.10"]  # sheath imports private names from it; raise after testing a new minor
 
 [project.urls]
 Homepage = "https://github.com/jspv/sheath"
