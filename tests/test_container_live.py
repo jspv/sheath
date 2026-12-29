@@ -1,16 +1,21 @@
 import shutil
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
+from sheath import Session, SheathConfig
 from sheath.config import SandboxConfig
 from sheath.container_runtime import require_usable_runtime
 from sheath.handles import HandleStore
 from sheath.sandbox import ControlPlaneLimits, LocalSubprocessSandbox
 from sheath.sandbox_container import ContainerSandbox
 from sheath.tools.code import run_python
-from sheath.tools.files import write_file
+from sheath.tools.deliver import publish_file, publish_handle
+from sheath.tools.files import edit_file, list_files, read_file, write_file
+from sheath.tools.search import search
 from tests.test_sandbox import (
     _HOSTILE_VALUES,
     HOSTILE_OUTPUT,
@@ -654,3 +659,75 @@ def test_a_container_left_running_is_removed_before_a_confined_run(team):
         assert name not in left
     finally:
         subprocess.run([_RUNTIME, "rm", "-f", name], capture_output=True)
+
+
+# --- a script of another session swaps a folder for a link --------------------------------------
+
+_SWAPPING = """
+import ctypes, os, shutil, sys
+name, outside = sys.argv[1:]
+spare = name + ".spare"
+exchange = ctypes.CDLL(None).renameat2      # both names change places at one instant
+swaps = 0
+
+def attempt(do, *args):
+    try:
+        do(*args)
+    except OSError:                         # the host was there just now
+        pass
+
+def fill():
+    with open(name + "/f.txt", "x") as f:
+        f.write("own needle")
+
+while not os.path.exists("stop"):
+    if not os.path.islink(name):
+        attempt(os.mkdir, name)
+        attempt(fill)
+        if not os.path.islink(spare):
+            shutil.rmtree(spare, ignore_errors=True)
+            attempt(os.symlink, outside, spare)
+    swaps += exchange(-100, name.encode(), -100, spare.encode(), 2) == 0
+emit(swaps)
+"""
+
+
+@pytest.mark.parametrize("name", ["d", "outputs"])
+def test_tools_stay_inside_while_another_session_swaps_a_folder(croot, name):
+    root, outside = croot / "root", croot / "outside"
+    outside.mkdir()
+    before = {"f.txt": "SECRET needle", "only-outside.txt": "SECRET needle"}
+    for file, content in before.items():
+        (outside / file).write_text(content)
+    published = []
+    config = SheathConfig(root_dir=root, sandbox=SandboxConfig(backend="container", timeout_s=300))
+    attacker = Session.create(config)
+    session = Session.create(config, on_publish=lambda pf: published.append(pf.path.read_text()))
+    handle = session.store.put("stored", source="t").id
+    tools = {
+        "d": [(3000, lambda: write_file(session, "d/new.txt", "evil")),
+              (3000, lambda: edit_file(session, "d/f.txt", "needle", "needle!")),
+              (3000, lambda: publish_file(session, "d/f.txt")),
+              (3000, lambda: read_file(session, "d/f.txt")),
+              (3000, lambda: list_files(session, "d")),
+              (60, lambda: search(session, "needle"))],
+        "outputs": [(3000, lambda: publish_handle(session, handle, name="f.txt"))]}[name]
+    with ThreadPoolExecutor() as pool:
+        swapping = pool.submit(run_python, attacker, _SWAPPING, args=[name, str(outside)])
+        try:
+            while not swapping.done() and not (root / name).is_symlink():
+                time.sleep(0.001)
+            for tries, use in tools:
+                for _ in range(tries):
+                    try:
+                        said = use()
+                    except (OSError, ValueError):
+                        said = None
+                    assert not any(s in f"{said} {published}" for s in ("SECRET", "only-outside"))
+                    published.clear()
+                assert {p.name: p.read_text() for p in outside.iterdir()} == before
+            assert not swapping.done(), swapping.result()
+        finally:
+            (root / "stop").touch()
+    out = swapping.result()
+    assert out["error"] is None and out["result"] > 100, out

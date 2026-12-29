@@ -72,6 +72,22 @@ When upgrading:
 - **Behavior change:** the `agui` extra requires `agent-framework-ag-ui` below 1.10. sheath uses
   private parts of it, so each new minor version is tested first.
 
+### Workspaces that sessions share
+- **Fix (security):** when two sessions used the same `root_dir`, a script of one could swap a
+  folder for a symbolic link just when a tool of the other used it, and so make the host write,
+  read or publish files outside the workspace. Now `read_file`, `list_files`, `write_file`,
+  `edit_file`, `search`, `read_document`, `publish_file`, `publish_handle`, the folders made for
+  sub-agents, `Result.files` and the removal of a workspace never follow a link put there
+  meanwhile. Conversations each have a workspace of their own, so this concerned only one-shot runs
+  and `Session`s given the same root. Still don't put one session's root inside another's.
+- **Behavior change:** `search` uses its slower Python scan while another session's script runs in
+  the workspace, or where file locks don't work. While ripgrep runs, a script of another session
+  that is to start waits. Without ripgrep, a `glob` that ends in `**` now finds files.
+- **Behavior change:** `list_files`, `Result.files` and the Python scan of `search` go 64 folders
+  deep and leave out paths over 1024 bytes. The two tools say how many they left out.
+- **Behavior change:** a handle recorded in a workspace's manifest with a file outside `handles/`
+  and `inputs/`, which sheath itself never writes, is not restored.
+
 ### MCP, containers and dataframes
 - **Fix:** the error for an MCP server that can't be connected gives the server's name (before,
   only a Python object's address).
