@@ -12,14 +12,16 @@ the root, base, pattern, flags, glob and match cap. Prints one JSON object on st
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
-import stat
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from sheath import workspace
+from sheath.nofollow import open_file, walk_files
 from sheath.tools.search import (_MAX_LINE_CHARS as MAX_LINE_CHARS,
                                  _MAX_SEARCH_FILE_BYTES as MAX_SEARCH_FILE_BYTES,
                                  _STATE_DIR as STATE_DIR,
@@ -38,26 +40,30 @@ def scan(root: Path, base: Path, pattern: str, ignore_case: bool, max_matches: i
         rx = re.compile(pattern, flags)
     except re.error as e:  # match the rg path: invalid regex -> ValueError
         raise ValueError(f"invalid search pattern: {e}") from e
-    files = [base] if base.is_file() else sorted(base.rglob(glob or "*"))
+    # As Path.rglob has it, but matched on the paths found: globbing opens folders by name.
+    tests = [None, *_compile_glob(glob or "*")]
     hits: list[dict] = []
-    real_root = root.resolve()
+    unreached = 0
     state = workspace.ProtectedFiles(root, (STATE_DIR,))
-    for f in files:
+
+    def beyond(path: Path) -> None:
+        nonlocal unreached
+        unreached += state.holding(path) is None
+
+    for f in walk_files(root, base, beyond):
+        if f != base and not _matches(f.relative_to(base).parts, tests):
+            continue
+        rel = f.relative_to(root).as_posix()
         try:
-            if not f.resolve().is_relative_to(real_root):
-                continue                   # never read outside the root (links, odd globs)
-            st = os.lstat(f)               # lstat: a link is skipped, never followed
-            if state.holding(f, st) is not None:
-                continue                   # harness state, under any name
-            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_SEARCH_FILE_BYTES:
-                continue
-            fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                os.close(fd)
-                continue
-            rel = f.relative_to(root).as_posix()
+            fd = open_file(root, f, os.O_RDONLY, rel)
+        except (OSError, ValueError):          # gone, unreadable, or a link by now
+            continue
+        try:
             found = 0
             with open(fd, encoding="utf-8", newline="") as fh:
+                st = os.fstat(fd)
+                if state.holding(f, st) is not None or st.st_size > MAX_SEARCH_FILE_BYTES:
+                    continue                   # harness state under any name, or too large
                 for lineno, line in enumerate(
                         workspace.iter_bounded_lines(fh, MAX_LINE_CHARS), start=1):
                     m = rx.search(line)
@@ -77,7 +83,25 @@ def scan(root: Path, base: Path, pattern: str, ignore_case: bool, max_matches: i
             hits.append({"file": rel} if output == "files" else {"file": rel, "count": found})
             if len(hits) >= max_matches:
                 return hits
+    if unreached:
+        hits.append({"note": f"{unreached} folders or files not searched. If they are too deep, "
+                             "search a folder further down; if their path is too long, first move "
+                             "them nearer to the workspace root with run_python"})
     return hits
+
+
+def _compile_glob(glob: str) -> list[Callable[[str], object] | None]:
+    """A test for each part of the path that ``glob`` describes, ``None`` for ``**``."""
+    parts = [part for part in re.sub("/+", "/", glob).split("/") if part != "."]
+    return [None if part == "**" else re.compile(fnmatch.translate(part)).match for part in parts]
+
+
+def _matches(path: tuple[str, ...], tests: list[Callable[[str], object] | None]) -> bool:
+    if not tests:
+        return not path
+    if tests[0] is None:
+        return any(_matches(path[i:], tests[1:]) for i in range(len(path) + 1))
+    return bool(path) and bool(tests[0](path[0])) and _matches(path[1:], tests[1:])
 
 
 def main(argv: list[str]) -> int:

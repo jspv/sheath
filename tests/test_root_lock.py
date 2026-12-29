@@ -383,6 +383,45 @@ def test_each_container_is_recorded_while_it_may_run(root, runtime, kind, confin
     assert name in argv and _records(root) == []
 
 
+def test_scripts_are_kept_out_only_while_none_runs(root, runtime):
+    with root_lock.scripts_kept_out(root) as alone:
+        assert alone and not _free(root, alone=False)
+        with root_lock.scripts_kept_out(root) as another:
+            assert not another
+    assert _free(root, alone=True)
+
+    def running(argv):
+        started = time.monotonic()
+        with root_lock.scripts_kept_out(root) as alone:
+            seen.append((alone, time.monotonic() - started < 0.5))
+
+    seen = []
+    runtime.on["start"] = running
+    _box(root).run_code("1")
+    assert seen == [(False, True)]
+    with pytest.raises(ValueError, match="as it is"), root_lock.scripts_kept_out(root):
+        raise ValueError("as it is")
+    assert _free(root, alone=True)
+
+
+def test_scripts_may_run_if_a_container_was_left_or_locks_do_not_work(root, monkeypatch):
+    name = "sheath-" + "ab" * 8
+    root_lock.record_container(root, name, "podman")
+    with root_lock.scripts_kept_out(root) as alone:
+        assert not alone
+    root_lock.forget_container(root, name)
+    with root_lock.scripts_kept_out(root) as alone:
+        assert alone
+    with monkeypatch.context() as patch:
+        patch.setattr(root_lock.fcntl, "flock",
+                      lambda fd, op: (_ for _ in ()).throw(OSError(errno.ENOTSUP, "no")))
+        with root_lock.scripts_kept_out(root) as alone:
+            assert not alone
+    shutil.rmtree(root / ".sheath/locks")
+    with root_lock.scripts_kept_out(root) as alone:
+        assert not alone
+
+
 def test_a_container_left_by_a_dead_process_is_removed_first(root, runtime):
     name = "sheath-" + "ab" * 8
     root_lock.record_container(root, name, "docker")

@@ -7,6 +7,8 @@ import builtins
 import io
 import itertools
 import os
+import shutil
+import sys
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -20,8 +22,10 @@ from sheath.nofollow import make_folder
 from sheath.paths import safe_path
 from sheath.sandbox import ExecResult
 from sheath.session import _remove_root_locked
+from sheath.tools._search_worker import scan
 from sheath.tools.deliver import publish_file, publish_handle
 from sheath.tools.documents import read_document
+from sheath.tools.search import search
 
 _STEPS = ("open", "stat", "lstat", "scandir", "listdir", "mkdir", "chmod", "replace", "rename",
           "unlink", "link", "readlink")
@@ -172,6 +176,28 @@ def test_read_document(at_every_step):
     results = at_every_step("d", lambda session, host: read_document(
         session, "d/deep/f.txt", convert=lambda path: Path(path).read_text()))
     assert _refused(results)
+
+
+@pytest.mark.parametrize("base, glob", [("", None), ("d", None), ("d/deep", None),
+                                        ("d/f.txt", None), ("", "d/*.txt"), ("", "**/deep/*")])
+def test_the_scan_of_search(at_every_step, base, glob):
+    results = at_every_step("d", lambda session, host: scan(
+        session.root, session.root / base, "data", False, 100, glob))
+    assert results[-1]
+
+
+@pytest.mark.parametrize("output", ["hits", "files"])
+def test_search_without_ripgrep(at_every_step, monkeypatch, output):
+    module = sys.modules["sheath.tools.search"]
+    monkeypatch.setattr(module, "_search_python", lambda root, base, pattern, ignore_case, most,
+                        glob, output: scan(root, base, pattern, ignore_case, most, glob, output))
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    results = at_every_step("d", lambda session, host: search(
+        session, "data", "d", context=output == "hits", output=output))
+    assert len(results[-1]) == 2
+    # A file that can't be opened again to check it is reported without what was found in it.
+    assert any(isinstance(r, list) and {"file": "d/f.txt", "error": "could not be checked"} in r
+               for r in results)
 
 
 def test_checking_a_file_that_a_search_found(at_every_step):

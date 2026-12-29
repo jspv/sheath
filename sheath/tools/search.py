@@ -18,8 +18,10 @@ from pathlib import Path
 from .. import workspace
 from ..handles import (HandleFileCheck, HandleTamperedError, HandleUncheckedError,
                        file_signature)
+from ..nofollow import open_file, stat_at
 from ..paths import safe_path
 from ..procio import run_bounded
+from ..root_lock import scripts_kept_out
 from ..session import Session
 
 _MAX_MATCHES = 1000
@@ -93,8 +95,9 @@ def search(session: Session, pattern: str, path: str = ".", glob: str | None = N
     Both backends see what ``list_files`` lists: every regular file under ``path``, hidden
     and ignore-listed paths included (a ``.git/`` directory too), except the root's
     ``.sheath/`` and hard links to files in it. Uses ripgrep if installed, else a Python scan
-    (also if a file in ``.sheath/`` has another name). Links, special files and
-    files over 50 MiB are skipped.
+    (also if a file in ``.sheath/`` has another name, or while a script of another session may
+    be running in the root). Links, special files and files over 50 MiB are skipped. The Python
+    scan ends with a ``note`` if some files lie too deep to reach.
 
     A handle's file altered after the handle was created yields only ``{"file", "error"}``,
     as does a file with matches that could not then be checked; these are listed first. A
@@ -107,30 +110,48 @@ def search(session: Session, pattern: str, path: str = ".", glob: str | None = N
     if context and output != "hits":
         raise ValueError("context applies only to output='hits'")
     _check_glob(glob)
+    rg = shutil.which("rg")
     with session.file_io():
-        base = safe_path(session.root, path or ".")  # "" / None -> the root
-        mode = os.stat(base).st_mode
-        if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
-            raise ValueError(f"not a regular file or directory: {path!r}")
-        state = workspace.ProtectedFiles(session.root, (_STATE_DIR,))
-        if state.holding(base, os.stat(base)) is not None:
-            return []   # ripgrep searches an explicit path even when a glob excludes it
         check = session.store.file_check()   # before the scan, to see changes during it
-        rg = shutil.which("rg")
-        # ripgrep goes by name only. Withholding its hits afterwards would still tell whether
-        # a file matched, so state files under other names need the scan that skips them.
-        if rg and state.names_suffice():
-            hits = _search_rg(rg, session.root, base, pattern, glob, ignore_case, max_matches,
-                              output)
-        else:
+        hits = None
+        if rg:
+            # ripgrep opens folders by name, so a script could lead it out of the root through a
+            # link. The path is checked in here too: none can change it any more.
+            with scripts_kept_out(session.root) as alone:
+                if alone:
+                    base, state = _search_base(session, path)
+                    if base is None:
+                        return []
+                    # It also goes by name only. Withholding its hits afterwards would still tell
+                    # whether a file matched, so state files under other names need the scan that
+                    # skips them.
+                    if state.names_suffice():
+                        hits = _search_rg(rg, session.root, base, pattern, glob, ignore_case,
+                                          max_matches, output)
+        if hits is None:
+            base, _ = _search_base(session, path)
+            if base is None:
+                return []
             hits = _search_python(session.root, base, pattern, ignore_case, max_matches, glob,
                                   output)
-        hits, checked = _withhold_altered(hits, check)
+        notes = [hit for hit in hits if "note" in hit]
+        hits, checked = _withhold_altered([hit for hit in hits if "note" not in hit], check)
         if context:
             _add_context(session.root, hits, context, checked)
         for hit in hits:   # until here "file" is the name as the filesystem has it
             hit["file"] = os.fsencode(hit["file"]).decode("utf-8", errors="replace")
-        return _fit(hits)
+        return _fit(hits) + notes
+
+
+def _search_base(session: Session, path: str) -> tuple[Path | None, workspace.ProtectedFiles]:
+    """The file or folder to search, or ``None`` for one in sheath's own state."""
+    base = safe_path(session.root, path or ".")  # "" / None -> the root
+    st = stat_at(session.root, base)
+    if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+        raise ValueError(f"not a regular file or directory: {path!r}")
+    state = workspace.ProtectedFiles(session.root, (_STATE_DIR,))
+    # ripgrep searches an explicit path even when a glob excludes it.
+    return (None if state.holding(base, st) is not None else base), state
 
 
 def _withhold_altered(hits: list[dict], check: HandleFileCheck) -> tuple[list[dict], dict]:
@@ -172,11 +193,8 @@ def _add_context(root: Path, hits: list[dict], context: int, checked: dict) -> N
         need = {n for h in file_hits for n in range(h["line"] - context, h["line"] + context + 1)}
         last = max(need)
         try:
-            fd = os.open(safe_path(root, root / rel), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = open_file(root, root / rel, os.O_RDONLY, rel)
         except (OSError, ValueError):
-            continue
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            os.close(fd)
             continue
         with open(fd, encoding="utf-8", errors="replace", newline="") as fh:
             for lineno, line in enumerate(workspace.iter_bounded_lines(fh, _MAX_LINE_CHARS),

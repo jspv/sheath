@@ -1,9 +1,11 @@
 import importlib
 import os
+from pathlib import Path
 
 import pytest
 
 from sheath import SheathConfig, PathEscapesRootError, Session
+from sheath.root_lock import RootLock, WorkspaceBusyError
 from sheath.tools.files import list_files, write_file
 from sheath.tools.search import _search_python, search
 
@@ -615,9 +617,9 @@ def _report_undecodable(monkeypatch, backend, real_name=None):
         from sheath import handles
 
         for module in (handles, search_module):
-            resolve = module.safe_path
-            monkeypatch.setattr(module, "safe_path", lambda root, path, resolve=resolve:
-                                resolve(root, str(path).replace(_RAW_NAME, real_name)))
+            opening = module.open_file
+            monkeypatch.setattr(module, "open_file", lambda root, path, *args, opening=opening:
+                                opening(root, Path(str(path).replace(_RAW_NAME, real_name)), *args))
 
 
 @pytest.mark.parametrize("output", ["hits", "files", "count"])
@@ -719,3 +721,83 @@ def test_search_never_reads_state_through_another_name(tmp_path, monkeypatch, fa
         os.rename(sess.root / ".sheath", sess.root / ".Sheath")
         assert [h["file"] for h in search(sess, "needle", output=output)] == [
             "outputs/z.txt", "outputs/z2.txt"]
+
+
+# -- ripgrep only while no script of another session can run ------------------------------
+
+@pytest.mark.skipif(__import__("shutil").which("rg") is None, reason="ripgrep not on PATH")
+def test_ripgrep_runs_only_while_scripts_are_kept_out(tmp_path, monkeypatch):
+    sess = _session(tmp_path)
+    _seed(sess)
+    used = []
+
+    def spy(name):
+        real = getattr(search_module, name)
+
+        def call(*args, **kwargs):
+            try:
+                RootLock(sess.root).hold(alone=False, wait_s=0)
+            except WorkspaceBusyError:
+                used.append((name, "alone"))
+            else:
+                used.append((name, "not alone"))
+            return real(*args, **kwargs)
+        monkeypatch.setattr(search_module, name, call)
+
+    for name in ("safe_path", "_search_rg", "_search_python"):
+        spy(name)
+    hits = search(sess, "alpha", context=1)
+    # The path is checked in there too: a script could change it before.
+    assert used == [("safe_path", "alone"), ("_search_rg", "alone")]
+    used.clear()
+    running = RootLock(sess.root)
+    running.hold(alone=False, wait_s=0)
+    try:
+        assert search(sess, "alpha", context=1) == sorted(hits, key=lambda hit: hit["file"])
+    finally:
+        running.release()
+    assert used == [("safe_path", "not alone"), ("_search_python", "not alone")]
+
+
+@pytest.mark.parametrize("where", ["d", "d/deep"])
+def test_the_scan_refuses_a_folder_swapped_after_the_check(tmp_path, monkeypatch, where):
+    _force_fallback(monkeypatch)
+    sess = _session(tmp_path)
+    outside = tmp_path / "outside"
+    (outside / "deep").mkdir(parents=True)
+    (outside / "deep/f.txt").write_text("needle secret")
+    write_file(sess, "d/deep/f.txt", "needle")
+    real = search_module._search_python
+
+    def swap_first(*args):
+        (sess.root / "d").rename(sess.root / "moved")
+        (sess.root / "d").symlink_to(outside)
+        return real(*args)
+
+    monkeypatch.setattr(search_module, "_search_python", swap_first)
+    with pytest.raises(ValueError, match="link"):
+        search(sess, "needle", path=where)
+
+
+def test_the_scan_says_what_it_could_not_reach(tmp_path, monkeypatch):
+    _force_fallback(monkeypatch)
+    sess = _session(tmp_path)
+    write_file(sess, "a.txt", "needle\n")
+    write_file(sess, "deep/" + "n/" * 70 + "f.txt", "needle\n")
+    found, note = search(sess, "needle", output="files")
+    assert found == {"file": "a.txt"} and "1 folders or files not searched" in note["note"]
+    assert search(sess, "needle", path="deep/" + "n/" * 20, output="count") == [
+        {"file": "deep/" + "n/" * 70 + "f.txt", "count": 1}]
+    assert search(sess, "needle", max_matches=1, output="files") == [{"file": "a.txt"}]
+
+
+@pytest.mark.parametrize("glob, found", [
+    ("*.txt", ["a/b/c.txt", "a/c.txt", "c.txt"]), ("a/*.txt", ["a/c.txt"]),
+    ("a/**/*.txt", ["a/b/c.txt", "a/c.txt"]), ("b/*", ["a/b/c.txt"]), ("a", []), ("a/", []),
+    ("[!a]", []), ("**", ["a/b/c.txt", "a/c.txt", "c.txt"]), ("C.txt", [])])
+def test_globs_of_the_scan(tmp_path, monkeypatch, glob, found):
+    _force_fallback(monkeypatch)
+    sess = _session(tmp_path)
+    for rel in ("c.txt", "a/c.txt", "a/b/c.txt"):
+        write_file(sess, rel, "needle\n")
+    assert [h["file"] for h in search(sess, "needle", glob=glob)] == found

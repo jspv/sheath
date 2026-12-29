@@ -4,7 +4,8 @@ Two sessions, in one process or several, can be pinned to the same root, and a s
 can write in all of it. The mounts of a sub-agent's run are made by name, so a script of another
 session could meanwhile swap one of those paths for a link, on either side of the mount.
 ``RootLock`` prevents that: every container run holds it shared while its script may run, and a
-sub-agent's run holds it alone while its mounts are made.
+sub-agent's run holds it alone while its mounts are made. A search with ripgrep, which opens
+files by name, holds it alone too.
 
 A process that dies loses its lock, but its container may go on. So each run also records its
 container, for the next sub-agent's run to remove.
@@ -23,6 +24,8 @@ import re
 import stat
 import time
 import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import workspace
@@ -175,6 +178,26 @@ def join(root: Path | str) -> None:
         raise
     except OSError:
         pass
+
+
+@contextmanager
+def scripts_kept_out(root: Path) -> Iterator[bool]:
+    """Yield whether no container of any session runs a script in ``root`` for the length of the
+    block; one that is to start waits. This itself never waits: it yields ``False`` if a script
+    may be running, if another session is making mounts or searching, or if locks don't work
+    here. Call with the session's own sandbox lock held. Only sessions with the container
+    sandbox take part."""
+    lock = RootLock(root)
+    try:
+        try:
+            lock.hold(alone=True, wait_s=0)
+            # One of a process that died may go on without a lock.
+            alone = not recorded_containers(root)
+        except (OSError, ValueError, workspace.WorkspaceTamperedError):
+            alone = False
+        yield alone
+    finally:
+        lock.release()
 
 
 # --- containers that may be running ----------------------------------------------------------------
