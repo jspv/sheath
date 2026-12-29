@@ -19,6 +19,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath
 
+from .nofollow import folder_at
 from .paths import validate_segment
 
 PROTECTED_DIRS: tuple[str, ...] = ("handles", "inputs", ".scripts", ".sheath")
@@ -334,24 +335,6 @@ def _mount_parts(rel: str) -> tuple[str, ...]:
     return parts
 
 
-def _open_folder(name: str | Path, parent: int | None = None) -> int:
-    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-
-
-@contextmanager
-def _folder_at(root: Path, parts: tuple[str, ...]) -> Iterator[int]:
-    """A descriptor of the folder ``parts`` under ``root``, reached without following a link."""
-    fd = _open_folder(root)
-    try:
-        for part in parts:
-            inner = _open_folder(part, fd)
-            os.close(fd)
-            fd = inner
-        yield fd
-    finally:
-        os.close(fd)
-
-
 def _make_writable(root: Path, parts: tuple[str, ...], *, folder: bool,
                    made: list[tuple[str, ...]]) -> os.stat_result:
     """Check every part of a path under ``root`` without following a link, and make those that
@@ -359,7 +342,7 @@ def _make_writable(root: Path, parts: tuple[str, ...], *, folder: bool,
     for depth, name in enumerate(parts, start=1):
         shown = "/".join(parts[:depth])
         last = depth == len(parts)
-        with _folder_at(root, parts[:depth - 1]) as parent:
+        with folder_at(root, parts[:depth - 1]) as parent:
             try:
                 st = os.stat(name, dir_fd=parent, follow_symlinks=False)
             except FileNotFoundError:
@@ -415,7 +398,7 @@ def prepare_writable(root: Path, scope: tuple[str, ...], *,
 
 def _remove_empty(root: Path, parts: tuple[str, ...]) -> None:
     """Remove a file or folder under ``root`` if it is empty, without following a link."""
-    with suppress(OSError), _folder_at(root, parts[:-1]) as parent:
+    with suppress(OSError, ValueError), folder_at(root, parts[:-1]) as parent:
         st = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
         if stat.S_ISDIR(st.st_mode):
             os.rmdir(parts[-1], dir_fd=parent)   # refuses one that holds anything

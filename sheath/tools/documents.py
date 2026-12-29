@@ -26,11 +26,12 @@ import httpx
 
 from .. import workspace
 from ..egress import BlockedAddressError, guarded_fetch
+from ..nofollow import open_file
 from ..paths import PathEscapesRootError, safe_path
 from ..sandbox import SandboxQuarantinedError
 from ..session import Session
 from ..status import report_progress
-from .files import _open_checked, _refusing_altered, _StateGuard
+from .files import _refusing_altered, _StateGuard
 
 _USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -116,7 +117,7 @@ def _snapshot(session: Session, source: str) -> Path:
     with session.file_io():
         target = safe_path(session.root, source)
         guard = _StateGuard(session, target, source)
-        fd = _open_checked(target, os.O_RDONLY, source)
+        fd = open_file(session.root, target, os.O_RDONLY, source)
         check = session.store.file_check()   # before the copy, to see changes during it
         with open(fd, "rb") as src:
             guard.check(src.fileno())

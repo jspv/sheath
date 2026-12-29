@@ -1,3 +1,4 @@
+import contextlib
 import os
 import threading
 import time
@@ -588,3 +589,192 @@ def test_list_files_skips_state_dir_however_it_is_spelled(tmp_path):
         assert list_files(sess, ".SHEATH") == []
         os.rename(sess.root / ".sheath", sess.root / ".Sheath")
         assert not any(p.lower().startswith(".sheath") for p in list_files(sess))
+
+
+# --- a folder swapped for a link between the check and the use ---------------------------
+# What a script of another session on the same root can do at any moment.
+
+@pytest.fixture
+def swapped(tmp_path, monkeypatch):
+    """``swapped(rel, after, to)``: once ``after`` (a function of the files module) returns, the
+    path ``rel`` is a link to ``to``, by default a folder outside. Nothing there may change."""
+    sess = _session(tmp_path)
+    outside = tmp_path / "outside"
+    for folder in (outside, outside / "deep"):
+        folder.mkdir()
+        (folder / "f.txt").write_text("secret data\n")
+
+    def tree(top):
+        return {p: (p.lstat().st_mode, p.read_bytes() if p.is_file() else None)
+                for p in top.rglob("*")}
+
+    def arrange(rel, after="safe_path", to=outside):
+        import sheath.tools.files as files
+        real = getattr(files, after)
+
+        def then_swap(*args, **kwargs):
+            result = real(*args, **kwargs)
+            path = sess.root / rel
+            if not path.is_symlink():
+                if path.exists():
+                    path.rename(tmp_path / "moved")
+                path.symlink_to(to)
+                swaps.append(rel)
+            return result
+
+        monkeypatch.setattr(files, after, then_swap)
+        return sess
+
+    swaps = []
+    before = tree(outside)
+    yield arrange
+    assert swaps and tree(outside) == before
+
+
+def _fill(tmp_path):
+    for rel in ("d/f.txt", "d/deep/f.txt"):
+        path = tmp_path / "r" / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("own data\n")
+
+
+@pytest.mark.parametrize("rel, part", [("d/f.txt", "d"), ("d/deep/f.txt", "d"),
+                                       ("d/deep/f.txt", "d/deep"), ("d/f.txt", "d/f.txt")])
+@pytest.mark.parametrize("tool", ["read", "write", "edit"])
+def test_file_tools_refuse_a_part_swapped_for_a_link(tmp_path, swapped, tool, rel, part):
+    _fill(tmp_path)
+    to = tmp_path / "outside" / ("f.txt" if part == rel else "")
+    sess = swapped(part, to=to)
+    with pytest.raises(ValueError, match="link") as error:
+        if tool == "read":
+            read_file(sess, rel)
+        elif tool == "write":
+            write_file(sess, rel, "evil")
+        else:
+            edit_file(sess, rel, "data", "evil")
+    assert "secret" not in str(error.value)
+
+
+@pytest.mark.parametrize("tool, after", [("write", "check_write"), ("write", "_check_overwrite"),
+                                         ("edit", "check_write"), ("edit", "_written_by_other")])
+@pytest.mark.parametrize("part", ["d", "d/deep"])
+def test_writes_refuse_a_folder_swapped_at_a_later_moment(tmp_path, swapped, tool, after, part):
+    _fill(tmp_path)
+    sess = swapped(part, after)
+    with pytest.raises(ValueError, match="link"):
+        if tool == "write":
+            write_file(sess, "d/deep/f.txt", "evil")
+        else:
+            edit_file(sess, "d/deep/f.txt", "data", "evil")
+
+
+@pytest.mark.parametrize("tool, after", [("write", "_check_overwrite"),
+                                         ("edit", "_written_by_other")])
+def test_writes_replace_a_link_put_at_the_name_itself(tmp_path, swapped, tool, after):
+    _fill(tmp_path)
+    sess = swapped("d/f.txt", after, tmp_path / "outside/f.txt")
+    if tool == "write":
+        write_file(sess, "d/f.txt", "new data\n")
+    else:
+        edit_file(sess, "d/f.txt", "own", "new")
+    assert not (sess.root / "d/f.txt").is_symlink()
+    assert (sess.root / "d/f.txt").read_text() == "new data\n"
+
+
+@pytest.mark.parametrize("part", ["new", "new/er"])
+def test_write_file_refuses_a_missing_folder_that_appears_as_a_link(tmp_path, swapped, part):
+    sess = swapped(part)
+    (sess.root / part).parent.mkdir(exist_ok=True)
+    with pytest.raises(ValueError, match="link"):
+        write_file(sess, "new/er/folder/f.txt", "evil")
+
+
+@pytest.mark.parametrize("tool", ["read", "write", "edit", "list"])
+@pytest.mark.parametrize("protected", ["handles", "inputs", ".scripts", ".sheath"])
+def test_file_tools_refuse_a_swap_to_a_protected_folder(tmp_path, swapped, tool, protected):
+    _fill(tmp_path)
+    inside = tmp_path / "r" / protected
+    sess = swapped("d", to=inside)
+    (inside / "f.txt").write_text("state data\n")
+    names = sorted(os.listdir(inside))
+    with pytest.raises(ValueError, match="link"):
+        if tool == "read":
+            read_file(sess, "d/f.txt")
+        elif tool == "write":
+            write_file(sess, "d/f.txt", "evil")
+        elif tool == "edit":
+            edit_file(sess, "d/f.txt", "data", "evil")
+        else:
+            list_files(sess, "d")
+    assert sorted(os.listdir(inside)) == names
+    assert (inside / "f.txt").read_text() == "state data\n"
+
+
+@pytest.mark.parametrize("path, part", [("d", "d"), ("d/deep", "d"), ("d/deep", "d/deep"),
+                                        ("d/f.txt", "d"), ("d/f.txt", "d/f.txt")])
+def test_list_files_refuses_a_part_swapped_for_a_link(tmp_path, swapped, path, part):
+    _fill(tmp_path)
+    to = tmp_path / "outside" / ("f.txt" if part == "d/f.txt" else "")
+    sess = swapped(part, to=to)
+    with pytest.raises(ValueError, match="link"):
+        list_files(sess, path)
+
+
+def test_list_files_skips_a_folder_swapped_during_the_walk(tmp_path, monkeypatch):
+    sess = _session(tmp_path)
+    _fill(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("x")
+    real, seen = os.scandir, []
+    folder = os.stat(sess.root / "d")
+
+    def scan_then_swap(path="."):
+        if not os.path.samestat(os.stat(path), folder):
+            return real(path)
+        if not seen:   # any later scan of the folder also ends just before the swap
+            seen.extend(real(path))
+            (sess.root / "d/deep").rename(tmp_path / "moved")
+            (sess.root / "d/deep").symlink_to(outside)
+        return contextlib.nullcontext(seen)
+
+    monkeypatch.setattr(os, "scandir", scan_then_swap)
+    assert list_files(sess, "d") == ["d/f.txt"]
+    assert seen
+
+
+def test_file_tools_still_use_a_link_that_stays_inside(tmp_path):
+    sess = _session(tmp_path)
+    _fill(tmp_path)
+    (sess.root / "alias").symlink_to(sess.root / "d")
+    (sess.root / "one.txt").symlink_to(sess.root / "d/f.txt")
+    assert read_file(sess, "alias/f.txt") == read_file(sess, "one.txt") == "own data\n"
+    assert write_file(sess, "alias/new/g.txt", "x") == "wrote 1 bytes to d/new/g.txt"
+    edit_file(sess, "one.txt", "own", "our")
+    assert (sess.root / "one.txt").is_symlink()
+    assert (sess.root / "d/f.txt").read_text() == "our data\n"
+    assert list_files(sess, "alias") == ["d/deep/f.txt", "d/f.txt", "d/new/g.txt"]
+
+
+def test_list_files_order_and_paths_with_nothing_to_list(tmp_path):
+    sess = _session(tmp_path)
+    for rel in ("a/z.txt", "a.txt", "a-b/c.txt", "B.txt", ".hidden/x"):
+        write_file(sess, rel, "x")
+    assert list_files(sess) == [".hidden/x", "B.txt", "a/z.txt", "a-b/c.txt", "a.txt"]
+    os.mkfifo(sess.root / "pipe")
+    assert list_files(sess, "missing") == list_files(sess, "pipe") == []
+    assert list_files(sess, "a.txt/x") == []
+
+
+def test_errors_for_a_missing_file_and_a_file_in_the_way(tmp_path):
+    sess = _session(tmp_path)
+    write_file(sess, "a.txt", "x")
+    with pytest.raises(FileNotFoundError, match="r/no/f.txt'"):
+        read_file(sess, "no/f.txt")
+    with pytest.raises(NotADirectoryError, match="r/a.txt/f.txt'"):
+        read_file(sess, "a.txt/f.txt")
+    with pytest.raises(FileExistsError, match="r/a.txt'"):
+        write_file(sess, "a.txt/f.txt", "x")
+    for tool in (lambda: read_file(sess, "."), lambda: write_file(sess, ".", "x")):
+        with pytest.raises(ValueError, match="not a regular file: '.'"):
+            tool()

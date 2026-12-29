@@ -1,17 +1,16 @@
 """File tools, all confined to the session root via safe_path.
 
 Every tool holds the session's io_lock (via ``Session.file_io``, which also refuses while
-the sandbox is quarantined), so no sandboxed code runs between a path check and its use, and reads only regular files with bounded memory.
+the sandbox is quarantined), so none of its own sandboxed code runs meanwhile. A script of
+another session on the same root can, so a checked path is used only through ``nofollow``. Only
+regular files are read, with bounded memory.
 """
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import os
 import re
-import secrets
-import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -19,6 +18,7 @@ from pathlib import Path
 from .. import status, workspace
 from ..delegation import check_write
 from ..handles import HandleTamperedError
+from ..nofollow import folder_at, open_file, replace_file, walk_files
 from ..paths import safe_path
 from ..session import Session
 
@@ -31,23 +31,6 @@ _EDIT_PREVIEW_LINES = 3             # context lines either side of an edit in th
 _EDIT_PREVIEW_CHARS = 4000
 _MAX_REPORTED_LINES = 5             # line numbers named when `old` is ambiguous
 _LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+\Z")  # read_file's line breaks
-
-
-def _open_checked(target, flags: int, shown: str) -> int:
-    """Open ``target`` once, never following a final symlink and never blocking on a FIFO,
-    and confirm on the descriptor itself that it is a regular file."""
-    try:
-        fd = os.open(target, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644)
-    except OSError as e:
-        if e.errno == errno.ELOOP:
-            raise ValueError(f"{shown!r} is a symlink; refusing to follow it") from e
-        if e.errno in (errno.EISDIR, errno.ENXIO, errno.ENODEV):
-            raise ValueError(f"not a regular file: {shown!r}") from e
-        raise
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-        os.close(fd)
-        raise ValueError(f"not a regular file: {shown!r}")
-    return fd
 
 
 class _StateGuard:
@@ -142,7 +125,7 @@ def read_file(session: Session, path: str, start_line: int = 1, limit: int = _DE
     with session.file_io():
         target = safe_path(session.root, path)
         guard = _StateGuard(session, target, path)
-        fd = _open_checked(target, os.O_RDONLY, path)
+        fd = open_file(session.root, target, os.O_RDONLY, path)
         try:
             guard.check(fd)
             rel = target.relative_to(session.root).as_posix()
@@ -203,10 +186,11 @@ def write_file(session: Session, path: str, content: str) -> str:
         rel = target.relative_to(session.root).as_posix()
         check_write(rel)                   # a sub-agent: its folder and grants only
         data = content.encode("utf-8")   # before truncating: a bad string must not empty it
-        target.parent.mkdir(parents=True, exist_ok=True)
+        with folder_at(session.root, target.relative_to(session.root).parts[:-1], make=True):
+            pass
         agent = status.current_agent()
         try:                               # refuse links / non-regular targets as before
-            fd = _open_checked(target, os.O_RDONLY, path)
+            fd = open_file(session.root, target, os.O_RDONLY, path)
         except FileNotFoundError:
             mode, current = None, None     # a new file: the kernel applies the umask
         else:
@@ -216,7 +200,7 @@ def write_file(session: Session, path: str, content: str) -> str:
             finally:
                 os.close(fd)
         _check_overwrite(session, rel, agent, current)
-        _replace_atomically(target, data, mode)
+        replace_file(session.root, target, data, mode)
         _record(session, rel, agent, _sha(data), wrote=True)
     return f"wrote {len(data)} bytes to {rel}"
 
@@ -235,21 +219,16 @@ def list_files(session: Session, path: str = ".", pattern: str | None = None) ->
         state = workspace.ProtectedFiles(session.root, (workspace.STATE_DIR,))
         if state.holding(base) is not None:
             return []
-        if base.is_file():
-            rel = base.relative_to(session.root).as_posix()
-            return [rel] if matcher is None or matcher.fullmatch(base.name) else []
         out: list[str] = []
         extra = 0
-        for p in sorted(base.rglob("*")):
-            if p.is_symlink() or not p.is_file():
-                continue
-            rel = p.relative_to(session.root)
+        for p in walk_files(session.root, base):
             if state.holding(p) is not None:
                 continue
-            if matcher is not None and not matcher.fullmatch(p.relative_to(base).as_posix()):
+            below = base.name if p == base else p.relative_to(base).as_posix()
+            if matcher is not None and not matcher.fullmatch(below):
                 continue
             if len(out) < _MAX_LISTED:
-                out.append(rel.as_posix())
+                out.append(p.relative_to(session.root).as_posix())
             else:
                 extra += 1
     if extra:
@@ -318,7 +297,7 @@ def edit_file(session: Session, path: str, old: str, new: str,
         check_write(rel)
         agent = status.current_agent()
         guard = _StateGuard(session, target, path)
-        fd = _open_checked(target, os.O_RDONLY, path)
+        fd = open_file(session.root, target, os.O_RDONLY, path)
         try:
             guard.check(fd)   # the reply quotes the file
             st = os.fstat(fd)
@@ -356,7 +335,7 @@ def edit_file(session: Session, path: str, old: str, new: str,
         first = text.index(old)
         updated = text.replace(old, new) if replace_all else text.replace(old, new, 1)
         out = updated.encode("utf-8")
-        _replace_atomically(target, out, st.st_mode)
+        replace_file(session.root, target, out, st.st_mode)
         _record(session, rel, agent, _sha(out), wrote=True)
     return (f"replaced {count if replace_all else 1} occurrence(s) in {rel}\n"
             + _edit_preview(updated, first, len(new)))
@@ -413,43 +392,3 @@ def _edit_preview(text: str, start: int, length: int) -> str:
     if len(out) > _EDIT_PREVIEW_CHARS:
         out = out[:_EDIT_PREVIEW_CHARS] + "\n... [preview truncated]"
     return out
-
-
-def _replace_atomically(target: Path, data: bytes, mode: int | None) -> None:
-    """Write ``data`` beside ``target`` and rename it into place, keeping the permission bits
-    of ``mode`` (never setuid, setgid or sticky: sandboxed code may have set them on the old
-    file). ``mode`` None: a new file, created 0o666 less the umask by the kernel. The process
-    umask is never read or set here: it is process-wide, and this runs in a worker thread."""
-    fd, tmp = _create_temp(target, 0o666 if mode is None else 0o600)
-    try:
-        if mode is not None:
-            os.fchmod(fd, mode & 0o777)
-        view = memoryview(data)
-        while view:
-            view = view[os.write(fd, view):]
-        os.fsync(fd)
-        os.close(fd)
-        fd = -1
-        os.replace(tmp, target)
-    except BaseException:
-        if fd != -1:
-            os.close(fd)
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass                      # keep the original error
-        raise
-
-
-def _create_temp(target: Path, perms: int) -> tuple[int, str]:
-    """Create a fresh temp file beside ``target`` with ``perms`` (less the umask), like
-    ``tempfile.mkstemp`` but without its fixed 0o600."""
-    for _ in range(100):
-        tmp = os.path.join(target.parent,
-                           f".{target.name}.{secrets.token_hex(8)}.tmp")
-        try:
-            return os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
-                           perms), tmp
-        except FileExistsError:
-            continue
-    raise FileExistsError(errno.EEXIST, "no usable temporary name", str(target.parent))
