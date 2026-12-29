@@ -145,9 +145,13 @@ def _parallel_roles(root, clients=None):
         clients=clients, bundles=("code", "files"), sandbox=SandboxConfig(backend="container"),
         files={f"{name}.csv": "amount\n" + "\n".join(map(str, column)) + "\n"
                for name, column in amounts.items()})
-    reports = "\n".join(r for _, r in run.calls("background_agents_get_task_results"))
+    tasks = {re.search(r"\d+", told)[0]: json.loads(arguments)["agent_name"]
+             for arguments, told in run.calls("background_agents_start_task")}
+    reports = {name: "" for name in amounts}
+    for arguments, report in run.calls("background_agents_get_task_results"):
+        reports[tasks[str(json.loads(arguments)["task_id"])]] += report.replace(",", "")
     for name, column in amounts.items():
-        assert str(sum(column)) in reports.replace(",", ""), f"not reported by {name}"
+        assert str(sum(column)) in reports[name], f"{name} did not report its total"
         assert str(sum(column)) in run.answer.replace(",", "")
         saved = (run.root / "agents" / name / "total.txt").read_text()
         assert saved.strip() == str(sum(column))

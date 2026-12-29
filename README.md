@@ -88,7 +88,7 @@ To work on sheath itself, clone the repository and use [`uv`](https://docs.astra
 uv sync
 ```
 
-Built on Microsoft Agent Framework `agent-framework-core>=1.29.0,<1.30` and `agent-framework-openai>=1.19.1` (and `agent-framework-ag-ui>=1.9.0,<1.10` for the AG-UI extra), with MCP SDK 2.x (`mcp>=2.2.0,<3`); the test suite and live tests pass on core 1.29. sheath imports a few private names from `agent-framework-core`, so the upper bound is raised only after a new minor has been tested. The lock includes a few prerelease transitive dependencies, so `pyproject.toml` sets `prerelease = "allow"` for `uv` — no flag is needed.
+Built on Microsoft Agent Framework `agent-framework-core>=1.29.0,<1.30` and `agent-framework-openai>=1.19.1` (and `agent-framework-ag-ui>=1.9.0,<1.10` for the AG-UI extra), with MCP SDK 2.x (`mcp>=2.2.0,<3`); the test suite and live tests pass on core 1.29. sheath uses a few private names of `agent-framework-core` and `agent-framework-ag-ui`, so their upper bounds are raised only after a new minor has been tested. The lock includes a few prerelease transitive dependencies, so `pyproject.toml` sets `prerelease = "allow"` for `uv` — no flag is needed.
 
 In a checkout, the optional extras are:
 
@@ -798,7 +798,7 @@ result = sheath.solve("Split this research into two leads, run them in parallel,
 
 **Shared workspace.** Every sub-agent, spawned or declared, has a folder `agents/<path>/`, and writes only there (its own sub-agents' folders, which sit inside it, included) and in the paths its creator granted with `write_to`; it reads the whole workspace. A spawned sub-agent's grants must lie within what its creator may write (the top agent may grant any path, `"."` for the whole workspace); a declared role's come from the host. `write_file`, `edit_file` and `publish_handle` (which writes `outputs/<name>`) refuse a path outside that scope, checked on the resolved path, so `..` and symlinks cannot leave it; the refusal names where the agent may write. The top agent is unaffected. Within what an agent may write, `write_file` and `edit_file` still refuse to overwrite a file another agent wrote unless the caller has read its current content, and `write_file` is atomic; that guards against accidental lost updates on shared paths, not against an adversary (files written by `run_python` are not tracked, and case or Unicode aliases and hard links are not normalized).
 
-An agent sees, beside each sub-agent it can start that has the `files` or `code` bundle, where that sub-agent may write, and is told to give full paths from the workspace root. If a role's own instructions name a file, write its path that way too: `agents/researcher/notes.md`, not `notes.md`.
+An agent sees, beside each sub-agent it can start that has the `files` or `code` bundle or a grant, where that sub-agent may write, and is told to give full paths from the workspace root. If a role's own instructions name a file, write its path that way too: `agents/researcher/notes.md`, not `notes.md`.
 
 **`run_python` keeps to the same scope** with the `container` sandbox: a sub-agent's code sees the workspace read-only, apart from its folder and grants, and `HOME` is `/tmp`. The `local` sandbox can't enforce this, so there withhold the `code` bundle from sub-agents whose writes must be confined. Things to know:
 

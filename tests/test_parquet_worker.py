@@ -19,6 +19,7 @@ import sys
 import textwrap
 import threading
 import time
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -621,6 +622,20 @@ def test_the_check_uses_the_settings_of_the_host(tmp_path, worker, monkeypatch):
         with pytest.raises(ParquetRefusedError, match="MiB of memory"):
             _check(worker, path)
     assert seen[0]["threads"] == [pa.cpu_count(), pa.io_thread_count()]
+
+
+def test_the_check_reads_a_deprecated_setting_without_a_warning(ok, worker, monkeypatch):
+    # As pandas 3 does for "future.infer_string".
+    real = pd.get_option
+
+    def get_option(name):
+        warnings.warn(f"{name} is deprecated", DeprecationWarning, stacklevel=2)
+        return real(name)
+
+    monkeypatch.setattr(pd, "get_option", get_option)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        _check(worker, ok)
 
 
 def test_the_engine_is_always_pyarrow(tmp_path):

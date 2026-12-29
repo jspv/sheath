@@ -24,6 +24,9 @@ import pytest
 # would be that test's stream, closed when the test ends, and every later stdio MCP server
 # would fail to start ("fileno", "I/O operation on closed file").
 
+# So that a failed assert in the helpers shows its values, as one in a test does.
+pytest.register_assert_rewrite("mcp_helpers")
+
 
 def pytest_collection_modifyitems(config, items):
     """Run one part of the suite: SHEATH_TEST_PART="2/4" is the second of four (used by CI).
@@ -59,6 +62,13 @@ def _no_real_dns(monkeypatch):
         return ["93.184.216.34"]
 
     monkeypatch.setattr("sheath.egress._resolve", _stub)
+
+
+@pytest.fixture(autouse=True)
+def _no_proxy_for_loopback(monkeypatch):
+    """The test servers are on loopback: a proxy in the environment must not come between."""
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(name, "127.0.0.1,localhost")
 
 
 @pytest.fixture(autouse=True)

@@ -926,6 +926,18 @@ def test_a_grant_is_not_reported_as_unexplained_text(tmp_path):
     assert not [x.detail for x in drifts if "as sent" in x.detail]
 
 
+@pytest.mark.parametrize("after", ['["a", "out", "a"]', '["out/", "./a"]', '["."]', '["a", "."]',
+                                   '["out", "a"]'])
+def test_no_way_to_write_a_grant_is_unexplained_text(tmp_path, after):
+    d = write_profile(tmp_path, BASE_TOML, {
+        "agents/r.toml": 'description = "Checks."\nwrite_to = ["a"]\n'})
+    locked = _full_of(d)
+    _edit(d / "agents/r.toml", '["a"]', after)
+    drifts = compare(locked, _full_of(d)).drifts
+    assert "role.r.write_to" in [x.where for x in drifts]
+    assert not [x.detail for x in drifts if "as sent" in x.detail]
+
+
 def _sent(agent_instructions: str | None, extra: str = "") -> AgentLock:
     text = CORE + "\n\n" + (agent_instructions or "") + extra
     return dataclasses.replace(_agent(instructions=text), agent_instructions=agent_instructions)

@@ -71,8 +71,10 @@ def _answer(messages: list[Message]) -> tuple[list, float]:
             return [tool_call("save_note", {"text": note}, f"{call_id}_{note}")
                     for note in rest.split()], 0
         case "hidden":   # characters that show as nothing, as a space, or reorder the text
-            hidden = "a\u202e\u2066\u200b\u2028\x85\u3164\ufe0f\xa0\u2800\U000e0041" + " " * 9 + "end"
-            return [tool_call("save_note", {"text": hidden, "big": 12345678901234567890},
+            hidden = ("a\u202e\u2066\u200b\u2028\x85\u3164\ufe0f\xa0\u2800\U000e0041\U00016fe4"
+                      "\U0001d159\ufffc" + " " * 9 + "end")
+            return [tool_call("save_note", {"text": hidden, "big": 12345678901234567890,
+                                            "huge": float("inf"), "huger": "1e400"},
                               call_id)], 0
         case "title":
             return [tool_call("get_page_title", {"page": "Sales"}, call_id)], 0

@@ -9,7 +9,7 @@ import { useAgent } from "@copilotkit/react-core/v2";
 function visible(text: string) {
   const code = (c: string) => `\\u{${c.codePointAt(0)!.toString(16)}}`;
   return text
-    .replace(/[\p{C}\p{Z}\p{Default_Ignorable_Code_Point}\u2800]/gu, (c) =>
+    .replace(/[\p{C}\p{Z}\p{Default_Ignorable_Code_Point}\u2800\uFFFC\u{16FE4}\u{1D159}]/gu, (c) =>
       c === " " || c === "\n" ? c : code(c),
     )
     // Many spaces inside a line can push what follows out of sight. (Indentation stays.)
@@ -17,10 +17,13 @@ function visible(text: string) {
 }
 
 function show(args: unknown) {
-  const exact = (_key: string, value: unknown) =>
-    Number.isInteger(value) && !Number.isSafeInteger(value)
-      ? "(a number too large to show exactly)" // JavaScript has rounded it
-      : value;
+  const exact = (_key: string, value: unknown) => {
+    // The backend sends a number that is infinite, or none (NaN), as null.
+    if (value === null) return "(null, or a number that can't be shown exactly)";
+    if (typeof value !== "number") return value;
+    const rounded = Number.isInteger(value) && !Number.isSafeInteger(value); // by JavaScript
+    return rounded || !Number.isFinite(value) ? "(a number that can't be shown exactly)" : value;
+  };
   return visible(JSON.stringify(args, exact, 2));
 }
 

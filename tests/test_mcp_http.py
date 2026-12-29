@@ -41,6 +41,10 @@ class _HttpServer:
         self._seen = seen
         self.url = url
 
+    def wait(self) -> int:
+        """The exit code of a server that ends by itself."""
+        return self._process.wait(timeout=30)
+
     def kill(self) -> None:
         self._process.kill()
         self._process.wait(timeout=30)
@@ -59,8 +63,10 @@ def running_http_server(**env: str):
         seen = Path(folder, "seen.jsonl")
         with loopback_server([sys.executable, _FIXTURE], SEEN_FILE=str(seen),
                              **env) as (process, base):
-            # The port is open before the app is up: this request waits for the app.
-            with urllib.request.urlopen(f"{base}/ready", timeout=START_S):
+            # The port is open before the app is up: this request waits for the app. It goes there
+            # directly, whatever HTTP_PROXY says.
+            direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with direct.open(f"{base}/ready", timeout=START_S):
                 server = _HttpServer(process, seen, f"{base}/mcp")
             yield server
 
@@ -127,6 +133,7 @@ def test_a_server_that_dies_mid_call_is_a_tool_error(tmp_path, server):
     result, client = run_tool(tmp_path, _web(server), [tool_call("die"), text("moving on")],
                               within=20)
     check_failed_call(result, client)   # worded by how far the reply got
+    assert server.wait() == 1
 
 
 def test_a_server_that_is_gone_by_the_next_turn_is_a_tool_error(tmp_path, server):

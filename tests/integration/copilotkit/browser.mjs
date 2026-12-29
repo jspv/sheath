@@ -135,14 +135,27 @@ if (live) {
   };
 
   checks["the prompt shows hidden characters"] = async () => {
+    // The framework sends an infinite number as null; another server may send it as written.
+    const api = "**/api/copilotkit";
+    await page.route(api, async (route) => {
+      const response = await route.fetch();
+      const body = (await response.text()).replaceAll('"huger":"1e400"', '"huger":1e400');
+      await route.fulfill({ response, body });
+    });
     await say("hidden");
     await button("Approve").waitFor();
+    await page.unroute(api);
     const shown = await prompt.innerText();
-    const codes = ["202e", "2066", "200b", "2028", "85", "3164", "fe0f", "a0", "2800", "e0041"];
+    const codes = ["202e", "2066", "200b", "2028", "85", "3164", "fe0f", "a0", "2800", "e0041",
+      "16fe4", "1d159", "fffc"];
     const escaped = [...codes, ...Array(9).fill("20")].map((code) => `\\u{${code}}`).join("");
     if (!shown.includes(`"a${escaped}end"`)) throw new Error(`shown: ${JSON.stringify(shown)}`);
     // JavaScript has already rounded it.
     if (/\d{15}/.test(shown)) throw new Error(`a rounded number is shown: ${shown}`);
+    const inexact = "a number that can't be shown exactly";
+    for (const line of [`"big": "(${inexact})`, `"huge": "(null, or ${inexact})`, `"huger": "(${inexact})`]) {
+      if (!shown.includes(line)) throw new Error(`not shown: ${line}: ${shown}`);
+    }
     await button("Reject").click();
     await answer();
   };

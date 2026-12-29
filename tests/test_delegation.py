@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
 from agent_framework import BackgroundAgentsProvider
 
 from sheath import SheathConfig, Session
 from sheath.delegation import (
     AgentNode,
     DelegationProvider,
+    _listing,
     tasks_running,
     tasks_running_message,
 )
@@ -61,6 +63,19 @@ def test_declared_subagents_run_on_sheath_provider(tmp_path):
     assert ("Available background agents:\n"
             "- a: does things\n  May write only in (from the workspace root): agents/a/\n"
             "- b: other\n  May write only in (from the workspace root): agents/b/") in joined
+
+
+@pytest.mark.parametrize("bundles, grants, where", [
+    (("deliver",), {"out"}, "only in (from the workspace root): agents/a/, out"),
+    ((), {"out"}, "only in (from the workspace root): agents/a/, out"),
+    (("files",), {".", "out"}, "anywhere in the workspace"),
+    (("deliver",), set(), None),
+])
+def test_the_list_says_where_each_may_write(bundles, grants, where):
+    node = AgentNode(name="a", path="a", depth=1, folder="agents/a", description="does things",
+                     bundles=bundles, write_to=grants)
+    assert _listing([node]).splitlines()[1:] == [
+        "- a: does things", *([f"  May write {where}"] if where else [])]
 
 
 def test_return_strings_match_maf(tmp_path):

@@ -38,6 +38,7 @@ import subprocess
 import sys
 import threading
 import time
+import warnings
 import weakref
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
@@ -717,7 +718,9 @@ class ParquetWorker:
         options = {}
         for name in _PANDAS_OPTIONS:
             try:
-                options[name] = pd.get_option(name)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")  # pandas 3 deprecates one
+                    options[name] = pd.get_option(name)
             except KeyError:  # not in this version of pandas
                 pass
         reply = self._ask({"op": "load", "path": str(path), "options": options,

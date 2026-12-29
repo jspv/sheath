@@ -1016,8 +1016,9 @@ def _every_mcp_function(tool: Any, visible: list) -> list:
     filtered = getattr(tool, "_filtered_functions", None)
     if filtered is None:
         raise RuntimeError(
-            f"MCP server {getattr(tool, 'name', None) or tool!r} uses progressive disclosure, but this agent-framework version has "
-            "no _filtered_functions(); deferred tools could not be given the spill parser")
+            f"MCP server {getattr(tool, 'name', None) or tool!r} uses progressive disclosure, "
+            "but this agent-framework version has no _filtered_functions(); "
+            "deferred tools could not be given the spill parser")
     seen = {id(ft) for ft in visible}
     return visible + [ft for ft in filtered() if id(ft) not in seen]
 
