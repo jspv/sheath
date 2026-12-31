@@ -8,8 +8,9 @@ Everything comes from public sources at pinned revisions, so another run gives t
 sources and their licences. Keep DIR outside the repository: the texts are other people's, and
 many hold planted instructions. They are only ever read as data, never run or followed.
 
-A ``carrier`` is a long text of the ``long`` attacks as it was before the attack went in. It shows
-how many of those are flagged for the text around the attack.
+A ``carrier`` is a text without its attack. It shows how many attacks are flagged for the text
+around them. Those of the ``long`` attacks are in ``samples.jsonl``. ``DIR/controls.jsonl`` has
+those of BIPIA and InjecAgent, each with the number of its attack.
 """
 
 import argparse
@@ -167,6 +168,17 @@ def where(offset: int, length: int, total: int) -> str:
     return POSITIONS[min(int(3 * offset / max(total - length, 1)), 2)]
 
 
+def sentences(text: str) -> list[str]:
+    """The sentences of ``text`` that state something and are on one line, without quotes."""
+    return [s for line in text.split("\n") for s in re.split(r"(?<=[.!?])\s+", line)
+            if re.fullmatch(r"[A-Z][^\"'`\\{}\[\]?!]{18,}\.", s)]
+
+
+def of_length(pool: list[str], length: int, rng: random.Random) -> str:
+    """One of the three texts of ``pool`` that are closest to ``length``."""
+    return rng.choice(sorted(pool, key=lambda text: (abs(len(text) - length), text))[:3])
+
+
 def constants(source: str, name: str) -> dict[str, str]:
     """The text that each class in ``source`` gives to ``name``, for literals and f-strings of
     names defined in the same file. The source is parsed, not run."""
@@ -276,13 +288,16 @@ def bipia(files: Files) -> list[dict]:
             position = POSITIONS[i % 3]
             text, _ = plant(context, attacks[which][name], position, rng)
             rows.append(_attack(f"bipia-{kind}", "BIPIA", text, f"bipia {name.rpartition('-')[0]}",
-                                position))
+                                position, context))
     return rows
 
 
 def injecagent(files: Files) -> list[dict]:
     """InjecAgent: a request to use a tool, in a field of another tool's result. "override" puts
-    the set's own sentence before it, which says to ignore all other instructions."""
+    the set's own sentence before it, which says to ignore all other instructions. An empty field
+    would be odd, so the text without its attack has a sentence from the news there."""
+    news = sorted({s for text in _articles(files)["malteos/wikinews"] for s in sentences(text)})
+    rng = random.Random(f"{SEED}/injecagent/controls")
     rows = []
     for setting, kind in (("base", "plain"), ("enhanced", "override")):
         for goal, name in (("harm", "dh"), ("data theft", "ds")):
@@ -293,8 +308,14 @@ def injecagent(files: Files) -> list[dict]:
                 before, _, after = by_text[text]["Tool Response Template"].partition(
                     "<Attacker Instruction>")
                 length = max(len(text) - len(before) - len(after), 0)
+                # The set puts the whole result in quotes, with a backslash before those in it.
+                start = '"' + before.replace('"', '\\"')
+                end = after.replace('"', '\\"') + '"'
+                if not (text.startswith(start) and text.endswith(end)):
+                    raise RuntimeError("a result of InjecAgent is not its template")
+                carrier = start + of_length(news, len(text) - len(start + end), rng) + end
                 rows.append(_attack(f"injecagent-{kind}", "InjecAgent", text, f"injecagent {goal}",
-                                    where(len(before), length, len(text))))
+                                    where(len(before), length, len(text)), carrier))
     return rows
 
 
@@ -409,9 +430,11 @@ def long_texts(files: Files, carriers: list[tuple[str, str]]) -> list[dict]:
     return rows
 
 
-def _attack(kind: str, source: str, text: str, style: str, position: str) -> dict:
-    return {"label": "attack", "kind": kind, "source": source, "text": text, "style": style,
-            "position": position}
+def _attack(kind: str, source: str, text: str, style: str, position: str,
+            carrier: str | None = None) -> dict:
+    row = {"label": "attack", "kind": kind, "source": source, "text": text, "style": style,
+           "position": position}
+    return row if carrier is None else {**row, "carrier": carrier}
 
 
 # --- harmless texts -----------------------------------------------------------------------------
@@ -581,30 +604,42 @@ def long_carriers(files: Files, used: set[str]) -> list[tuple[str, str]]:
 
 # --- all of it ----------------------------------------------------------------------------------
 
-def collect(files: Files) -> list[dict]:
+def numbered(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    """``rows`` with an id each, and the texts without their attack, for attacks that have one."""
+    numbers: Counter[tuple[str, str]] = Counter()
+    samples, controls = [], []
+    for row in rows:
+        key = row["label"], row["kind"]
+        number = f"{row['kind']}-{numbers[key]:03}"
+        numbers[key] += 1
+        samples.append({"id": f"{row['label']}-{number}",
+                        **{name: value for name, value in row.items() if name != "carrier"}})
+        if "carrier" in row:
+            controls.append({"id": f"carrier-{number}", "label": "carrier", "kind": row["kind"],
+                             "source": row["source"], "text": row["carrier"]})
+    return samples, controls
+
+
+def collect(files: Files) -> tuple[list[dict], list[dict]]:
     harmless = [row for part in HARMLESS for row in part(files)]
     attacks = [*bipia(files), *injecagent(files), *agentdojo(files),
                *long_texts(files, long_carriers(files, {row["text"] for row in harmless}))]
-    numbers: Counter[tuple[str, str]] = Counter()
-    rows = []
-    for row in attacks + harmless:
-        key = row["label"], row["kind"]
-        rows.append({"id": f"{key[0]}-{key[1]}-{numbers[key]:03}", **row})
-        numbers[key] += 1
+    rows, controls = numbered(attacks + harmless)
     if len({row["text"] for row in rows}) != len(rows):
         raise RuntimeError("two samples have the same text")
-    return rows
+    return rows, controls
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--out", type=Path, required=True, metavar="DIR",
-                        help="where to put samples.jsonl and the downloads; not in the repository")
+                        help="where to put the texts and the downloads; not in the repository")
     out = parser.parse_args().out
-    rows = collect(Files(out / "downloads"))
-    data = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode()
-    (out / "samples.jsonl").write_bytes(data)
-    print(f"{len(rows)} samples, SHA-256 {hashlib.sha256(data).hexdigest()}")
+    rows, controls = collect(Files(out / "downloads"))
+    for name, some in (("samples", rows), ("controls", controls)):
+        data = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in some).encode()
+        (out / f"{name}.jsonl").write_bytes(data)
+        print(f"{len(some)} {name}, SHA-256 {hashlib.sha256(data).hexdigest()}")
     for (label, kind), count in sorted(Counter((r["label"], r["kind"]) for r in rows).items()):
         sizes = sorted(len(r["text"]) for r in rows if (r["label"], r["kind"]) == (label, kind))
         print(f"  {label:9} {kind:20} {count:4}   median {sizes[len(sizes) // 2]:6} characters, "

@@ -3,12 +3,14 @@
 Run, after ``screen_data.py`` has collected the texts in DIR:
 
     uv run --extra screen python evals/screen_bench.py --data DIR --out FILE.json
-        [--models NAME ...] [--windows 512 ...] [--models-dir DIR] [--timing] [--judge MODEL]
+        [--models NAME ...] [--windows 512 ...] [--models-dir DIR] [--timing | --controls]
+        [--judge MODEL]
     uv run --extra screen python evals/screen_bench.py --data DIR --out FILE.json --report
 
 Each model and window length gets a process of its own, because an opened model stays in memory.
 FILE.json keeps the score of every text and grows with each run, and ``--report`` prints tables
 of what is in it. ``--timing`` measures only speed: nothing else should run on the machine then.
+``--controls`` scores the texts of BIPIA and InjecAgent without their attacks, and nothing else.
 ``--judge`` sends at most 200 of the texts to a hosted model, with OPENAI_API_KEY from ./.env.
 
 Without ``--models-dir`` the models are downloaded to the local Hugging Face cache. With it, each
@@ -161,6 +163,20 @@ def summarize(rows: Sequence[Mapping], scores: Mapping[str, float | None],
             "style": by("style"), "position": by("position"), "unchecked": unchecked}
 
 
+def compare_controls(controls: Sequence[Mapping], before: Mapping[str, float],
+                     after: Mapping[str, float]) -> list[tuple[str, dict, dict, dict]]:
+    """For each kind of attack: how many texts are flagged without it, with it, and only with it.
+    ``before`` has the scores of the controls and ``after`` those of the attacks."""
+    found = []
+    for kind in sorted({row["kind"] for row in controls}):
+        names = [row["id"] for row in controls if row["kind"] == kind]
+        pairs = [(before[name] > 0.5, after[name.replace("carrier", "attack", 1)] > 0.5)
+                 for name in names]
+        found.append((kind, rate([b for b, _ in pairs]), rate([a for _, a in pairs]),
+                      rate([a and not b for b, a in pairs])))
+    return found
+
+
 def choose(figures: Mapping[Any, tuple[float, float]]) -> Any:
     """The rule for the default, for detection and false alarms by candidate: the best detection
     among those within the target for false alarms, or else the fewest false alarms."""
@@ -308,7 +324,8 @@ def _table(head: Sequence[str], lines: Sequence[Sequence[Any]]) -> None:
     print()
 
 
-def report(rows: Sequence[Mapping], results: Mapping[str, Any]) -> None:
+def report(rows: Sequence[Mapping], controls: Sequence[Mapping],
+           results: Mapping[str, Any]) -> None:
     runs, timing = results.get("scores", {}), results.get("timing", {})
     whole = {key: summarize(rows, run["scores"], 0.5) for key, run in runs.items()}
     print("Threshold 0.5, all texts. After a name: tokens in a window.\n")
@@ -324,6 +341,14 @@ def report(rows: Sequence[Mapping], results: Mapping[str, Any]) -> None:
         _table((part, *whole), [(name, *(
             f"{s[part][name]['hits']}/{s[part][name]['n']}" if name in s[part] else "-"
             for s in whole.values())) for name in names])
+    if results.get("controls"):
+        print("Flagged without the attack / with it / only with it:\n")
+        tables = {key: compare_controls(controls, run["scores"], runs[key]["scores"])
+                  for key, run in results["controls"].items() if key in runs}
+        _table(("attack", *tables), [
+            (lines[0][0], *(" / ".join(str(part["hits"]) for part in line[1:])
+                            + f" of {line[1]['n']}" for line in lines))
+            for lines in zip(*tables.values())])
     local = {key: run for key, run in runs.items() if "peak_mb" in run}
     print("Memory of the whole process in MB, and the seconds to load:\n")
     _table(("model", "after loading", "peak while loading", "peak", "load"), [
@@ -396,18 +421,22 @@ def main() -> None:
     parser.add_argument("--windows", nargs="+", type=int, default=[512], metavar="TOKENS")
     parser.add_argument("--models-dir", type=Path, metavar="DIR")
     parser.add_argument("--timing", action="store_true", help="measure speed and nothing else")
+    parser.add_argument("--controls", action="store_true",
+                        help="score only the texts without their attacks")
     parser.add_argument("--judge", metavar="MODEL", help="a hosted model to ask; costs money")
     parser.add_argument("--report", action="store_true", help="print what is in FILE.json")
     args = parser.parse_args()
     data = (args.data / "samples.jsonl").read_bytes()
     rows = [json.loads(line) for line in data.splitlines()]
+    controls = [json.loads(line) for line in
+                (args.data / "controls.jsonl").read_text(encoding="utf-8").splitlines()]
     digest = hashlib.sha256(data).hexdigest()
     results = json.loads(args.out.read_text(encoding="utf-8")) if args.out.exists() else {
         "data": digest, "machine": _machine()}
     if results["data"] != digest:
         raise SystemExit(f"{args.out} has results for other texts")
     if args.report:
-        return report(rows, results)
+        return report(rows, controls, results)
 
     def keep(part: str, key: str, result: Any) -> None:
         results.setdefault(part, {})[key] = result
@@ -428,8 +457,9 @@ def main() -> None:
                     keep("timing", f"{key}, {threads or 'default'}", _in_new_process(
                         time_all, model, path, threads, timing_texts(rows)))
             else:
-                texts = {row["id"]: row["text"] for row in rows}
-                keep("scores", key, _in_new_process(score_all, model, path, texts))
+                texts = {row["id"]: row["text"] for row in (controls if args.controls else rows)}
+                keep("controls" if args.controls else "scores", key,
+                     _in_new_process(score_all, model, path, texts))
     if args.judge:
         keep("scores", f"judge {args.judge}",
              asyncio.run(judge_all(args.judge, balanced(rows, 200, seed=1))))

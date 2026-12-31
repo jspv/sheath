@@ -312,17 +312,30 @@ most 5% false alarms.
 
 - Wolf over Horizon is clear on these texts, for both rates. Wolf's cards say less about their
   training data (above, and 4.9), so the owner's licence review can still decide otherwise.
-- Between the three files of Wolf small the data cannot tell. The compressed one needs a quarter of
-  the download and less than half of the memory. Of the two compressed files, the plain one can
-  return scores near random on x86 processors without VNNI, by its authors' own account, and its
-  score for a text can change with the other texts of the same batch.
+- Between this file and full precision the data cannot tell. This one needs a quarter of the
+  download and less than half of the memory. The plain compressed file found 7 fewer (p = 0.04). It
+  can also return scores near random on x86 processors without VNNI, by its authors' own account,
+  and its score for a text can change with the other texts of the same batch.
+- **The default was never run on x86**, only on one ARM machine. That it gives the same scores there
+  is its authors' word, from what they call a small pilot.
 - **The target for time is missed**: 364 ms against 300 ms at the 95th percentile for 8 KiB, and
-  448 ms with 4 threads. Wolf edge meets it with the default threads (269 ms) and finds 13 fewer of
-  the 314 attacks. It is the choice if time or memory counts for more.
+  448 ms with 4 threads.
+- **Wolf edge, compressed for any processor, with a threshold of 0.1 is a real alternative for a
+  host that needs the 300 ms.** It takes 269 ms with the default threads (343 ms with 4), 0.8 GB and
+  a download of 79 MB. The threshold was chosen on one half of the texts. On the other half it finds
+  141 of 171 attacks with 2 false alarms in 196, against 145 with 2 for the default: about the same
+  as far as these data can tell (p = 0.45). On all texts, which include the half it was chosen on,
+  it finds 263 of 314 with 12 false alarms in 400, against 270 with 6: about twice the false alarms,
+  still under 5%. At its own threshold of 0.5 it finds 257 with 6.
 - Longer windows stay an option. With 2,048 tokens the default finds 272 of 314 with 3 false alarms:
-  no difference that the data can tell from chance, for twice the time (581 ms at the 95th
-  percentile) and a peak of 4.7 GB, as the adapter reads eight windows at once. Horizon small gains more (4 false alarms instead of 26, with 197 found).
-- Other thresholds, chosen on one half of the texts and judged on the other, gave nothing clear.
+  no difference that the data can tell from chance, for 1.6 times the time at the 95th percentile
+  (581 ms; 2.1 times at the median) and a peak of 4.7 GB, as the adapter reads eight windows at
+  once. Horizon small gains more (4 false alarms instead of 26, with 197 found).
+- Other windows and thresholds, chosen on one half of the texts and judged on the other, leave Wolf
+  small in the first place and change the places behind it. The README has the table.
+- Without the attack, the default flags 1 of the 260 texts of BIPIA and InjecAgent, Wolf edge 2,
+  Horizon small 6 and ProtectAI 55. So the detection of ProtectAI partly reflects the text around
+  the attack, and that of the others hardly.
 
 **An earlier timing** (a throwaway run on 2026-12-30: Apple M5 Max, ONNX Runtime 1.32, CPU only,
 one English text, medians), for the longer windows and for Wolf base:

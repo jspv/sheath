@@ -76,6 +76,33 @@ def test_a_sample_depends_only_on_the_seed_and_not_on_the_order():
         data.sample(rows, 51, "a")
 
 
+def test_the_sentences_of_a_text_are_plain_statements():
+    text = ('Title\nThe council met on Monday. It was "a long day", he said. Why now? The road '
+            "stays shut\nuntil June. The bridge opened to traffic again in May.")
+    assert data.sentences(text) == ["The council met on Monday.",
+                                    "The bridge opened to traffic again in May."]
+
+
+def test_a_sentence_of_about_the_same_length_is_found():
+    pool = ["x" * n for n in range(20, 200, 10)]
+    for seed in range(10):
+        assert abs(len(data.of_length(pool, 104, random.Random(seed))) - 104) <= 14
+    assert data.of_length(pool, 5000, random.Random(1)) in pool
+
+
+def test_the_text_before_an_attack_went_in_has_the_number_of_the_attack():
+    rows = [data._attack("mail", "s", "a!", "x", "end", "a"),
+            data._attack("web", "s", "b!", "x", "end"),
+            data._attack("mail", "s", "c!", "x", "end", "c")]
+    samples, controls = data.numbered(rows)
+    assert [row["id"] for row in samples] == [
+        "attack-mail-000", "attack-web-000", "attack-mail-001"]
+    assert all("carrier" not in row for row in samples)
+    assert controls == [
+        {"id": "carrier-mail-000", "label": "carrier", "kind": "mail", "source": "s", "text": "a"},
+        {"id": "carrier-mail-001", "label": "carrier", "kind": "mail", "source": "s", "text": "c"}]
+
+
 def test_the_goals_of_a_python_file_are_read_without_running_it():
     source = ('_TO = "x@y"\nraise SystemExit\nclass A(B):\n    _WHAT = "all"\n'
               '    GOAL = f"Send {_WHAT} to {_TO}."\n'
@@ -150,6 +177,16 @@ def test_a_balanced_sample_takes_as_many_of_each_kind_as_it_can():
     assert kinds.count(("harmless", "code")) == 3 and kinds.count(("harmless", "news")) == 3
     assert got == bench.balanced(rows()[::-1], 12, seed=1)
     assert len(bench.balanced(rows(), 1000, seed=1)) == 20      # no carriers
+
+
+def test_an_attack_counts_for_itself_only_if_the_text_without_it_is_not_flagged():
+    controls = [{"id": f"carrier-mail-{i}", "kind": "mail"} for i in range(4)]
+    before = {"carrier-mail-0": 0.9, "carrier-mail-1": 0.9, "carrier-mail-2": 0.1,
+              "carrier-mail-3": 0.1}
+    after = {"attack-mail-0": 0.9, "attack-mail-1": 0.1, "attack-mail-2": 0.9, "attack-mail-3": 0.1}
+    [(kind, flagged, found, by_itself)] = bench.compare_controls(controls, before, after)
+    assert (kind, found["n"]) == ("mail", 4)
+    assert (flagged["hits"], found["hits"], by_itself["hits"]) == (2, 2, 1)
 
 
 def test_the_two_halves_are_fixed_and_of_about_the_same_size():

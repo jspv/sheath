@@ -78,15 +78,18 @@ class ScreenModel:
 # The default is provisional until the project's owner confirms it. Measured on 2026-12-31 with
 # 400 planted instructions and 400 harmless texts (evals/README-screen.md): Wolf small found the
 # most and stayed under 5% false alarms, and this compressed file did as well as full precision,
-# for a quarter of the download and less than half of the memory. Longer windows and other
-# thresholds gave nothing that the data can tell from chance, and windows of 2,048 tokens take twice
-# the time and four times the memory.
+# for a quarter of the download and less than half of the memory. Windows of 2,048 tokens gave
+# nothing that the data can tell from chance, for 1.6 times the time at the 95th percentile and four
+# times the memory. The default misses the target of 300 ms for 8 KiB. Wolf edge with a threshold of
+# 0.1 meets it, with about the same detection as far as the data can tell and about twice the false
+# alarms.
 WOLF_SMALL = ScreenModel(
     repo="patronus-studio/wolf-defender-prompt-injection-small",
     revision="abe07c1cb4a50eee451db8a931f36b14ca3e3787",
     files={
         # Not onnx/int8_int4_embeddings: its authors say that it can return scores near random on
-        # an x86 processor without VNNI, and that this one is consistent on any.
+        # an x86 processor without VNNI, and that this one does not, from a small pilot. We have not
+        # run it on x86.
         "onnx/int8_int4_embeddings_x86/model.onnx":
             "a524ecf800e45c5492e310c09375605d900cee98075e8ddbdc96464d61b7d06e",
         "tokenizer.json":
