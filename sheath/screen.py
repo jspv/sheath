@@ -5,10 +5,11 @@ sees the arguments a tool runs with and all other middleware sees the result it 
 knows is in the session's ``ScreenState``: the screen, the verdicts so far and the settings.
 
 It is a filter, not a security boundary: the screen guesses, and trusted text is never scanned.
-Links, images, audio and other binary files are not scanned either, and pass without a notice. A
-file whose type is text is, and so is an item of a kind not known here, as JSON. Whatever goes
-wrong goes down the ``on_error`` path: no text passes unchecked without a notice. Nothing that is
-logged or recorded quotes the text, or an exception that could.
+Links, images, audio and other binary files are not scanned either, and pass without a notice,
+but their names and other properties are scanned. So are a file whose type is text, and an item of
+a kind not known here, as JSON. Whatever goes wrong goes down the ``on_error`` path: no text passes
+unchecked without a notice. Nothing that is logged or recorded quotes the text, or an exception
+that could.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import copy
 import functools
 import hashlib
 import inspect
+import itertools
 import json
 import logging
 import math
@@ -206,12 +208,12 @@ class _Found:
         others is here all the same, to be scanned and kept."""
         self.items = items
         texts, problem = [], None
-        for item in items:
+        for part in itertools.chain.from_iterable(map(_parts_of, items)):
             try:
-                texts += _texts_of(item)
+                texts.append(part())
             except Exception as e:  # noqa: BLE001 - for the caller, once it has done the rest
                 problem = e
-        self.text = "\n".join(texts)
+        self.text = "\n".join(filter(None, texts))
         self.sha = _sha(self.text)
         return problem
 
@@ -292,7 +294,9 @@ class ScreenState:
                      if self._session.mark.resolve(label) != TRUSTED]
         # Trusted handles alone cannot be why the result is untrusted. So its text is scanned, and
         # if withheld is kept elsewhere: from a trusted handle it could be read without a scan.
-        only_handles = bool(untrusted) and call.only_handles and _claims_count(function)
+        # Nor does the claim to be only handles cover the properties of an item.
+        only_handles = (bool(untrusted) and call.only_handles and _claims_count(function)
+                        and not any(item.additional_properties for item in found.items or ()))
         missing = []
         for hid in untrusted:
             verdict = self._whole(hid)
@@ -490,24 +494,25 @@ def _items(result: Any) -> list[Content]:
     return [Content.from_text(str(item)) if item.type == "error" else item for item in items]
 
 
-def _texts_of(item: Content) -> list[str]:
-    """The text in ``item``. For a file held as a data URI, its content if its type is text; for
-    an item of a kind not known here, all of it as JSON. Raises if either cannot be read."""
-    if item.type in ("text", "error"):
-        texts = (item.text, item.message, item.error_code, item.error_details)
-        return [text for text in texts if isinstance(text, str) and text]
-    if item.type not in ("data", "uri"):
-        return [json.dumps(item.to_dict(), ensure_ascii=False)]
+def _parts_of(item: Content) -> list[Callable[[], str]]:
+    """What there is to scan of ``item``. Each part is a function that returns text or raises if
+    it cannot be read, so that the others can be scanned all the same."""
+    if item.type not in ("text", "error", "data", "uri"):     # a kind not known here
+        return [lambda: json.dumps(item.to_dict(), ensure_ascii=False)]
+    texts = [item.text, item.message, item.error_code, item.error_details, item.name]
+    parts: list[Callable[[], str]] = [functools.partial(str, text) for text in texts
+                                      if isinstance(text, str)]
+    if item.additional_properties:     # of these too a client can take text for the model
+        parts.append(lambda: json.dumps(item.additional_properties, ensure_ascii=False))
     uri = item.uri
-    if not isinstance(uri, str) or uri[:5].lower() != "data:":
-        return []
-    # Clients go by either type, so one that says text is enough. Without a real one in the URI
-    # it is taken for text.
-    inner = _media_type(uri[5:].partition(",")[0])
-    if (_is_text_type(_media_type(item.media_type)) or _is_text_type(inner)
-            or (inner and not _PLAIN_TYPE.fullmatch(inner)) or not (inner or item.media_type)):
-        return [_file_text(uri)]
-    return []
+    if item.type in ("data", "uri") and isinstance(uri, str) and uri[:5].lower() == "data:":
+        # Clients go by either type, so one that says text is enough. A URI without a real type is
+        # taken for text: with none it is that by the standard.
+        inner = _media_type(uri[5:].partition(",")[0])
+        if (_is_text_type(_media_type(item.media_type)) or _is_text_type(inner)
+                or not _PLAIN_TYPE.fullmatch(inner)):
+            parts.append(lambda: _file_text(uri))
+    return parts
 
 
 def _media_type(value: Any) -> str:
@@ -523,8 +528,8 @@ def _is_text_type(media_type: str) -> bool:
 _PLAIN_TYPE = re.compile(r"[\w.+-]+/[\w.+-]+", re.ASCII)
 # What a data URI may have before the comma. Anything else, such as a quoted value, a space or
 # "base64" in the wrong place, could make one reader decode it in another way than the next.
-_PLAIN_HEAD = re.compile(r"data:([\w.+-]+/[\w.+-]+)?( ?; ?[\w.+-]+=[\w.+-]*)*(;base64)?",
-                         re.ASCII | re.IGNORECASE)
+_PLAIN_HEAD = re.compile(r"data:([\w.+-]+/[\w.+-]+)?( ?; ?[\w.+-]+=[\w!#$%&'*+.^`|~-]*)*"
+                         r"(;base64)?", re.ASCII | re.IGNORECASE)
 
 
 def _file_text(uri: str) -> str:
@@ -559,11 +564,16 @@ def _unescaped(text: str) -> str:
 
 
 def _with_notice(items: list[Content], notice: str) -> list[Content]:
-    """``items`` with ``notice`` in front of the first text, in a copy of it."""
+    """``items`` with ``notice`` in front of the first text, in a copy of it. Also in front of the
+    ``stdout`` in its properties: a client may send that in place of the text."""
     for i, item in enumerate(items):
         if item.type == "text" and isinstance(item.text, str):
             first = copy.copy(item)
             first.text = notice + item.text
+            stdout = (item.additional_properties or {}).get("stdout")
+            if isinstance(stdout, str):
+                first.additional_properties = {**item.additional_properties,
+                                               "stdout": notice + stdout}
             return [*items[:i], first, *items[i + 1:]]
     return [Content.from_text(notice), *items]
 

@@ -481,14 +481,24 @@ def test_a_plain_data_uri_with_invalid_text_is_a_readable_error(tmp_path):
 
 
 @pytest.mark.parametrize("uri", ["data:application/pdf " + "x" * 1000,
-                                 'data:application/pdf;name="a,b";base64,' + "QUFB" * 300],
-                         ids=["no comma", "quoted comma"])
+                                 'data:application/pdf;name="a,b";base64,' + "QUFB" * 300,
+                                 'data:application/pdf;name="a\\", b";base64,' + "QUFB" * 300],
+                         ids=["no comma", "quoted comma", "quoted quote and comma"])
 def test_a_data_uri_whose_content_cannot_be_told_is_a_readable_error(tmp_path, uri):
     """No comma, or the first one is in a quoted name."""
     sess = _session(tmp_path)
     out = make_spill_parser(sess, "t")([Content("data", uri=uri, media_type="application/pdf")])
     assert _all_text(out) == "Error: t returned a Content that could not be read."
     assert not sess.handles
+
+
+@pytest.mark.parametrize("name", [r"5\" disk.pdf", r"a\\", "a b.pdf"])
+def test_a_data_uri_with_a_quoted_name_is_stored(tmp_path, name):
+    sess = _session(tmp_path)
+    uri = f'data:application/pdf;name="{name}";base64,' + "QUFB" * 3000
+    make_spill_parser(sess, "t")([Content("data", uri=uri, media_type="application/pdf")])
+    (summary,) = sess.handles.values()
+    assert (sess.root / summary["path"]).read_bytes() == b"AAA" * 3000
 
 
 def test_many_small_binary_parts_do_not_add_up(tmp_path):

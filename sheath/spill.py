@@ -16,6 +16,7 @@ import inspect
 import json
 import logging
 import mimetypes
+import re
 import sys
 from collections.abc import Iterator
 from typing import Any, Callable, NamedTuple
@@ -337,7 +338,8 @@ def _as_array(obj: Any, split: dict[str, Any]) -> Any:
 def data_uri_bytes(uri: str) -> bytes:
     """The content of a data URI. Raises ``Unconvertible`` if it is malformed."""
     head, comma, body = uri.partition(",")
-    if not comma or head.count('"') % 2:     # this comma is in a quoted name
+    # An odd number of quotes, not counting escaped ones: this comma is in a quoted name.
+    if not comma or re.sub(r"\\.", "", head).count('"') % 2:
         raise Unconvertible("invalid data URI")
     try:
         if not head.lower().endswith(";base64"):

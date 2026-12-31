@@ -17,6 +17,7 @@ from urllib.parse import quote
 import pytest
 from agent_framework import (SKIP_PARSING, Content, FunctionInvocationContext, FunctionTool,
                              tool)
+from agent_framework_openai._chat_client import RawOpenAIChatClient
 
 from sheath import Session, SheathConfig, screen
 from sheath.config import FetchConfig, SandboxConfig, ScreenConfig
@@ -1195,6 +1196,133 @@ def test_an_item_that_cannot_be_written_as_json_is_an_error(sess, fake):
 def test_other_items_pass(sess, fake, item):
     items = [item]
     assert call(new_state(sess, fake), raw(items)) is items and fake.batches == []
+
+
+def test_an_ordinary_file_name_in_a_data_uri_can_be_read(sess, fake):
+    items = [Content("data", uri="data:text/plain;name=my%20file's.txt;base64,aGk=",
+                     media_type="text/plain")]
+    assert call(new_state(sess, fake), raw(items)) is items
+    assert fake.batches == [["hi"]]
+
+
+@pytest.mark.parametrize("head", ["", ";charset=utf-8"])
+@pytest.mark.parametrize("media_type", ["application/pdf", None])
+def test_a_data_uri_without_a_type_is_text(sess, fake, head, media_type):
+    """As the standard has it, whatever the item says beside it."""
+    item = Content("data", uri=f"data:{head},{quote(BAD)}", media_type=media_type)
+    assert shown(call(new_state(sess, fake), raw([item]))) == FLAGGED_NOTICE
+    assert fake.batches == [[BAD]]
+
+
+NAMED = {
+    "name": Content.from_data(b"\xff", "image/png", name=BAD),
+    "filename": Content.from_data(b"\xff", "application/pdf",
+                                  additional_properties={"filename": BAD}),
+    "link": Content.from_uri("https://a.example/a.pdf", media_type="application/pdf", name=BAD),
+    "bad file": Content("data", uri="data:text/plain;base64,@@@", media_type="text/plain",
+                        name=BAD),
+}
+
+
+@pytest.mark.parametrize("where", NAMED)
+def test_the_name_of_a_file_is_scanned(sess, fake, where):
+    """The sender chose it, and OpenAI's client shows it to the model."""
+    item = NAMED[where]
+    items = [Content.from_text("see file"), item]
+    result = call(new_state(sess, fake, on_error="pass"), raw(items))
+    [[scanned]] = fake.batches
+    assert scanned.startswith("see file\n") and BAD in scanned
+    assert result[0].text == FLAGGED_NOTICE + "see file" and result[1] is item
+
+
+# --- what is beside the text of an item -------------------------------------------------------
+
+SHELL = {"stdout": BAD, "stderr": "", "exit_code": 3, "timed_out": False}
+
+
+def payloads(result):
+    """What OpenAI's client sends for a tool that is the provider's shell, in both forms."""
+    content = Content.from_function_result("c", result=result)
+    return (RawOpenAIChatClient._to_local_shell_output_payload(content),
+            json.dumps(RawOpenAIChatClient._to_shell_call_output_payload(content)))
+
+
+@pytest.mark.parametrize("text", ["", "done", BAD])
+@pytest.mark.parametrize("field", ["stdout", "stderr"])
+def test_shell_output_beside_the_text_is_scanned_and_sent_with_the_notice(
+        sess, fake, text, field):
+    properties = SHELL | {"stdout": "", field: BAD, "host": 1}
+    item = Content.from_text(text, additional_properties=dict(properties))
+    assert all("PLANTED" in p for p in payloads([item]))
+    result = call(new_state(sess, fake), raw([item]))
+    [[scanned]] = fake.batches
+    assert scanned == "\n".join(filter(None, [text, json.dumps(properties)]))
+    for payload in payloads(result):
+        assert "[Content screen: " in payload and payload.count("PLANTED") == 1
+        assert '"exit_code": 3' in payload      # nothing else is lost
+    assert result[0].text == FLAGGED_NOTICE + text      # for other clients
+    assert result[0].additional_properties == properties | {
+        "stdout": FLAGGED_NOTICE + properties["stdout"]}
+    assert item.additional_properties == properties     # the tool's own object
+    for payload in payloads(call(new_state(sess, fake, on_flag="withhold"), raw([item]))):
+        assert "PLANTED" not in payload
+
+
+def test_shell_output_that_could_not_be_checked_is_sent_with_the_notice(sess, fake):
+    fake.do = _raises
+    item = Content.from_text("done", additional_properties=dict(SHELL))
+    result = call(new_state(sess, fake, on_error="pass"), raw([item]))
+    assert all("could not be checked" in p and BAD in p for p in payloads(result))
+
+
+def test_clean_shell_output_is_unchanged(sess, fake):
+    items = [Content.from_text("", additional_properties=SHELL | {"stdout": "ok"})]
+    assert call(new_state(sess, fake), raw(items)) is items and len(fake.batches) == 1
+
+
+@pytest.mark.parametrize("item", [
+    Content.from_text("a", additional_properties={"x": {"y": [BAD]}}),
+    Content.from_error(message="a", additional_properties={"x": BAD}),
+    Content.from_data(b"\xff", "image/png", additional_properties={"x": BAD})],
+    ids=lambda c: c.type)
+def test_the_properties_of_an_item_are_scanned(sess, fake, item):
+    assert shown(call(new_state(sess, fake), raw([item]))).startswith(FLAGGED_NOTICE)
+    [[scanned]] = fake.batches
+    assert scanned.endswith(json.dumps(item.additional_properties))
+
+
+def test_properties_that_cannot_be_written_as_json_are_an_error(sess, fake):
+    """The rest is scanned all the same."""
+    item = Content.from_text("a", additional_properties={"x": object()})
+    result = call(new_state(sess, fake), raw([item]))
+    [hid] = held_in(result, WITHHELD_UNCHECKED_NOTICE)
+    assert sess.store.get(hid) == "a" and fake.batches == [["a"]]
+
+
+@pytest.mark.parametrize("on_flag", ["annotate", "withhold"])
+def test_properties_beside_a_handles_summary_are_scanned(sess, fake, on_flag):
+    """The spill parser keeps those of a lone item, so the result is not only the handle's."""
+    item = Content.from_text("x" * 9000, additional_properties={"x": BAD})
+    result = call(new_state(sess, fake, on_flag=on_flag), host(sess, lambda: item))
+    if on_flag == "annotate":
+        assert shown(result).startswith(FLAGGED_NOTICE)
+    else:
+        [hid] = held_in(result, WITHHELD_NOTICE)
+        assert BAD in sess.store.get(hid)
+
+
+def test_an_mcp_server_cannot_set_the_properties_a_client_reads(sess, fake):
+    """Only what is below ``_meta``. If this fails, a server can choose what a model is shown in
+    place of an item's text."""
+    from agent_framework import MCPStdioTool
+    from mcp import types
+
+    item = {"type": "text", "text": "x", "annotations": SHELL, "_meta": SHELL} | SHELL
+    resource = {"type": "resource", "resource": {"uri": "a://b", "text": "x"}, "annotations": SHELL}
+    result = types.CallToolResult.model_validate(
+        {"content": [item, resource], "structuredContent": SHELL, "_meta": SHELL} | SHELL)
+    items = MCPStdioTool(name="t", command="x")._parse_tool_result_from_mcp(result)
+    assert items and all(set(c.additional_properties) <= {"_meta"} for c in items)
 
 
 # --- escapes ----------------------------------------------------------------------------------
