@@ -31,6 +31,7 @@ from agent_framework._sessions import (
 
 from .behaviors import Behaviors, todo_key
 from .prompts import FRAGMENTS, PromptOverrides, render
+from .trust import mark_builtin
 
 _log = logging.getLogger(__name__)
 
@@ -1362,13 +1363,14 @@ def _listing(nodes: list[AgentNode]) -> str:
 
 
 def _tool(**kw: Any) -> Callable[[Callable[..., Any]], Any]:
-    """``agent_framework.tool`` with the description normalised: one taken from the docstring
-    goes through ``inspect.cleandoc``, so it reads the same on every Python version (3.13
-    strips a docstring's indentation at compile time, 3.12 does not). A given one is kept."""
+    """``agent_framework.tool`` for one of sheath's own, with the description normalised: one
+    taken from the docstring goes through ``inspect.cleandoc``, so it reads the same on every
+    Python version (3.13 strips a docstring's indentation at compile time, 3.12 does not). A
+    given one is kept."""
     def decorate(fn: Callable[..., Any]) -> Any:
         if "description" not in kw:
             kw["description"] = inspect.cleandoc(fn.__doc__ or "")
-        return tool(**kw)(fn)
+        return tool(**kw)(mark_builtin(fn, kw["name"]))
     return decorate
 
 

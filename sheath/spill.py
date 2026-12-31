@@ -34,7 +34,7 @@ from .runtime._normalize import (
 )
 from .session import Session, printable_label
 from .status import report_progress
-from .trust import claim_only_handles, current_call
+from .trust import ToolTrust, claim_only_handles, current_call
 
 _log = logging.getLogger(__name__)
 
@@ -354,15 +354,17 @@ def spill_text(session: Session, name: str, text: str, *, source: str,
     return _Spiller(session, name, source, trust).value(text).content.text
 
 
-def spill_tool(session: Session, fn: Callable) -> FunctionTool:
+def spill_tool(session: Session, fn: Callable, trust: ToolTrust | None = None) -> FunctionTool:
     """A FunctionTool whose return is spilled. A plain callable is wrapped under its own name
     and docstring. An agent-framework ``FunctionTool`` is copied with its name, description,
     schema and function kept; the copy's parser spills (after the tool's own parser, when it
     has one). The original is left untouched. Either way the
     result's ``sheath_origin`` names what it was made from (the callable, or the original
-    tool), so a tool a caller supplied can be told apart from a built-in one."""
+    tool), so a tool a caller supplied can be told apart from a built-in one. ``trust`` is
+    what its agent trusts, for ``sheath.trust.call_label``; ``None``: nothing."""
+    trust = trust or ToolTrust()
     if isinstance(fn, FunctionTool):
-        return _spilling_copy(session, fn)
+        return _spilling_copy(session, fn, trust)
     name = getattr(fn, "__name__", "tool")
     out = FunctionTool(
         func=fn,
@@ -371,10 +373,11 @@ def spill_tool(session: Session, fn: Callable) -> FunctionTool:
         result_parser=make_spill_parser(session, name),
     )
     out.sheath_origin = fn
+    out.sheath_trust = trust
     return out
 
 
-def _spilling_copy(session: Session, tool: FunctionTool) -> FunctionTool:
+def _spilling_copy(session: Session, tool: FunctionTool, trust: ToolTrust) -> FunctionTool:
     spill = make_spill_parser(session, tool.name)
     own = tool.result_parser
     parser: Any = spill
@@ -386,6 +389,7 @@ def _spilling_copy(session: Session, tool: FunctionTool) -> FunctionTool:
     out = copy.copy(tool)
     out.result_parser = parser
     out.sheath_origin = tool
+    out.sheath_trust = trust
     return out
 
 

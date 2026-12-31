@@ -3,6 +3,9 @@
 The vocabulary of the content screen, so it imports nothing of sessions, handles or tools.
 Everything here fails closed: what is unknown, missing or unreadable is untrusted or marked.
 
+``call_label`` is the label of one tool call, from the host's settings (``ToolTrust``) or, for
+sheath's own tools, from a table. A tool nobody marked is untrusted.
+
 Two things are kept. ``TrustMark`` is one flag per session root, "this workspace holds untrusted
 content", which only ever goes from unset to set. ``CallTrust`` is what one tool call learns
 about what it read, reached through a ``contextvars`` lookup so a tool need not be handed it.
@@ -11,16 +14,25 @@ about what it read, reached through a ``contextvars`` lookup so a tool need not 
 from __future__ import annotations
 
 import contextvars
+import copy
+import inspect
 import logging
 import os
 import stat
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import FunctionType, MappingProxyType
+from typing import TYPE_CHECKING, Any
+from weakref import WeakKeyDictionary
 
+from .config import _check_names
 from .nofollow import folder_at, open_file, replace_file
 from .workspace import STATE_DIR, ControlFileError, read_control_file, state_dir
+
+if TYPE_CHECKING:
+    from agent_framework import FunctionTool
 
 _log = logging.getLogger("sheath.trust")
 
@@ -50,6 +62,164 @@ def hosts_label(hosts: Sequence[str], trusted: Sequence[str]) -> str:
 
 def _host(name: str) -> str:
     return name.lower().removesuffix(".")
+
+
+# --- sheath's own tools -----------------------------------------------------------------------
+
+_OWN_LABELS = {
+    "web_search": UNTRUSTED, "web_extract": UNTRUSTED,
+    "fetch_url": REPORTED, "read_document": REPORTED, "inspect_handle": REPORTED,
+    "read_file": REPORTED, "edit_file": REPORTED, "search": REPORTED,
+    "list_files": DERIVED, "run_python": DERIVED,
+    "publish_handle": DERIVED,      # its errors can quote the data it converts
+    "write_file": TRUSTED, "publish_file": TRUSTED,
+    # What other agents of the session wrote, or a list of it.
+    **dict.fromkeys((
+        "background_agents_start_task", "background_agents_wait_for_first_completion",
+        "background_agents_get_task_results", "background_agents_get_all_tasks",
+        "background_agents_continue_task", "background_agents_clear_completed_task",
+        "spawn_subagent", "send_message", "wait_for_message", "set_message_permissions",
+    ), DERIVED),
+}
+
+# The functions sheath made, and the tool each is. Not an attribute alone: a host can set one,
+# and functools.wraps copies it to the host's own function.
+_own: WeakKeyDictionary[FunctionType, str] = WeakKeyDictionary()
+
+_TODO_MODULE = "agent_framework._harness._todo"
+
+
+def mark_builtin(fn: FunctionType, name: str) -> FunctionType:
+    """Record that ``fn``, this very function, is sheath's own tool ``name``."""
+    fn.sheath_builtin = name    # type: ignore[attr-defined]
+    _own[fn] = name
+    return fn
+
+
+def _own_label(fn: Any) -> str | None:
+    """The label of a call to ``fn`` if it is one of sheath's own tools or of the framework's
+    todo tools, which hold what the agent wrote."""
+    if type(fn) is not FunctionType:
+        return None
+    if fn in _own:
+        return _OWN_LABELS.get(_own[fn], UNTRUSTED)
+    # The module it was defined in: ``__module__`` is copied by functools.wraps too.
+    return TRUSTED if fn.__globals__.get("__name__") == _TODO_MODULE else None
+
+
+# --- the host's tools -------------------------------------------------------------------------
+
+# Given a call's arguments, whether what this call returns is trusted. Only True counts. An
+# argument the model left out is not in the dict.
+TrustRule = Callable[[dict[str, Any]], bool]
+
+
+@dataclass(frozen=True)
+class ToolTrust:
+    """Which of an agent's tools the host trusts. All names are exact; one that no tool has does
+    nothing. A tool with a rule is judged by the rule alone."""
+
+    tools: tuple[str, ...] = ()                                          # the host's tools
+    mcp_tools: Mapping[str, tuple[str, ...]] = field(default_factory=dict)   # by server name
+    # By a host tool's name, or (server, tool). An MCP tool's name is the server's own for it.
+    rules: Mapping[str | tuple[str, str], TrustRule] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        _check_names("trusted tools", self.tools)
+        if not isinstance(self.mcp_tools, Mapping):
+            raise ValueError(f"trusted MCP tools must be a mapping of server name to tool names, "
+                             f"got {self.mcp_tools!r}")
+        _check_names("the server names of trusted MCP tools", tuple(self.mcp_tools))
+        for server, names in self.mcp_tools.items():
+            _check_names(f"the trusted tools of MCP server {server!r}", names)
+        if not isinstance(self.rules, Mapping):
+            raise ValueError(f"trust rules must be a mapping, got {type(self.rules).__name__}")
+        for key, rule in self.rules.items():
+            pair = isinstance(key, tuple) and len(key) == 2
+            if not all(isinstance(name, str) and name for name in (key if pair else (key,))):
+                raise ValueError(f"a trust rule is for a tool's name or a (server, tool) pair of "
+                                 f"names, got {key!r}")
+            if not callable(rule):
+                raise ValueError(f"the trust rule for {key!r} must be callable, "
+                                 f"got {type(rule).__name__}")
+        for name in (*self.tools, *self.rules):
+            if name in _OWN_LABELS:
+                raise ValueError(f"{name!r} is a tool of sheath's own, and its trust is fixed; "
+                                 "only the host's tools can be marked as trusted")
+        # Copies no one else holds: what is trusted must not change afterwards.
+        for attribute, value in (
+                ("tools", tuple(self.tools)),
+                ("mcp_tools", MappingProxyType({k: tuple(v) for k, v in self.mcp_tools.items()})),
+                ("rules", MappingProxyType(dict(self.rules)))):
+            object.__setattr__(self, attribute, value)
+
+    def for_server(self, name: str) -> ToolTrust:
+        """Only what is set for the MCP server ``name``."""
+        return ToolTrust(
+            mcp_tools={k: v for k, v in self.mcp_tools.items() if k == name},
+            rules={k: v for k, v in self.rules.items() if isinstance(k, tuple) and k[0] == name})
+
+
+_NOTHING_TRUSTED = ToolTrust()
+
+
+def call_label(function: FunctionTool, arguments: Any) -> str:
+    """The label of a call to ``function``, decided before it runs: ``trusted``, ``untrusted``,
+    ``derived`` or ``reported``. A tool's settings are on the object itself: ``sheath_trust``,
+    and ``sheath_mcp_server`` (the server's name, or "") if sheath connected it over MCP."""
+    own = _own_label(getattr(function, "func", None))
+    if own is not None:
+        return own
+    trust = getattr(function, "sheath_trust", None)
+    if not isinstance(trust, ToolTrust):
+        trust = _NOTHING_TRUSTED
+    properties = getattr(function, "additional_properties", None)
+    if not isinstance(properties, Mapping):
+        properties = {}
+    key: str | tuple[str, str]
+    if _is_mcp(function, properties):
+        server = getattr(function, "sheath_mcp_server", None)
+        # MAF's private name for the tool's name before tool_name_prefix. Read only here.
+        name = properties.get("_mcp_remote_name")
+        if not (isinstance(server, str) and server and isinstance(name, str) and name):
+            return UNTRUSTED
+        key, listed = (server, name), name in trust.mcp_tools.get(server, ())
+    else:
+        key = function.name
+        # MAF's key for a tool that vouches for itself. Not for MCP: MAF can set it there from
+        # what the server says.
+        listed = key in trust.tools or properties.get("source_integrity") == TRUSTED
+    rule = trust.rules.get(key)
+    if rule is not None:
+        listed = _passes(rule, key, arguments)
+    return TRUSTED if listed else UNTRUSTED
+
+
+def _is_mcp(function: FunctionTool, properties: Mapping[str, Any]) -> bool:
+    """Whether an MCP server is behind ``function``, also one that sheath did not connect."""
+    return (hasattr(function, "sheath_mcp_server")
+            or any(isinstance(key, str) and key.startswith("_mcp") for key in properties))
+
+
+def _passes(rule: TrustRule, key: str | tuple[str, str], arguments: Any) -> bool:
+    """Whether ``rule`` returns True, and nothing else, for a copy of ``arguments``."""
+    try:
+        if arguments is None:
+            arguments = {}
+        elif hasattr(arguments, "model_dump"):
+            arguments = arguments.model_dump(exclude_unset=True)   # what the function is given
+        if not isinstance(arguments, Mapping):
+            raise TypeError("arguments that are not a mapping")
+        result: Any = rule(copy.deepcopy(dict(arguments)))
+        if inspect.iscoroutine(result):
+            result.close()
+            _log.warning("the trust rule for %s is async, which is not supported: "
+                         "the call is untrusted", key)
+    except Exception as e:  # noqa: BLE001 - the host's code; its message can quote an argument
+        _log.warning("the trust rule for %s failed (%s): the call is untrusted", key,
+                     type(e).__name__)
+        return False
+    return result is True
 
 
 # --- one call ---------------------------------------------------------------------------------

@@ -45,7 +45,8 @@ from .sandbox import (
 from .status import StatusBus, StatusEvent, bind_bus
 from .transcript import (Transcript, environment_secrets, record_agent, redact_values,
                          transcript_middleware)
-from .trust import DERIVED, TRUSTED, UNTRUSTED, TrustMark
+from .trust import (DERIVED, TRUSTED, UNTRUSTED, ToolTrust, TrustMark, TrustRule,
+                    mark_builtin)
 from .workspace import refuse_host_code
 
 if TYPE_CHECKING:
@@ -139,7 +140,7 @@ def _quiet_rejected_compaction_summaries() -> None:
 
 
 def _described(fn: Callable[..., Any], description: str) -> Callable[..., Any]:
-    """``fn`` with a different model-facing description; the signature is read through
+    """Built-in ``fn`` with a different model-facing description; the signature is read through
     ``__wrapped__``, so it is unchanged."""
 
     @functools.wraps(fn)
@@ -147,7 +148,7 @@ def _described(fn: Callable[..., Any], description: str) -> Callable[..., Any]:
         return fn(*args, **kwargs)
 
     wrapper.__doc__ = description
-    return wrapper
+    return mark_builtin(wrapper, fn.sheath_builtin)
 
 
 _SHEATH_FIXED_KWARGS = frozenset({"disable_todo", "todo_provider", "disable_mode",
@@ -161,7 +162,11 @@ class Session:
     sandbox: SandboxExecutor
     config: SheathConfig
     on_publish: OnPublish | None = None
+    # What the host trusts of the top agent's own tools. A declared sub-agent has its spec's.
+    tool_trust: ToolTrust = field(default_factory=ToolTrust, init=False, repr=False)
     _mcp_connected: list[Any] = field(default_factory=list, init=False, repr=False)
+    # By id of a connected MCP server: what the agents that have it trust of its tools.
+    _mcp_trust: dict[int, ToolTrust] = field(default_factory=dict, init=False, repr=False)
     status_bus: StatusBus = field(default_factory=StatusBus, init=False, repr=False)
     _status_cm: Any = field(default=None, init=False, repr=False)
     # Serializes parent-side file work in the root with sandbox runs (shared with the sandbox).
@@ -193,13 +198,21 @@ class Session:
     @classmethod
     def create(cls, config: SheathConfig, *, on_publish: OnPublish | None = None,
                bundles: tuple[str, ...] | None = None, secrets: Iterable[str] = (),
-               transcript_redact: Callable[[str], str] | None = None) -> "Session":
+               transcript_redact: Callable[[str], str] | None = None,
+               trust_rules: Mapping[str | tuple[str, str], TrustRule] | None = None) -> "Session":
         """Open the workspace. Sandbox ``publish()`` is enabled only when ``on_publish`` is set
         and the ``deliver`` bundle is selected (``bundles=None`` means all bundles).
 
         The transcript never holds ``secrets``, ``config.search.api_key`` or the values of
         variables named like secrets in the environment or ``./.env``; each string in it then
-        goes through ``transcript_redact``. This is best effort: see ``sheath.transcript``."""
+        goes through ``transcript_redact``. This is best effort: see ``sheath.transcript``.
+
+        ``trust_rules`` decide per call whether one of the top agent's tools is trusted: a
+        function of the call's arguments, by a host tool's name or by ``(server, tool)`` for an
+        MCP tool. They go before the lists in ``config.screen`` (``sheath.trust.ToolTrust``)."""
+        tool_trust = ToolTrust(tools=config.screen.trusted_tools,
+                               mcp_tools=config.screen.trusted_mcp_tools,
+                               rules={} if trust_rules is None else trust_rules)
         load_packages()   # before there is a folder that scripts can write to
         root, pre_existing = _resolve_root(config)
         contained = config.sandbox.backend == "container"   # scripts can't write in .sheath/
@@ -226,6 +239,7 @@ class Session:
             raise
         session = cls(root=root, store=store, sandbox=sandbox, config=config,
                       on_publish=on_publish)
+        session.tool_trust = tool_trust
         session.root_pre_existing = pre_existing
         session._start_mark(tracked=config.screen.enabled and contained
                             and not config.sandbox.network)
@@ -255,6 +269,11 @@ class Session:
     def mark(self) -> TrustMark:
         """Whether this workspace holds untrusted content, for every session on it."""
         return self.store.mark
+
+    @property
+    def trust_rules(self) -> Mapping[str | tuple[str, str], TrustRule]:
+        """The rules this session was created with."""
+        return self.tool_trust.rules
 
     def label_at(self, rel: str) -> tuple[str, str | None]:
         """The trust label of the workspace file ``rel`` (relative to the root, links resolved),
@@ -390,6 +409,7 @@ class Session:
                 except Exception:  # noqa: BLE001 - best-effort teardown
                     pass
             self._mcp_connected.clear()
+            self._mcp_trust.clear()
             await asyncio.to_thread(self.store.close)
             self._close_transcript()
             if self.config.cleanup and not self.root_pre_existing:
@@ -707,6 +727,7 @@ class Session:
         _prebuilt_tools: list | None = None,
         _node: Any = None,
         _message_node: Any = None,
+        _trust: ToolTrust | None = None,
         **maf_kwargs: Any,
     ):
         """Build a MAF agent over the selected bundles plus developer tools/MCP.
@@ -751,6 +772,9 @@ class Session:
         ``_message_node`` is the ``AgentNode`` of any sub-agent being built: it gets
         ``send_message`` (and ``set_message_permissions`` when it has or may create sub-agents)
         whenever the session has a spawn policy. A top agent with a tree gets them likewise.
+
+        ``_trust`` is what a sub-agent being built trusts of ``tools``, instead of the session's
+        settings, which are for the top agent. A prebuilt tool keeps its own.
         """
         from agent_framework import create_harness_agent  # local: heavy dep, imported at call time
 
@@ -843,12 +867,13 @@ class Session:
             msg_kw = {} if wait_timeout is None else {"wait_timeout_s": wait_timeout}
             providers.append(MessagingProvider(self.delegation, message_node, **msg_kw))
         builtin = self.tools(*bundles, overrides=prompt_overrides)
+        trust = _trust or (ToolTrust() if _agent_path else self.tool_trust)
         external: list = []
         for tool in tools or []:
             if looks_like_mcp(tool):
-                external.extend(await self._attach_mcp(tool, agent=_mcp_agent))
+                external.extend(await self._attach_mcp(tool, agent=_mcp_agent, trust=trust))
             else:
-                external.append(spill_tool(self, tool))
+                external.append(spill_tool(self, tool, trust))
         external.extend(_prebuilt_tools or [])
 
         _apply_tool_loop_limits(client, self.config)
@@ -1000,7 +1025,7 @@ class Session:
                 tools=expand_tools(spec.tools), bundles=sub_bundles,
                 name=sub_name, _mcp_agent=sub_name,
                 behaviors=spec.behaviors, prompt_overrides=spec.prompt_overrides,
-                _agent_path=sub_name,
+                _agent_path=sub_name, _trust=spec.trust,
                 _harness_extra=subagent_instructions(sub_name, grants[sub_name],
                                                      spec.prompt_overrides),
                 _node=node if can_spawn else None, _message_node=node,
@@ -1018,10 +1043,12 @@ class Session:
             delegation.add_node(node)
         self.subagent_names = tuple(subagents)
 
-    async def _attach_mcp(self, tool: Any, *, agent: str | None = None) -> list:
+    async def _attach_mcp(self, tool: Any, *, agent: str | None = None,
+                          trust: ToolTrust | None = None) -> list:
         """Connect an MCP server, attach the spill parser, capture its status, own its lifecycle.
 
-        ``agent`` tags the server's status events with the sub-agent that owns it.
+        ``agent`` tags the server's status events with the sub-agent that owns it. ``trust`` is
+        what that agent trusts. Its settings go by the server's name, so without one nothing is.
         """
         from .mcp_status import inject_progress_tokens, install_status_wrappers
         from .spill import make_spill_parser
@@ -1036,6 +1063,14 @@ class Session:
             raise RuntimeError(f"failed to connect MCP server {server!r}: {e}") from e
         # Register before the parser loop so aclose() still closes this server if the loop raises.
         self._mcp_connected.append(tool)
+        name = getattr(tool, "name", None)
+        name = name if isinstance(name, str) else ""
+        trust = (trust or ToolTrust()).for_server(name)
+        if self._mcp_trust.setdefault(id(tool), trust) != trust:
+            # The agents share its function objects, so one's settings would be the other's too.
+            trust = self._mcp_trust[id(tool)] = ToolTrust()
+            _log.warning("agents that share MCP server %s trust different tools of it: "
+                         "none is trusted", server)
         functions = list(tool.functions)
 
         def wire() -> None:
@@ -1044,6 +1079,7 @@ class Session:
             inject_progress_tokens(tool, server, token_map, every)
             for ft in every:
                 ft.result_parser = make_spill_parser(self, ft.name)
+                ft.sheath_mcp_server, ft.sheath_trust = name, trust
 
         wire()   # after connect: tools are now loaded
         _rewire_after_reloads(tool, wire)

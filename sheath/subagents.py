@@ -23,7 +23,7 @@ from sheath.config import SheathConfig
 from sheath.delegation import CURRENT_RUN, RunState, _is_finite, _is_int, attach, detach
 from sheath.prompts import PromptOverrides
 from sheath.status import StatusEvent, bind_agent, report_progress, watch_refusals
-from sheath.trust import DERIVED
+from sheath.trust import DERIVED, ToolTrust
 
 _NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
 _NAME_PATTERN = "^[A-Za-z][A-Za-z0-9_-]{0,63}$"
@@ -44,6 +44,7 @@ class SubagentSpec:
     write_to: tuple[str, ...] = ()           # workspace paths it may write besides its folder
     behaviors: Behaviors | None = None       # its own opt-in behaviors; none from its creator
     prompt_overrides: PromptOverrides | None = None   # its own; none from its creator
+    trust: ToolTrust | None = None           # marks some of ``tools`` as trusted; None = no marks
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -128,6 +129,8 @@ def _check_values(name: str, spec: SubagentSpec) -> None:
                             "subagent_task_timeout_s")
     if not isinstance(spec.tools, (tuple, list)):
         refuse("tools", "a tuple or list")
+    if spec.trust is not None and not isinstance(spec.trust, ToolTrust):
+        refuse("trust", "a ToolTrust, or None")
 
 
 def validate_subagents(

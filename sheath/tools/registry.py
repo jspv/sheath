@@ -12,7 +12,7 @@ from typing import Any
 
 from ..session import Session
 from ..status import note_refusal
-from ..trust import DERIVED, claim_only_handles, note_label
+from ..trust import DERIVED, claim_only_handles, mark_builtin, note_label
 # Import the impl functions directly. NB: importing the submodules with `from . import
 # search` would get the *function* `search` (the package __init__ re-exports it, shadowing
 # the submodule of the same name) -- so always alias the functions, not the modules.
@@ -48,7 +48,7 @@ def _refusals(fn: Callable[..., Any]) -> Callable[..., Any]:
 
 def build_tools(session: Session) -> list:
     """Return the agent's tool callables, each bound to ``session``. The attribute
-    ``sheath_builtin``, its name, tells a built-in tool from one of the host's."""
+    ``sheath_builtin`` is its name; ``trust.call_label`` goes by the function itself."""
 
     @_refusals
     def read_file(path: str, start_line: int = 1, limit: int = 2000,
@@ -137,6 +137,4 @@ def build_tools(session: Session) -> list:
 
     tools = [read_file, write_file, edit_file, list_files, search, fetch_url, run_python,
              inspect_handle, web_search, web_extract, read_document, publish_file, publish_handle]
-    for tool in tools:
-        tool.sheath_builtin = tool.__name__
-    return tools
+    return [mark_builtin(tool, tool.__name__) for tool in tools]
