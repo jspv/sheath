@@ -5,10 +5,10 @@ sees the arguments a tool runs with and all other middleware sees the result it 
 knows is in the session's ``ScreenState``: the screen, the verdicts so far and the settings.
 
 It is a filter, not a security boundary: the screen guesses, and trusted text is never scanned.
-Images, audio and other binary items are not scanned either, and pass without a notice; a file in
-a result whose type is text is. Whatever goes wrong here goes down the ``on_error`` path: no text
-passes unchecked without a notice. Nothing that is logged or recorded quotes the text, or an
-exception that could.
+Links, images, audio and other binary files are not scanned either, and pass without a notice. A
+file whose type is text is, and so is an item of a kind not known here, as JSON. Whatever goes
+wrong goes down the ``on_error`` path: no text passes unchecked without a notice. Nothing that is
+logged or recorded quotes the text, or an exception that could.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ import copy
 import functools
 import hashlib
 import inspect
+import json
 import logging
 import math
 import re
@@ -200,20 +201,19 @@ class _Found:
     verdicts: list[Verdict] = field(default_factory=list)     # each covers some of the text
     held: list[str] = field(default_factory=list)     # the handles that hold all of the text
 
-    def read(self, items: list[Content]) -> None:
-        """Take ``items`` as the result. Raises if one is text that cannot be read, but only
-        once the text of the others is here, so that it can be kept."""
+    def read(self, items: list[Content]) -> Exception | None:
+        """Take ``items`` as the result. Returns why one could not be read, if so: the text of the
+        others is here all the same, to be scanned and kept."""
         self.items = items
         texts, problem = [], None
         for item in items:
             try:
                 texts += _texts_of(item)
-            except Exception as e:  # noqa: BLE001 - raised below
+            except Exception as e:  # noqa: BLE001 - for the caller, once it has done the rest
                 problem = e
         self.text = "\n".join(texts)
         self.sha = _sha(self.text)
-        if problem is not None:
-            raise problem
+        return problem
 
 
 class ScreenState:
@@ -268,9 +268,11 @@ class ScreenState:
         try:
             if self.settle(call) or _is_approval_request(result):
                 return result
-            found.read(_items(result))
-            if found.text.strip():
+            problem = found.read(_items(result))
+            if found.text.strip() or problem is not None:
                 await self._scan(function, call, found)
+            if problem is not None:     # only now, as what is flagged outweighs it
+                raise problem
         except Exception as e:  # noqa: BLE001 - it must neither hide the result nor let it pass
             failure = e.kind if isinstance(e, _ScreenFailed) else type(e).__name__
         try:
@@ -302,7 +304,7 @@ class ScreenState:
         if only_handles:
             found.held = list(noted)
         batch = {sha: text for _, sha, text in whole.values()}
-        if not only_handles or len(whole) < len(missing):
+        if found.text.strip() and (not only_handles or len(whole) < len(missing)):
             batch[found.sha] = found.text
         found.verdicts += [self._texts[sha] for sha in batch if sha in self._texts]
         new = {sha: text for sha, text in batch.items() if sha not in self._texts}
@@ -489,16 +491,23 @@ def _items(result: Any) -> list[Content]:
 
 
 def _texts_of(item: Content) -> list[str]:
-    """The text in ``item``: also that of an error, and of a file held as a data URI whose type is
-    text. Raises if such a file cannot be read."""
-    texts = [item.text, item.message, item.error_code, item.error_details]
+    """The text in ``item``. For a file held as a data URI, its content if its type is text; for
+    an item of a kind not known here, all of it as JSON. Raises if either cannot be read."""
+    if item.type in ("text", "error"):
+        texts = (item.text, item.message, item.error_code, item.error_details)
+        return [text for text in texts if isinstance(text, str) and text]
+    if item.type not in ("data", "uri"):
+        return [json.dumps(item.to_dict(), ensure_ascii=False)]
     uri = item.uri
-    if isinstance(uri, str) and uri[:5].lower() == "data:":
-        # Clients go by either type, so one that says text is enough. Without any, it is text.
-        kinds = [_media_type(item.media_type), _media_type(uri[5:].partition(",")[0])]
-        if any(map(_is_text_type, kinds)) or not any(kinds):
-            texts.append(_file_text(uri))
-    return [text for text in texts if isinstance(text, str) and text]
+    if not isinstance(uri, str) or uri[:5].lower() != "data:":
+        return []
+    # Clients go by either type, so one that says text is enough. Without a real one in the URI
+    # it is taken for text.
+    inner = _media_type(uri[5:].partition(",")[0])
+    if (_is_text_type(_media_type(item.media_type)) or _is_text_type(inner)
+            or (inner and not _PLAIN_TYPE.fullmatch(inner)) or not (inner or item.media_type)):
+        return [_file_text(uri)]
+    return []
 
 
 def _media_type(value: Any) -> str:
@@ -511,9 +520,19 @@ def _is_text_type(media_type: str) -> bool:
             or media_type.endswith(("+json", "+xml")))
 
 
+_PLAIN_TYPE = re.compile(r"[\w.+-]+/[\w.+-]+", re.ASCII)
+# What a data URI may have before the comma. Anything else, such as a quoted value, a space or
+# "base64" in the wrong place, could make one reader decode it in another way than the next.
+_PLAIN_HEAD = re.compile(r"data:([\w.+-]+/[\w.+-]+)?( ?; ?[\w.+-]+=[\w.+-]*)*(;base64)?",
+                         re.ASCII | re.IGNORECASE)
+
+
 def _file_text(uri: str) -> str:
+    """The text of a data URI. Raises if there is any doubt about what it is."""
     from .spill import data_uri_bytes  # local: spill imports session -> circular
 
+    if not _PLAIN_HEAD.fullmatch(uri.partition(",")[0]):
+        raise ValueError("the head of the data URI cannot be read")
     text = data_uri_bytes(uri).decode("utf-8")
     if "\0" in text:      # most likely UTF-16, which the screen would not see as words
         raise ValueError("the file is not UTF-8 text")

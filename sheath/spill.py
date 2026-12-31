@@ -336,7 +336,9 @@ def _as_array(obj: Any, split: dict[str, Any]) -> Any:
 
 def data_uri_bytes(uri: str) -> bytes:
     """The content of a data URI. Raises ``Unconvertible`` if it is malformed."""
-    head, _, body = uri.partition(",")
+    head, comma, body = uri.partition(",")
+    if not comma or head.count('"') % 2:     # this comma is in a quoted name
+        raise Unconvertible("invalid data URI")
     try:
         if not head.lower().endswith(";base64"):
             return unquote_to_bytes(body)

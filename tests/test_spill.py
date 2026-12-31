@@ -480,6 +480,17 @@ def test_a_plain_data_uri_with_invalid_text_is_a_readable_error(tmp_path):
     assert not sess.handles
 
 
+@pytest.mark.parametrize("uri", ["data:application/pdf " + "x" * 1000,
+                                 'data:application/pdf;name="a,b";base64,' + "QUFB" * 300],
+                         ids=["no comma", "quoted comma"])
+def test_a_data_uri_whose_content_cannot_be_told_is_a_readable_error(tmp_path, uri):
+    """No comma, or the first one is in a quoted name."""
+    sess = _session(tmp_path)
+    out = make_spill_parser(sess, "t")([Content("data", uri=uri, media_type="application/pdf")])
+    assert _all_text(out) == "Error: t returned a Content that could not be read."
+    assert not sess.handles
+
+
 def test_many_small_binary_parts_do_not_add_up(tmp_path):
     sess = _session(tmp_path, spill_threshold_bytes=8192)
     out = make_spill_parser(sess, "t")(
