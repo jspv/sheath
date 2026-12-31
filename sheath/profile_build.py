@@ -223,7 +223,7 @@ def _made_screen(make: Callable[[], Any], ref: str, *, key: str) -> Any:
     """What ``make`` returns. Its errors become a ``ProfileError``, but for the
     ``ScreenUnavailable`` of a screen that says what it lacks."""
     try:
-        inspect.signature(make).bind()
+        inspect.signature(make, follow_wrapped=False).bind()    # as it is called
     except TypeError:
         raise ProfileError([Problem(
             PROFILE_FILE, key, f"{json.dumps(ref)} needs arguments, and is called with none.",

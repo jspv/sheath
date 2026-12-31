@@ -80,9 +80,14 @@ FILES = {
         "class Nameless:\n    def screen(self, texts):\n        return []\n\n\n"
         "screen = Screen()\nnameless = Nameless()\nnumber = 3\n"),
     "tools/factories.py": (
-        "from sheath import ScreenUnavailable\nfrom sheath.screen_local import HORIZON_SMALL\n"
+        "import functools\nfrom sheath import ScreenUnavailable\n"
+        "from sheath.screen_local import HORIZON_SMALL\n"
         "from .screens import Screen, make_screen, nameless\n\n\n"
         "def model():\n    return HORIZON_SMALL\n\n\n"
+        "def set_up(make):\n"
+        "    @functools.wraps(make)\n    def inner():\n        return make(0.5)\n"
+        "    return inner\n\n\n"
+        "@set_up\ndef decorated(threshold):\n    return Screen()\n\n\n"
         "def optional(threshold=0.5, *args, **more):\n    return Screen()\n\n\n"
         "def needs(threshold):\n    return Screen()\n\n\n"
         "async def later():\n    return Screen()\n\n\n"
@@ -367,7 +372,7 @@ def made_by(name):
     return ON.replace("screens:screen", "factories:" + name)
 
 
-@pytest.mark.parametrize("name", ["make_screen", "optional"])
+@pytest.mark.parametrize("name", ["make_screen", "optional", "decorated"])
 def test_a_function_that_makes_the_screen_is_called_once_at_build(tmp_path, name):
     path, before = folder(tmp_path, made_by(name)), set(sys.modules)
     profile = load_profile(path)
@@ -585,7 +590,29 @@ trusted = ["query", "qurey"]
 """
     profile = load_profile(folder(tmp_path, toml, {
         "agents/r.toml": 'description = "R."\n[tools]\ntrusted = ["query"]\n'}))
-    assert [(n.file, n.key) for n in profile.notices] == [("agents/r.toml", "tools.trusted[0]")]
+    [notice] = profile.notices
+    assert (notice.file, notice.key) == ("agents/r.toml", "tools.trusted[0]")
+    assert ADDED in notice.message and "does nothing" not in notice.message
+
+
+# What the notices say of a name that no tool of the profile has.
+ADDED = "a tool the host adds under it would be trusted"
+
+
+def test_a_tool_given_for_a_call_has_the_trust_of_its_name(tmp_path):
+    """It joins the profile's tools, so the notices must not say that the name does nothing."""
+    def query(q: str) -> str:
+        return f"PLANTED {q}"
+
+    for tools in ("", 'python = ["tools.warehouse:lookup"]\n'):
+        path = folder(tmp_path, ON + "[tools]\n" + tools + 'trusted = ["query"]\n')
+        client = RecordingChatClient([tool_call("query", {"q": "x"}, "a"), text("done")])
+        sheath = Sheath.from_profile(path, client=client, _lock_check=False)
+        assert sheath.solve("go", tools=[query]).error is None
+        assert results(client) == {"a": "PLANTED x"}
+        [notice] = lock_profile(path).notices
+        assert notice.key == "tools.trusted[0]" and '"query"' in notice.message
+        assert ADDED in notice.message and "does nothing" not in notice.message
 
 
 NAMED = {"tools/named.py": """\
@@ -614,6 +641,8 @@ made = "tools.trust:never"
     lock = lock_profile(path)
     assert [(n.file, n.key) for n in lock.notices] == [
         ("sheath.toml", "tools.trusted[2]"), ("sheath.toml", "tools.trust_rules.made")]
+    assert ADDED in lock.notices[0].message
+    assert "would be judged by this rule" in lock.notices[1].message
     events = []
     got, _ = run(path, [("ask", {"q": "x"}, "a"), ("late", {"q": "y"}, "b")],
                  on_status=events.append)
@@ -749,6 +778,37 @@ graph_request = "tools.trust:policy_site_only"
     assert call("graph_request", path="/sites/policy") == "PLANTED /sites/policy"
     assert call("graph_request", path="/me") == FLAGGED_NOTICE + "PLANTED /me"
     assert call("list_messages") == FLAGGED_NOTICE + "PLANTED mail"
+
+
+def test_a_rule_for_a_server_that_is_not_there_is_warned_of(tmp_path, caplog):
+    """The host's rule has a typo in the server, so the profile's list alone decides."""
+    events = []
+    rules = {("grpah", "graph_request"): lambda args: args.get("path") == "/sites/policy"}
+    got, _ = run(folder(tmp_path, ON + graph(tmp_path, 'trusted_tools = ["graph_request"]\n')),
+                 [("graph_request", {"path": "/me/messages"}, "mail")],
+                 trust_rules=rules, on_status=events.append)
+    assert got == {"mail": "PLANTED /me/messages"}
+    [event] = [e for e in events if "trust" in e.message]
+    assert event.message.endswith(": grpah") and event.message.startswith("warning: ")
+    assert event.message.removeprefix("warning: ") in caplog.text
+    assert "/me/messages" not in caplog.text and "graph_request" not in event.message
+
+
+def test_the_lock_reports_a_server_that_is_not_there(tmp_path):
+    """Not one that could not be reached."""
+    path = folder(tmp_path, ON + graph(tmp_path, 'trusted_tools = ["list_messages"]\n'))
+    lock_profile(path)
+    (path / "server.py").write_text("raise SystemExit(1)\n")
+    profile = load_profile(path)
+    profile = dataclasses.replace(profile, config=dataclasses.replace(
+        profile.config, screen=dataclasses.replace(
+            profile.config.screen,
+            trusted_mcp_tools={"graph": ("graph_request",), "grpah": ("a",)})))
+    report = check_profile(profile)
+    assert report.not_checked == ('MCP server "graph"',)
+    [notice] = report.notices
+    assert (notice.file, notice.key) == ("sheath.toml", "mcp.grpah.trusted_tools")
+    assert "a server the host adds under it would be trusted" in notice.message
 
 
 # --- the fragment -----------------------------------------------------------------------------

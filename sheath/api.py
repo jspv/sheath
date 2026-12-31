@@ -231,10 +231,12 @@ class Sheath:
         ``None`` means "the default", and a profile's default is its own value. Raises
         ``ProfileError`` for a profile that cannot be loaded or built.
 
-        ``tools=`` replaces the profile's tools and MCP servers, and with them what
-        ``sheath.toml`` trusts of these and its trust rules: a tool of yours is not trusted for
+        ``tools=`` given here replaces the profile's tools and MCP servers, and with them what
+        ``sheath.toml`` trusts of these and its trust rules: a tool given here is not trusted for
         having the same name. Say what you trust with ``config=`` (``ScreenConfig``) and
-        ``trust_rules=``.
+        ``trust_rules=``. Tools given for one call or conversation (``solve(tools=)``,
+        ``aopen(tools=)``) join the profile's instead, and its trust goes by name: one with a
+        name that the profile trusts, or has a rule for, is trusted or judged like its own.
 
         Profile tools are trusted host code: every reference is imported in this process, and
         any callable it names becomes a tool the model can call, running outside the sandbox.

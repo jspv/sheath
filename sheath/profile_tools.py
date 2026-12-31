@@ -429,6 +429,13 @@ def _check_trust(table: Mapping[str, Any], trusted_key: str, *, root: Path, file
     return names, problems, notices
 
 
+def added_later(key: str) -> str:
+    """What the trust at ``key`` still does if no tool of the profile has the name: a tool given
+    for one call joins the profile's, and is known by its name."""
+    return "a tool the host adds under it would be " + (
+        "judged by this rule." if "trust_rules" in key else "trusted.")
+
+
 def parse_tools_and_mcp(tools_table: Mapping[str, Any] | None,
                         mcp_table: Mapping[str, Any] | None, *, root: Path, file: str,
                         tools_key: str = "tools", mcp_key: str = "mcp",
@@ -472,7 +479,8 @@ def parse_tools_and_mcp(tools_table: Mapping[str, Any] | None,
             # Only this is sure: a tool can have another name than its reference. Session warns
             # of the names that no tool turns out to have.
             notices.append(Problem(
-                file, key, f"this file's {python_key} names no tool, so this does nothing.",
+                file, key, f"{json.dumps(name)}: this file's {python_key} names no tool; "
+                + added_later(key),
                 f"add the tool to {python_key}, or remove this."))
 
     servers: dict[str, McpSpec] = {}

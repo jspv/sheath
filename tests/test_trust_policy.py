@@ -16,6 +16,8 @@ from agent_framework._harness._todo import TodoProvider
 from agent_framework._tools import SKIP_PARSING, normalize_tools
 from pydantic import BaseModel
 
+from test_screen_gate import Fake
+
 from sheath import Session, Sheath, SheathConfig
 from sheath.behaviors import Behaviors
 from sheath.config import ScreenConfig
@@ -29,10 +31,10 @@ from sheath.trust import DERIVED, REPORTED, TRUSTED, UNTRUSTED, ToolTrust, call_
 _FIXTURES = Path(__file__).parent / "fixtures"
 
 
-def session(tmp_path, *, rules=None, mcp=None, tools=(), **kw):
-    screen = ScreenConfig(trusted_tools=tools, trusted_mcp_tools=mcp or {})
+def session(tmp_path, *, rules=None, mcp=None, tools=(), scan=False, **kw):
+    screen = ScreenConfig(enabled=scan, trusted_tools=tools, trusted_mcp_tools=mcp or {})
     return Session.create(SheathConfig(root_dir=tmp_path / "r", screen=screen, **kw),
-                          trust_rules=rules)
+                          trust_rules=rules, screen=Fake() if scan else None)
 
 
 def host_tool(name="query", **properties):
@@ -483,7 +485,7 @@ def test_a_name_the_server_does_not_have_is_warned_of(tmp_path, caplog):
         assert event.message.startswith("warning: ") and event.message.endswith(": g_b, aa")
 
     on_agent(tmp_path, body, tools=[server],
-             settings={"mcp": {"graph": ("a", "g_b", "nosuch"), "mail": ("x",)},
+             settings={"scan": True, "mcp": {"graph": ("a", "g_b", "nosuch")},
                        "rules": {("graph", "aa"): lambda args: False,
                                  ("graph", "c"): lambda args: False}})
 
@@ -512,7 +514,78 @@ def test_names_that_the_server_has_are_not_warned_of(tmp_path, caplog):
         assert warnings_in(caplog) == []
 
     on_agent(tmp_path, body, tools=[server, unlisted, host_tool()],
-             settings={"mcp": {"graph": ("a", "hidden"), "mail": ("x",)}, "tools": ("query",)})
+             settings={"scan": True, "mcp": {"graph": ("a", "hidden"), "mail": ("x",)},
+                       "tools": ("query",)})
+
+
+def absent(server):
+    return f"trust is set for MCP servers that this agent does not have: {server}"
+
+
+@pytest.mark.parametrize("settings", [
+    {"rules": {("grpah", "a"): lambda args: False}}, {"mcp": {"graph": ("a",), "grpah": ("b",)}}],
+    ids=["rule", "list"])
+def test_a_server_the_agent_does_not_have_is_warned_of(tmp_path, caplog, settings):
+    """A rule under a wrong server name leaves its tool trusted by the list. Said once, though
+    the session builds a second agent."""
+    events = []
+
+    async def main():
+        async with session(tmp_path, scan=True, **{"mcp": {"graph": ("a",)}, **settings}) as sess:
+            sess.subscribe(events.append)
+            for _ in range(2):
+                await sess.create_agent(StubChatClient([text("")]), bundles=("code",),
+                                        tools=[FakeMCP("graph", "a")])
+    asyncio.run(main())
+    assert [(e.tool, e.agent, e.message) for e in events] == [
+        ("sheath", None, "warning: " + absent("grpah"))]
+    [warning] = warnings_in(caplog)
+    assert warning.endswith(absent("grpah"))
+
+
+def test_a_role_is_warned_of_servers_it_does_not_have_itself(tmp_path, caplog):
+    spec = SubagentSpec(description="d", client=StubChatClient([text("")]),
+                        trust=ToolTrust(mcp_tools={"graph": ("a",), "hr": ("b",)}))
+
+    async def body(sess, functions):    # the top agent has graph
+        [warning] = warnings_in(caplog)
+        assert "(helper)" in warning and warning.endswith(absent("graph, hr"))
+
+    on_agent(tmp_path, body, subagents={"helper": spec}, tools=[FakeMCP("graph", "a")],
+             settings={"scan": True, "mcp": {"graph": ("a",)}})
+
+
+def test_servers_that_share_a_name_are_not_absent(tmp_path, caplog):
+    async def body(sess, functions):
+        [warning] = warnings_in(caplog)
+        assert "more than one MCP server" in warning
+
+    on_agent(tmp_path, body, settings={"scan": True, "mcp": {"graph": ("a",)}},
+             tools=[FakeMCP("graph", "a", prefix=prefix) for prefix in ("g_", "m_")])
+
+
+def test_a_server_that_fails_to_connect_is_not_absent(tmp_path, caplog):
+    server = FakeMCP("graph", "a")
+
+    async def refuse():
+        raise OSError("refused")
+    server.connect = refuse
+    with pytest.raises(RuntimeError, match="failed to connect"):
+        on_agent(tmp_path, None, tools=[server],
+                 settings={"scan": True, "mcp": {"graph": ("a",)}})
+    assert warnings_in(caplog) == []
+
+
+def test_nothing_is_warned_of_while_the_screen_is_off(tmp_path, caplog):
+    """Nothing is scanned then, so nothing is trusted by mistake."""
+    server = FakeMCP("graph", "a")
+
+    async def body(sess, functions):
+        await server.load_tools()
+        assert warnings_in(caplog) == [] and sess._held_events == []
+
+    on_agent(tmp_path, body, tools=[server, host_tool()],
+             settings={"mcp": {"graph": ("nosuch",), "grpah": ("a",)}, "tools": ("qurey",)})
 
 
 def test_a_prompt_of_the_server_is_not_a_tool_it_has(tmp_path, caplog):
@@ -521,7 +594,7 @@ def test_a_prompt_of_the_server_is_not_a_tool_it_has(tmp_path, caplog):
         assert warning.endswith(": a")
 
     on_agent(tmp_path, body, tools=[FakeMCP("graph", "a", properties={"_mcp_is_tool": False})],
-             settings={"mcp": {"graph": ("a",)}})
+             settings={"scan": True, "mcp": {"graph": ("a",)}})
 
 
 def test_each_agent_is_warned_of_its_own_names(tmp_path, caplog):
@@ -531,7 +604,8 @@ def test_each_agent_is_warned_of_its_own_names(tmp_path, caplog):
                         trust=ToolTrust(tools=("qurey",), mcp_tools={"graph": ("theirs",)}))
 
     async def main():
-        async with session(tmp_path, mcp={"graph": ("ours",)}, tools=("mine",)) as sess:
+        async with session(tmp_path, scan=True, mcp={"graph": ("ours",)},
+                           tools=("mine",)) as sess:
             sess.subscribe(events.append)
             await sess.create_agent(StubChatClient([text("")]), tools=[FakeMCP("graph", "a")],
                                     bundles=("code",), subagents={"helper": spec})
@@ -549,8 +623,9 @@ def test_the_warning_reaches_a_host_that_subscribes_after_the_connect(tmp_path, 
         pytest.importorskip("agent_framework_ag_ui")
     events, streamed = [], []
     config = SheathConfig(root_dir=tmp_path / "r",
-                          screen=ScreenConfig(trusted_mcp_tools={"graph": ("nosuch",)}))
-    sheath = Sheath(config, client=StubChatClient([text("a"), text("b")]),
+                          screen=ScreenConfig(enabled=True,
+                                              trusted_mcp_tools={"graph": ("nosuch",)}))
+    sheath = Sheath(config, screen=Fake(), client=StubChatClient([text("a"), text("b")]),
                     tools=[FakeMCP("graph", "a")], on_status=events.append)
 
     async def main():

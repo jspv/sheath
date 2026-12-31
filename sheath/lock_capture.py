@@ -46,7 +46,7 @@ from .handles import HandleStore
 from .lock import AgentLock, CodeLock, Lock, LockError, McpLock, ToolLock, lock_to_toml
 from .paths import PathEscapesRootError, safe_path
 from .profile_tools import (EnvRef, McpSpec, _looks_like_credential, _param_is_credential,
-                            _redact_url, _redacted_args)
+                            _redact_url, _redacted_args, added_later)
 from .profile_tables import Problem, _join
 from .profiles import PROFILE_FILE, Profile
 from .prompts import PromptOverrides, render
@@ -712,28 +712,33 @@ async def _capture_full(profile: Profile, run_profile: Profile) -> Lock:
 
 def _unknown_trust(profile: Profile, found: Iterable[tuple[str | None, str | None,
                                                             tuple[str, ...]]]) -> Iterator[Problem]:
-    """A notice for each trusted name that no tool has, at the key that says it."""
+    """A notice for each trusted name that no tool has, at the key that says it, and for each
+    server that is trusted and not there. One that could not be connected is there."""
     for agent, server, names in found:
         spec = profile.subagents[agent] if agent else profile
         file = f"agents/{agent}.toml" if agent else PROFILE_FILE
         if server is None:
             base, key, trusted, rules = "tools", "trusted", spec.trusted, spec.trust_rules
-            message = "no tool in this file's tools.python has this name"
+            message = "no tool in this file's tools.python has this name; "
             fix = "write the tool's own name, which can differ from its reference, or remove it."
         else:
             base, key = _join("mcp", server), "trusted_tools"
             trusted, rules = ((spec.mcp[server].trusted_tools, spec.mcp[server].trust_rules)
                               if server in spec.mcp else
                               (profile.config.screen.trusted_mcp_tools.get(server, ()), {}))
-            message = "the server has no tool of this name"
+            message = "the server has no tool of this name, so this does nothing."
             fix = "write the server's own name of the tool, without tool_name_prefix, or remove it."
+        if not names and server is not None and server not in spec.mcp:
+            yield Problem(file, _join(base, key), f"no MCP server of the profile is named "
+                          f"{json.dumps(server)}; a server the host adds under it would be "
+                          "trusted.", "correct the server's name, or remove it.")
         for name in names:
             at = [f"{_join(base, key)}[{trusted.index(name)}]"] if name in trusted else []
             if name in rules:
                 at.append(_join(_join(base, "trust_rules"), name))
             for where in at or [_join(base, key)]:
-                yield Problem(file, where, f"{json.dumps(name)}: {message}, so this does nothing.",
-                              fix)
+                says = message + (added_later(where) if server is None else "")
+                yield Problem(file, where, f"{json.dumps(name)}: {says}", fix)
 
 
 def _agent_lock(static: AgentLock, sent: _Sent, roots: tuple[str, ...]) -> AgentLock:
