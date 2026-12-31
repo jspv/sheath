@@ -515,7 +515,7 @@ class Transcript:
         return line
 
     def _summary(self, handle: Handle) -> dict[str, Any]:
-        """``handle.summary()``, redacted before it cuts anything."""
+        """What ``handle.summary()`` shows, redacted before it cuts anything."""
         changes: dict[str, Any] = {}
         if handle.schema is not None and len(handle.schema) > 1000:   # it can show fewer
             changes["schema"] = dict(itertools.islice(handle.schema.items(), 1000))
@@ -528,7 +528,7 @@ class Transcript:
                     changes[name] = _Field(self._redact).text(text)
             if handle.ends is not None:
                 changes["ends"] = tuple(_Field(self._redact).text(text) for text in handle.ends)
-        return (replace(handle, **changes) if changes else handle).summary()
+        return (replace(handle, **changes) if changes else handle).view()
 
     def _redact(self, text: str) -> str:
         if not self._redactors:

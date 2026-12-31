@@ -19,6 +19,7 @@ from ..config import FetchConfig
 from ..egress import BlockedAddressError, guarded_fetch
 from ..session import Session
 from ..status import report_progress
+from ..trust import hosts_label, note_label
 
 _USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -71,18 +72,21 @@ def fetch_url(session: Session, url: str, max_bytes: int | None = None,
     Returns the handle summary on success, or ``{"error", "status", "url"}`` on an HTTP
     error / network failure. Follows redirects, re-validating each hop against egress
     policy, and sends a browser User-Agent. Enforces the session's allowed schemes and
-    byte cap. ``client`` is injectable for testing.
+    byte cap. ``client`` is injectable for testing. The handle is trusted only if every host
+    on the way is in ``FetchConfig.trusted_hosts``.
     """
     cfg = session.config.fetch
     # The per-call limit is model-supplied; the ceiling is the host's.
     limit = cfg.max_bytes if max_bytes is None else max(1, min(int(max_bytes),
                                                                cfg.max_bytes_ceiling))
 
+    hops: list[str] = []
     scheme = urlparse(url).scheme
     if scheme not in cfg.allowed_schemes:
         # Structured, like every other failure here and like read_document's handling of
         # exactly this case. Raising made one of this tool's failure modes arrive as a
         # "function failed" the model could not read or adapt to.
+        note_label(hosts_label(hops, cfg.trusted_hosts))
         return {"error": f"scheme {scheme!r} not allowed (allowed: {cfg.allowed_schemes})",
                 "status": None, "url": url}
 
@@ -92,7 +96,7 @@ def fetch_url(session: Session, url: str, max_bytes: int | None = None,
     client = client or _default_client(cfg)
     try:
         try:
-            got = guarded_fetch(url, cfg, client=client, max_bytes=limit)
+            got = guarded_fetch(url, cfg, client=client, max_bytes=limit, hops=hops)
         except BlockedAddressError as e:
             return {"error": f"blocked by egress policy: {e}", "status": None, "url": url}
         except httpx.HTTPError as e:
@@ -100,6 +104,8 @@ def fetch_url(session: Session, url: str, max_bytes: int | None = None,
     finally:
         if owns_client:
             client.close()
+        label = hosts_label(hops, cfg.trusted_hosts)
+        note_label(label)      # whatever happens next: an error quotes the server too
 
     if got.is_error:  # 4xx/5xx -> structured error the model can adapt to
         return {"error": f"HTTP {got.status_code} for {got.url}",
@@ -116,8 +122,8 @@ def fetch_url(session: Session, url: str, max_bytes: int | None = None,
                              f"a larger max_bytes (ceiling {cfg.max_bytes_ceiling})",
                     "url": url}
         handle = session.store.put(body, source=f"fetch_url({url})", kind="binary",
-                                   ext=_ext_for(url, content_type))
-        return handle.summary()
+                                   ext=_ext_for(url, content_type), trust=label)
+        return handle.as_result()
 
     try:
         text = body.decode(got.encoding, errors="replace")
@@ -129,17 +135,18 @@ def fetch_url(session: Session, url: str, max_bytes: int | None = None,
     if "json" in content_type and not got.truncated:
         try:
             handle = session.store.put(json.loads(text), source=f"fetch_url({url})",
-                                       kind="json")
+                                       kind="json", trust=label)
         except ValueError:
             handle = None                 # mislabelled or malformed: keep it as text
     if handle is None and "html" in content_type and not raw:
         import trafilatura
         md = trafilatura.extract(text, output_format="markdown")
-        handle = session.store.put(md if md else text, source=f"fetch_url({url})", kind="text")
+        handle = session.store.put(md if md else text, source=f"fetch_url({url})", kind="text",
+                                   trust=label)
     if handle is None:
-        handle = session.store.put(text, source=f"fetch_url({url})", kind="text")
+        handle = session.store.put(text, source=f"fetch_url({url})", kind="text", trust=label)
 
-    summary = handle.summary()
+    summary = handle.as_result()
     if got.truncated:
         summary["truncated"] = True
         declared = got.headers.get("content-length", "")

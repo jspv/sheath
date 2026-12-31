@@ -23,6 +23,7 @@ from ..paths import safe_path
 from ..procio import run_bounded
 from ..root_lock import scripts_kept_out
 from ..session import Session
+from ..trust import DERIVED, claim_only_handles, note_handle, note_label
 
 _MAX_MATCHES = 1000
 _MAX_SEARCH_FILE_BYTES = 50 * 1024 * 1024
@@ -121,26 +122,44 @@ def search(session: Session, pattern: str, path: str = ".", glob: str | None = N
                 if alone:
                     base, state = _search_base(session, path)
                     if base is None:
-                        return []
+                        hits = []
                     # It also goes by name only. Withholding its hits afterwards would still tell
                     # whether a file matched, so state files under other names need the scan that
                     # skips them.
-                    if state.names_suffice():
+                    elif state.names_suffice():
                         hits = _search_rg(rg, session.root, base, pattern, glob, ignore_case,
                                           max_matches, output)
         if hits is None:
             base, _ = _search_base(session, path)
-            if base is None:
-                return []
-            hits = _search_python(session.root, base, pattern, ignore_case, max_matches, glob,
-                                  output)
+            hits = [] if base is None else _search_python(
+                session.root, base, pattern, ignore_case, max_matches, glob, output)
         notes = [hit for hit in hits if "note" in hit]
         hits, checked = _withhold_altered([hit for hit in hits if "note" not in hit], check)
         if context:
             _add_context(session.root, hits, context, checked)
+        names = [hit["file"] for hit in hits]
         for hit in hits:   # until here "file" is the name as the filesystem has it
             hit["file"] = os.fsencode(hit["file"]).decode("utf-8", errors="replace")
-        return _fit(hits) + notes
+        fitted = _fit(hits)   # the first of them, and maybe a note
+        _note_files(session, {name: output == "hits" and "error" not in hit
+                              for name, hit in zip(names, fitted) if "note" not in hit})
+        return fitted + notes
+
+
+def _note_files(session: Session, files: dict[str, bool]) -> None:
+    """Note the trust label of each file named in a result, and the handles whose text is in it.
+    The value says if the file is quoted, not just named."""
+    alone = bool(files)
+    for rel, quoted in files.items():
+        label, handle_id = session.label_at(rel)
+        note_label(label)
+        handle = session.store.find(handle_id) if quoted and handle_id is not None else None
+        if handle is not None:
+            note_handle(handle.id, label)
+        alone = alone and handle is not None and handle.shows_only_itself and handle.has_auto_id
+    if not files:
+        note_label(DERIVED)
+    claim_only_handles(alone)
 
 
 def _search_base(session: Session, path: str) -> tuple[Path | None, workspace.ProtectedFiles]:

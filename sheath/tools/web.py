@@ -79,7 +79,7 @@ def web_extract(session: Session, url: str, client: httpx.Client | None = None) 
             return {"error": "no content extracted", "url": url}
         content = results[0].get("raw_content") or results[0].get("content") or ""
         handle = session.store.put(content, source=f"web_extract({url})", kind="text")
-        return handle.summary()
+        return handle.as_result()
     finally:
         if owns:
             client.close()

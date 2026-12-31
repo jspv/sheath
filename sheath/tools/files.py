@@ -21,6 +21,7 @@ from ..handles import HandleTamperedError
 from ..nofollow import folder_at, open_file, replace_file, walk_files
 from ..paths import safe_path
 from ..session import Session
+from ..trust import claim_only_handles, note_handle, note_label
 
 _DEFAULT_LIMIT = 2000
 _MAX_READ_CHARS = 50_000  # hard cap so a single huge line (e.g. minified HTML) can't flood context
@@ -131,6 +132,8 @@ def read_file(session: Session, path: str, start_line: int = 1, limit: int = _DE
             rel = target.relative_to(session.root).as_posix()
             with _refusing_altered():   # a script may have altered a stored result
                 session.store.verify_file(rel, fd=fd)   # the descriptor read below
+            label, handle_id = session.label_at(rel)
+            note_label(label)
             if b"\0" in os.read(fd, _BINARY_PROBE_BYTES):
                 raise ValueError(f"{path!r} is a binary file; open it inside run_python "
                                  "instead of reading it as text")
@@ -166,6 +169,9 @@ def read_file(session: Session, path: str, start_line: int = 1, limit: int = _DE
         text = (text[:max_chars]
                 + f"\n... [truncated at {max_chars} chars; narrow the read with start_line/limit "
                   "or use search to locate what you need]")
+    if handle_id is not None:
+        note_handle(handle_id, label)
+        claim_only_handles()
     return text
 
 
@@ -316,6 +322,7 @@ def edit_file(session: Session, path: str, old: str, new: str,
             # The reply quotes the file, and a hard link to a handle's file is not protected.
             with _refusing_altered():
                 session.store.verify_file(rel, fd=fd)
+            note_label(session.label_at(rel)[0])
             data = b""
             while chunk := os.read(fd, 1 << 20):
                 data += chunk

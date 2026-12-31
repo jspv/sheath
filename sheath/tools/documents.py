@@ -31,6 +31,7 @@ from ..paths import PathEscapesRootError, safe_path
 from ..sandbox import SandboxQuarantinedError
 from ..session import Session
 from ..status import report_progress
+from ..trust import DERIVED, hosts_label, note_label
 from .files import _refusing_altered, _StateGuard
 
 _USER_AGENT = (
@@ -81,8 +82,9 @@ def _scratch_file(session: Session, suffix: str) -> Path:
     return Path(abspath)
 
 
-def _download(session: Session, url: str) -> Path:
-    """Fetch ``url`` through the egress guard into private scratch; return the local path.
+def _download(session: Session, url: str) -> tuple[Path, str]:
+    """Fetch ``url`` through the egress guard into private scratch; return the local path and
+    the trust label of the hosts it came by, which is noted even if this raises.
 
     The filename keeps the URL's extension so Docling can infer the format. A download
     that hits the byte cap is refused: converting a partial document yields garbage.
@@ -90,21 +92,25 @@ def _download(session: Session, url: str) -> Path:
     cfg = session.config.fetch
     client = httpx.Client(timeout=cfg.timeout_s, follow_redirects=False,
                           headers={"User-Agent": _USER_AGENT})
+    hops: list[str] = []
     try:
-        got = guarded_fetch(url, cfg, client=client, max_bytes=cfg.max_bytes)
+        got = guarded_fetch(url, cfg, client=client, max_bytes=cfg.max_bytes, hops=hops)
     finally:
         client.close()
+        label = hosts_label(hops, cfg.trusted_hosts)
+        note_label(label)
     if got.is_error:  # 4xx/5xx -> reported as a download failure by the caller
         raise httpx.HTTPError(f"HTTP {got.status_code}")
     if got.truncated:
         raise httpx.HTTPError(f"document is larger than FetchConfig.max_bytes ({cfg.max_bytes})")
     dest = _scratch_file(session, _safe_suffix(url))
     dest.write_bytes(got.body)
-    return dest
+    return dest, label
 
 
-def _snapshot(session: Session, source: str) -> Path:
-    """Copy a workspace file into private scratch under the session lock.
+def _snapshot(session: Session, source: str) -> tuple[Path, str]:
+    """Copy a workspace file into private scratch under the session lock; return the copy and
+    the trust label of the file, which is noted before it is read.
 
     The model's work area is writable by sandboxed code, so the file is opened once
     (never following a final symlink, never blocking on a FIFO), checked to be a regular
@@ -117,10 +123,13 @@ def _snapshot(session: Session, source: str) -> Path:
     with session.file_io():
         target = safe_path(session.root, source)
         guard = _StateGuard(session, target, source)
+        rel = target.relative_to(session.root).as_posix()
         fd = open_file(session.root, target, os.O_RDONLY, source)
         check = session.store.file_check()   # before the copy, to see changes during it
         with open(fd, "rb") as src:
             guard.check(src.fileno())
+            label, _ = session.label_at(rel)
+            note_label(label)
             size = os.fstat(src.fileno()).st_size   # the opened file, not the name
             if size > limit:
                 raise ValueError(f"document too large ({size} bytes > {limit})")
@@ -135,11 +144,11 @@ def _snapshot(session: Session, source: str) -> Path:
                             raise ValueError(f"document too large (more than {limit} bytes)")
                         out.write(chunk)
                 with _refusing_altered():   # after the copy: what was copied is what passes
-                    check.check(target.relative_to(session.root).as_posix(), src.fileno())
+                    check.check(rel, src.fileno())
             except BaseException:
                 dest.unlink(missing_ok=True)
                 raise
-    return dest
+    return dest, label
 
 
 def read_document(session: Session, source: str,
@@ -148,7 +157,8 @@ def read_document(session: Session, source: str,
 
     Returns the handle summary on success, or ``{"error", "source"}`` on any failure.
     ``convert`` is an injectable converter (defaults to Docling, honoring
-    ``config.documents.ocr``) for testing.
+    ``config.documents.ocr``) for testing. The handle gets the trust label of the source: that
+    of the file, or for a URL as in ``fetch_url``.
     """
     cfg = session.config.fetch
     scratch: Path | None = None
@@ -159,7 +169,7 @@ def read_document(session: Session, source: str,
         # Docling fetches URLs itself and follows its own redirects, which egress policy
         # cannot see. Download through the guard instead and convert the local file.
         try:
-            scratch = _download(session, source)
+            scratch, label = _download(session, source)
         except BlockedAddressError as e:
             return {"error": f"blocked by egress policy: {e}", "source": source}
         except httpx.HTTPError as e:
@@ -168,12 +178,15 @@ def read_document(session: Session, source: str,
             return {"error": f"could not store {source!r}: {e}", "source": source}
     elif scheme == "":
         try:
-            scratch = _snapshot(session, source)
+            scratch, label = _snapshot(session, source)
         except PathEscapesRootError:
+            note_label(DERIVED)
             return {"error": f"path escapes the workspace root: {source!r}", "source": source}
         except (OSError, ValueError, SandboxQuarantinedError) as e:
+            note_label(DERIVED)
             return {"error": f"could not read {source!r}: {e}", "source": source}
     else:
+        note_label(hosts_label([], cfg.trusted_hosts))
         return {"error": f"unsupported source scheme {scheme!r}; pass a workspace path or a "
                          f"URL with one of {cfg.allowed_schemes}", "source": source}
     target = str(scratch)
@@ -196,8 +209,9 @@ def read_document(session: Session, source: str,
         # a model looping on read_document an unbounded disk-growth primitive.
         scratch.unlink(missing_ok=True)
 
-    handle = session.store.put(markdown, source=f"read_document({source})", kind="text")
-    return handle.summary()
+    handle = session.store.put(markdown, source=f"read_document({source})", kind="text",
+                               trust=label)
+    return handle.as_result()
 
 
 def prefetch_models(downloader: Callable[..., object] | None = None, *, ocr: bool = False) -> None:

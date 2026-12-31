@@ -7,6 +7,7 @@ from dataclasses import asdict
 
 from ..session import Session
 from ..status import report_progress
+from ..trust import DERIVED
 
 
 def run_python(session: Session, code: str | None = None, path: str | None = None,
@@ -34,7 +35,7 @@ def run_python(session: Session, code: str | None = None, path: str | None = Non
         encoded = json.dumps(result, default=str)
         if len(encoded.encode()) > session.config.spill_threshold_bytes:
             payload = result if isinstance(result, (dict, list, str)) else encoded
-            handle = session.store.put(payload, source="run_python:result")
+            handle = session.store.put(payload, source="run_python:result", trust=DERIVED)
             out["result"] = {
                 "spilled": True,
                 "note": "the result was large, so it was stored as a handle; use "

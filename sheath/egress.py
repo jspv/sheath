@@ -146,6 +146,7 @@ class FetchedBody:
 
 def guarded_fetch(url: str, cfg: FetchConfig, *, client: httpx.Client, max_bytes: int,
                   resolve: Callable[[str], list[str]] | None = None,
+                  hops: list[str] | None = None,
                   clock: Callable[[], float] = time.monotonic) -> FetchedBody:
     """GET ``url``, validating the initial address and every redirect hop, and read at most
     ``max_bytes`` of the body.
@@ -169,6 +170,10 @@ def guarded_fetch(url: str, cfg: FetchConfig, *, client: httpx.Client, max_bytes
     the socket as soon as the connect completes), and a keep-alive connection the client
     opened *before* this call is not traced -- both production callers use a fresh client.
     The caller owns the client's lifecycle.
+
+    The host of each hop is appended to ``hops`` before it is checked and requested, so a
+    caller knows who had a say in the result even if this raises: the error quotes a refused
+    redirect, which the server before it chose. It is ``""`` for a URL without a host.
     """
     deadline = clock() + cfg.total_timeout_s
     expired = threading.Event()
@@ -210,7 +215,8 @@ def guarded_fetch(url: str, cfg: FetchConfig, *, client: httpx.Client, max_bytes
     watchdog.start()
     try:
         return _fetch_hops(url, cfg, client=client, max_bytes=max_bytes, resolve=resolve,
-                           check_deadline=check_deadline, trace=trace)
+                           hops=[] if hops is None else hops, check_deadline=check_deadline,
+                           trace=trace)
     except FetchDeadlineExceeded:
         raise
     except (httpx.HTTPError, OSError) as e:
@@ -223,12 +229,13 @@ def guarded_fetch(url: str, cfg: FetchConfig, *, client: httpx.Client, max_bytes
 
 
 def _fetch_hops(url: str, cfg: FetchConfig, *, client: httpx.Client, max_bytes: int,
-                resolve: Callable[[str], list[str]] | None,
+                resolve: Callable[[str], list[str]] | None, hops: list[str],
                 check_deadline: Callable[[], None],
                 trace: Callable[[str, dict], None]) -> FetchedBody:
     current = url
     for _ in range(cfg.max_redirects + 1):
         check_deadline()
+        hops.append(urlparse(current).hostname or "")
         scheme = urlparse(current).scheme
         if scheme not in cfg.allowed_schemes:
             raise BlockedAddressError(

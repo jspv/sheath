@@ -14,7 +14,7 @@ import contextvars
 import logging
 import os
 import stat
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,6 +39,17 @@ def _known(label: str) -> str:
 
 def _least(labels: list[str]) -> str:
     return min(map(_known, labels), key=_ORDER.index, default=UNTRUSTED)
+
+
+def hosts_label(hosts: Sequence[str], trusted: Sequence[str]) -> str:
+    """The label of what was fetched by way of ``hosts``: trusted only if there is one and each is
+    named in ``trusted``, whole. Letter case and a final dot make no difference."""
+    names = {_host(name) for name in trusted} - {""}
+    return TRUSTED if hosts and all(_host(host) in names for host in hosts) else UNTRUSTED
+
+
+def _host(name: str) -> str:
+    return name.lower().removesuffix(".")
 
 
 # --- one call ---------------------------------------------------------------------------------
@@ -103,6 +114,15 @@ def note_handle(handle_id: str, label: str) -> None:
     call = _call.get()
     if call is not None:
         call.note_handle(handle_id, label)
+
+
+def claim_only_handles(claim: bool = True) -> None:
+    """Say whether the running call's result has no text besides that of the handles noted and
+    sheath's own words and numbers. A URL, a file name, a column name or an error from elsewhere
+    is such text. Called last, by whoever has the whole result. No-op outside a call."""
+    call = _call.get()
+    if call is not None:
+        call.only_handles = claim
 
 
 # --- the workspace ----------------------------------------------------------------------------

@@ -65,7 +65,7 @@ def test_read_document_hands_the_converter_a_local_path_not_a_url(tmp_path, monk
     session = _session(tmp_path)
     seen = []
 
-    def fake_guarded_fetch(url, cfg, *, client, max_bytes, resolve=None):
+    def fake_guarded_fetch(url, cfg, *, client, max_bytes, resolve=None, hops=None):
         seen.append(url)
         return _body(url, b"%PDF-1.4 fake")
 
@@ -104,7 +104,7 @@ def test_read_document_still_converts_a_workspace_path(tmp_path):
 def test_read_document_reports_a_download_failure(tmp_path, monkeypatch):
     session = _session(tmp_path)
 
-    def failing(url, cfg, *, client, max_bytes, resolve=None):
+    def failing(url, cfg, *, client, max_bytes, resolve=None, hops=None):
         raise httpx.HTTPError("connection reset")
 
     monkeypatch.setattr("sheath.tools.documents.guarded_fetch", failing)
@@ -118,7 +118,7 @@ def test_read_document_caps_the_downloaded_body_at_max_bytes(tmp_path, monkeypat
     session = _session(tmp_path, max_bytes=10)
     caps = []
 
-    def fake(url, cfg, *, client, max_bytes, resolve=None):
+    def fake(url, cfg, *, client, max_bytes, resolve=None, hops=None):
         caps.append(max_bytes)
         return _body(url, b"x" * max_bytes, truncated=True)
 
@@ -145,7 +145,7 @@ def test_read_document_closes_its_client_on_every_path(tmp_path, monkeypatch):
 
     monkeypatch.setattr("sheath.tools.documents.httpx.Client", tracking_client)
 
-    def failing(url, cfg, *, client, max_bytes, resolve=None):
+    def failing(url, cfg, *, client, max_bytes, resolve=None, hops=None):
         raise httpx.HTTPError("boom")
 
     monkeypatch.setattr("sheath.tools.documents.guarded_fetch", failing)
@@ -155,7 +155,7 @@ def test_read_document_closes_its_client_on_every_path(tmp_path, monkeypatch):
 
 def _stub_get(monkeypatch, content=b"%PDF-1.4 fake"):
     monkeypatch.setattr("sheath.tools.documents.guarded_fetch",
-                        lambda url, cfg, *, client, max_bytes, resolve=None:
+                        lambda url, cfg, *, client, max_bytes, resolve=None, hops=None:
                         _body(url, content))
 
 

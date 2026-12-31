@@ -37,7 +37,8 @@ from .runtime._normalize import (
     parquet_can_hold,
     parquet_fits,
 )
-from .trust import TRUSTED, UNTRUSTED, TrustMark, current_call
+from .trust import (TRUSTED, UNTRUSTED, CallTrust, TrustMark, claim_only_handles, current_call,
+                    note_handle)
 
 _PREVIEW_CHARS = 800  # uploaded-input previews
 # json and text previews: whole up to this many characters, else the head and the tail.
@@ -64,6 +65,7 @@ _PREVIEW_READ_BYTES = 4096
 # Use fullmatch(): "$" would also match before a final newline.
 HANDLE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _KIND_EXT = {"dataframe": ".parquet", "json": ".json", "text": ".txt"}
+_AUTO_ID_RE = re.compile(r"h[0-9]+")   # as ``_new_id`` makes them, and fullmatch() here too
 
 
 _DIGEST_TAG = "v2:"
@@ -254,10 +256,51 @@ class Handle:
         ``note`` to 500 characters of JSON each; schema columns from the end, sparing those that fit in
         half the limit; the preview; then the remaining columns and any other long string.
         ``id``, ``kind``, ``n_rows`` and ``n_cols`` are always kept, so a limit smaller than
-        those need cannot be met. The trust label is left out: it is not for the model.
+        those need cannot be met.
+
+        During a tool call that has a ``CallTrust`` (the content screen is on), the handle is
+        noted as text in its result, and the view has two more fields that are always kept:
+        ``trust`` and, once the handle has been screened, ``screen``.
         """
+        call = current_call()
+        if call is not None:
+            note_handle(self.id, self._label)
+        return self.view(max_chars, call)
+
+    def as_result(self, max_chars: int = _SUMMARY_CHARS) -> dict[str, Any]:
+        """``summary()``, for a tool whose whole result it is. The handle's id must be one that
+        sheath chose or the model gave."""
+        claim_only_handles(self.shows_only_itself)
+        return self.summary(max_chars)
+
+    @property
+    def shows_only_itself(self) -> bool:
+        """Whether all text in the summary, apart from the id, is screened with the content, as
+        ``source``, ``note`` and ``description`` are. Not so for the column names of a dataframe,
+        the file name of an upload and the extension of a binary file."""
+        return (self.kind in ("json", "text")
+                and self.path == f"handles/{self.id}{_KIND_EXT[self.kind]}")
+
+    @property
+    def has_auto_id(self) -> bool:
+        """Whether sheath may have chosen the id. One that a script chose can say something."""
+        return _AUTO_ID_RE.fullmatch(self.id) is not None
+
+    @property
+    def _label(self) -> str:
+        return TRUSTED if self.trust == TRUSTED else UNTRUSTED
+
+    def view(self, max_chars: int = _SUMMARY_CHARS,
+             call: CallTrust | None = None) -> dict[str, Any]:
+        """What ``summary()`` returns during ``call``, for a caller that does not put it in the
+        call's result: nothing is noted."""
         out = self.record()
         del out["trust"]
+        if call is not None:
+            out["trust"] = self._label
+            verdict = call.verdict_of(self.id)
+            if verdict is not None:
+                out["screen"] = verdict
         columns = list((self.schema or {}).items())
         total = len(columns) if self.n_cols is None else self.n_cols
         if self.schema is not None and total > len(columns):

@@ -23,6 +23,7 @@ from sheath.config import SheathConfig
 from sheath.delegation import CURRENT_RUN, RunState, _is_finite, _is_int, attach, detach
 from sheath.prompts import PromptOverrides
 from sheath.status import StatusEvent, bind_agent, report_progress, watch_refusals
+from sheath.trust import DERIVED
 
 _NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
 _NAME_PATTERN = "^[A-Za-z][A-Za-z0-9_-]{0,63}$"
@@ -401,7 +402,7 @@ class ConfinedSubagent:
             if needed := approval_needed(response):
                 raise RuntimeError(f"incomplete: {needed}, which a sub-agent cannot get")
             report = spill_text(sess, self.name, response.text,
-                                source=f"subagent:{self.name}")
+                                source=f"subagent:{self.name}", trust=DERIVED)
         except BaseException as e:
             sess.status_bus.emit(StatusEvent(tool="sheath", message=f"failed: {type(e).__name__}",
                                              agent=self.name))

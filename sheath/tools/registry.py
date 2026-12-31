@@ -12,6 +12,7 @@ from typing import Any
 
 from ..session import Session
 from ..status import note_refusal
+from ..trust import DERIVED, claim_only_handles, note_label
 # Import the impl functions directly. NB: importing the submodules with `from . import
 # search` would get the *function* `search` (the package __init__ re-exports it, shadowing
 # the submodule of the same name) -- so always alias the functions, not the modules.
@@ -38,13 +39,16 @@ def _refusals(fn: Callable[..., Any]) -> Callable[..., Any]:
             return fn(*args, **kwargs)
         except ValueError as e:
             note_refusal(type(e).__name__)   # activity status still reports it as failed
+            note_label(DERIVED)              # it can name files
+            claim_only_handles(False)
             return f"Error: {e}"
 
     return wrapper
 
 
 def build_tools(session: Session) -> list:
-    """Return the agent's tool callables, each bound to ``session``."""
+    """Return the agent's tool callables, each bound to ``session``. The attribute
+    ``sheath_builtin``, its name, tells a built-in tool from one of the host's."""
 
     @_refusals
     def read_file(path: str, start_line: int = 1, limit: int = 2000,
@@ -131,5 +135,8 @@ def build_tools(session: Session) -> list:
         ('csv' | 'xlsx' | 'parquet' | 'json', default csv); other handles are delivered as-is."""
         return _publish_handle(session, handle_id, format, name, description)
 
-    return [read_file, write_file, edit_file, list_files, search, fetch_url, run_python, inspect_handle,
-            web_search, web_extract, read_document, publish_file, publish_handle]
+    tools = [read_file, write_file, edit_file, list_files, search, fetch_url, run_python,
+             inspect_handle, web_search, web_extract, read_document, publish_file, publish_handle]
+    for tool in tools:
+        tool.sheath_builtin = tool.__name__
+    return tools

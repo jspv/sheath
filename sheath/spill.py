@@ -24,7 +24,7 @@ from urllib.parse import unquote_to_bytes
 from agent_framework import FunctionTool
 from agent_framework._types import Content
 
-from .handles import _SUMMARY_CHARS
+from .handles import _SUMMARY_CHARS, Handle
 from .runtime._normalize import (
     Normalized,
     TooLarge,
@@ -34,6 +34,7 @@ from .runtime._normalize import (
 )
 from .session import Session, printable_label
 from .status import report_progress
+from .trust import claim_only_handles, current_call
 
 _log = logging.getLogger(__name__)
 
@@ -89,6 +90,7 @@ class _Part(NamedTuple):
     # "text": the result's own text. "notice": a handle summary or an error, in place of data.
     # "other": not text.
     role: str
+    handle: Handle | None = None  # the one whose summary a notice is
 
 
 def _total(parts: list[_Part]) -> float:
@@ -99,31 +101,39 @@ def _total(parts: list[_Part]) -> float:
 class _Spiller:
     """Turns the results of one tool into what the model sees."""
 
-    def __init__(self, session: Session, name: str, source: str | None = None) -> None:
+    def __init__(self, session: Session, name: str, source: str | None = None,
+                 trust: str | None = None) -> None:
         self.session = session
         self.name = printable_label(name)
         self.source = source or f"tool:{self.name}"
+        self.trust = trust   # of the handles made here; None: as the running call has it
         self.threshold = session.config.spill_threshold_bytes
         self.limit = session.config.max_spill_bytes
 
     def parse(self, result: Any, *, parsed: bool = False) -> list[Content]:
         """``parsed``: the tool's own parser made ``result``, so what fits is left as it is."""
+        parts = self.parse_parts(result, parsed)
+        shown = parts[0].handle if len(parts) == 1 else None
+        claim_only_handles(shown is not None and shown.shows_only_itself and shown.has_auto_id)
+        return [p.content for p in parts]
+
+    def parse_parts(self, result: Any, parsed: bool) -> list[_Part]:
         if isinstance(result, Content):
-            return [p.content for p in self.parts([result])]
+            return self.parts([result])
         if not (isinstance(result, (list, tuple))
                 and any(isinstance(item, Content) for item in result)):
-            return [self.value(result).content]
+            return [self.value(result)]
         if not parsed and isinstance(result, list) and all(map(_is_text, result)):
-            return [self.joined("".join(c.text for c in result)).content]
-        return [p.content for p in self.parts(list(result))]
+            return [self.joined("".join(c.text for c in result))]
+        return self.parts(list(result))
 
     # --- one value ---------------------------------------------------------------------------
 
     def value(self, obj: Any, *, raw: str | None = None) -> _Part:
         """One text part for any value. ``raw`` is the text ``obj`` was parsed from, if any."""
-        summary = self.own_summary(obj)
-        if summary is not None:
-            return _notice(json.dumps(summary))
+        described = self.described_handle(obj)
+        if described is not None:
+            return _summary(described)
         if not isinstance(obj, str) or isinstance(obj, enum.Enum):
             text = _wire_text(obj, self.threshold)
             if text is not None:
@@ -155,15 +165,19 @@ class _Spiller:
             return self.too_large()
         return self.value(_payload(text), raw=text)
 
-    def own_summary(self, obj: Any) -> dict[str, Any] | None:
-        """This session's summary of the handle ``obj`` describes, if ``obj`` is exactly that.
-        Ours is returned, never ``obj``: a lookalike must not carry anything into context."""
+    def described_handle(self, obj: Any) -> Handle | None:
+        """The handle of this session whose summary ``obj`` is, exactly: with the trust label if
+        it was made during this call, without if before. The model gets the handle's own, never
+        ``obj``: a lookalike must not carry anything into context."""
         if type(obj) is not dict or not isinstance(obj.get("id"), str):
             return None
         handle = self.session.store.find(obj["id"])
+        if handle is None:
+            return None
+        call = current_call()
         try:
-            summary = handle.summary() if handle is not None else None
-            return summary if obj == summary else None
+            same = obj == handle.view() or (call is not None and obj == handle.view(call=call))
+            return handle if same else None
         except Exception:  # noqa: BLE001 - values that cannot be compared
             return None
 
@@ -255,9 +269,10 @@ class _Spiller:
         return self.guarded(lambda: self.store(normalize(text, max_bytes=self.limit)), text)
 
     def store(self, n: Normalized, *, ext: str | None = None) -> _Part:
-        handle = self.session.store.put_normalized(n, self.source, ext=ext, max_bytes=self.limit)
+        handle = self.session.store.put_normalized(n, self.source, ext=ext, max_bytes=self.limit,
+                                                   trust=self.trust)
         report_progress(f"stored {handle.bytes} bytes as {handle.id}", tool=self.name)
-        return _notice(json.dumps(handle.summary()))
+        return _summary(handle)
 
     def guarded(self, convert: Callable[[], _Part], obj: Any) -> _Part:
         """``convert()``, or an error the model can act on. Neither the error nor the log says
@@ -294,6 +309,10 @@ def _notice(text: str) -> _Part:
     return _Part(Content.from_text(text), "notice")
 
 
+def _summary(handle: Handle) -> _Part:
+    return _notice(json.dumps(handle.summary()))._replace(handle=handle)
+
+
 def _as_array(obj: Any, split: dict[str, Any]) -> Any:
     """``{"columns", "index", "data"}`` of a small array or Series as the model should see it:
     an array's columns and row numbers were made up for the frame, so they are left out."""
@@ -322,11 +341,12 @@ def make_spill_parser(session: Session, tool_name: str) -> Callable[[Any], list[
     return _Spiller(session, tool_name).parse
 
 
-def spill_text(session: Session, name: str, text: str, *, source: str) -> str:
+def spill_text(session: Session, name: str, text: str, *, source: str,
+               trust: str | None = None) -> str:
     """``text`` for the model: as it is, or the summary of a handle holding it when it is over
     the threshold, or an error when it is over ``max_spill_bytes``. ``source`` is recorded on
-    the handle."""
-    return _Spiller(session, name, source).value(text).content.text
+    the handle, and ``trust`` is its label, as for ``HandleStore.put``."""
+    return _Spiller(session, name, source, trust).value(text).content.text
 
 
 def spill_tool(session: Session, fn: Callable) -> FunctionTool:
