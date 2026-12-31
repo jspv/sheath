@@ -428,8 +428,11 @@ review confirm them.
   that needs its own review. Shieldstral is Apache-2.0.
 - **The model judge** falls under the host's agreement with the model's provider, including how
   the provider handles the scanned content.
-- **The extra's packages** (`onnxruntime`, `tokenizers`, `huggingface_hub`) are to be checked
-  when the extra is added; each is expected to be MIT or Apache-2.0.
+- **The extra's packages**, as stated in the metadata of the locked versions: `onnxruntime` 1.32.0
+  is MIT, with a licence file and notices for the third-party code in it; `tokenizers` 0.23.0rc0
+  is Apache-2.0 (its wheel has no licence file); `huggingface_hub` 1.18.0 is Apache-2.0, with a
+  licence file. `onnxruntime` also brings `flatbuffers` (Apache-2.0) and `protobuf`
+  (BSD-3-Clause).
 
 ### 4.10 Worked example: a Graph server
 

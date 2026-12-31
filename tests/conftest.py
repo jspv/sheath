@@ -119,7 +119,8 @@ def _clear_runtime_probe_cache():
     container_runtime._usable_runtime_cache.clear()
 
 
-_LIVE_FLAGS = ("SHEATH_LIVE", "SHEATH_LIVE_AGUI", "SHEATH_LIVE_DOCLING")
+_LIVE_FLAGS = ("SHEATH_LIVE", "SHEATH_LIVE_AGUI", "SHEATH_LIVE_DOCLING",
+               "SHEATH_LIVE_SCREEN")
 _LOOPBACK = {"127.0.0.1", "localhost", "::1", "[::1]"}
 
 

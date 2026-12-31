@@ -30,6 +30,7 @@ def test_distribution_name_and_scripts():
     assert project["scripts"] == {
         "sheath": "sheath.cli:main",
         "sheath-prefetch-docling": "sheath.tools.documents:_prefetch_main",
+        "sheath-prefetch-screen": "sheath.screen_local:_prefetch_main",
         "sheath-build-sandbox": "sheath.container_runtime:_build_sandbox_main",
     }
 

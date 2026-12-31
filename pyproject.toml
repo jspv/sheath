@@ -44,6 +44,7 @@ dependencies = [
 [project.optional-dependencies]
 docling = ["docling>=2.0"]         # heavy + downloads models; opt-in. Enables read_document.
 agui = ["agent-framework-ag-ui>=1.9.0,<1.10"]  # sheath imports private names from it; raise after testing a new minor
+screen = ["onnxruntime>=1.20", "tokenizers>=0.20,<1", "huggingface-hub>=0.30"]  # downloads a model; tokenizers 1.0 changed the API
 
 [project.urls]
 Homepage = "https://github.com/jspv/sheath"
@@ -53,6 +54,7 @@ Issues = "https://github.com/jspv/sheath/issues"
 [project.scripts]
 sheath = "sheath.cli:main"
 sheath-prefetch-docling = "sheath.tools.documents:_prefetch_main"
+sheath-prefetch-screen = "sheath.screen_local:_prefetch_main"
 sheath-build-sandbox = "sheath.container_runtime:_build_sandbox_main"
 
 [dependency-groups]

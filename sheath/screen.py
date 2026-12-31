@@ -92,9 +92,9 @@ class Verdict(NamedTuple):
 class ContentScreen(Protocol):
     """A classifier for planted instructions.
 
-    An optional method ``load()`` is called once, before the first scan, and has five minutes. Like
-    ``screen`` it may be plain, and then runs in a thread, or ``async def``, and then runs on the
-    event loop."""
+    An optional method ``load()`` is called before the first scan of each session, so maybe by
+    several sessions at once, and again after it failed. It has five minutes. Like ``screen`` it
+    may be plain, and then runs in a thread, or ``async def``, and then runs on the event loop."""
 
     name: str       # recorded with every verdict
 

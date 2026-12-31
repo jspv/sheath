@@ -31,9 +31,9 @@ jobs:
       - name: Install ripgrep
         run: sudo apt-get update && sudo apt-get install -y ripgrep
 
-      # The agui extra is included so the AG-UI tests run instead of skipping.
+      # The agui and screen extras are included so their tests run instead of skipping.
       - name: Sync
-        run: uv sync --locked --prerelease=allow --extra agui
+        run: uv sync --locked --prerelease=allow --extra agui --extra screen
 
       - name: Lint
         run: uv run ruff check sheath tests
