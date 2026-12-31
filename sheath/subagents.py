@@ -23,7 +23,7 @@ from sheath.config import SheathConfig
 from sheath.delegation import CURRENT_RUN, RunState, _is_finite, _is_int, attach, detach
 from sheath.prompts import PromptOverrides
 from sheath.status import StatusEvent, bind_agent, report_progress, watch_refusals
-from sheath.trust import DERIVED, ToolTrust
+from sheath.trust import DERIVED, ToolTrust, bind_call
 
 _NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
 _NAME_PATTERN = "^[A-Za-z][A-Za-z0-9_-]{0,63}$"
@@ -364,7 +364,9 @@ class ConfinedSubagent:
             # Held by the run, not an ``async with``: waiting() hands it back and takes it again.
             run.slots = sess._subagent_slots
             await run.acquire()
-            with bind_agent(self.name):
+            # This task has a copy of the context of the tool call that started it. That call may be
+            # over, and what this run reads is no part of its result.
+            with bind_agent(self.name), bind_call(None):
                 return await self._run_tagged(messages, session, kwargs, spill_text, run)
         finally:
             run.close()            # releases only a slot it holds; drops a pending re-acquire

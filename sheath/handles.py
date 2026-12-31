@@ -108,13 +108,18 @@ def _digest_fd(fd: int) -> str:
     """``_digest_file`` of an already open file. Its read position is not moved."""
     h = hashlib.sha256()
     size = os.fstat(fd).st_size
-    h.update(f"{size}:".encode())
+    h.update(f"{size}:".encode())     # as in _digest_bytes
     if size <= 2 * _DIGEST_BYTES:
         h.update(_pread(fd, 2 * _DIGEST_BYTES + 1, 0))   # + 1: a file that grew differs
     else:
         h.update(_pread(fd, _DIGEST_BYTES, 0))
         h.update(_pread(fd, _DIGEST_BYTES, size - _DIGEST_BYTES))
     return _DIGEST_TAG + h.hexdigest()
+
+
+def _digest_bytes(data: bytes) -> str:
+    """The digest of a file of at most ``2 * _DIGEST_BYTES`` that holds ``data``."""
+    return _DIGEST_TAG + hashlib.sha256(f"{len(data)}:".encode() + data).hexdigest()
 
 
 def _pread(fd: int, length: int, offset: int) -> bytes:
@@ -1259,6 +1264,26 @@ class HandleStore:
             return str(path)  # binary content is opened by a library; hand back the path
         with path.open(encoding="utf-8", newline="") as f:  # keep line endings as they are
             return f.read()
+
+    def screen_text(self, handle_id: str, max_bytes: int) -> str | None:
+        """What the content screen scans for a whole handle: its content, and with it what the
+        summary says beside that, which a script can choose. ``None`` if there is no such json or
+        text handle, or its file is larger than ``max_bytes`` or than the digest covers whole.
+        The bytes checked are those returned; ``HandleTamperedError`` if they were altered."""
+        handle = self.find(handle_id)
+        limit = min(max_bytes, 2 * _DIGEST_BYTES)
+        if (handle is None or handle.kind not in ("json", "text") or handle.digest is None
+                or handle.bytes > limit):
+            return None
+        fd = open_file(self.root, safe_path(self.root, handle.path), os.O_RDONLY, handle.path)
+        try:
+            data = _pread(fd, limit + 1, 0)     # + 1: a file that grew differs
+        finally:
+            os.close(fd)
+        if _digest_bytes(data) != handle.digest:
+            raise HandleTamperedError(handle.id, handle.path)
+        beside = (handle.source, handle.note, handle.description)
+        return "\n".join([*filter(None, beside), data.decode("utf-8", errors="replace")])
 
     def _verify_digest(self, handle: Handle, path: Path) -> None:
         """Fail closed if a handle's bytes changed since its metadata was derived.

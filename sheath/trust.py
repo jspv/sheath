@@ -108,6 +108,12 @@ def _own_label(fn: Any) -> str | None:
     return TRUSTED if fn.__globals__.get("__name__") == _TODO_MODULE else None
 
 
+def is_own_tool(function: FunctionTool) -> bool:
+    """Whether ``function`` runs one of sheath's own tools, itself and not a host's wrapper."""
+    fn = getattr(function, "func", None)
+    return type(fn) is FunctionType and fn in _own
+
+
 # --- the host's tools -------------------------------------------------------------------------
 
 # Given a call's arguments, whether what this call returns is trusted. Only True counts.
@@ -302,8 +308,8 @@ def current_call() -> CallTrust | None:
 
 
 @contextmanager
-def bind_call(call: CallTrust) -> Iterator[CallTrust]:
-    """Make ``call`` the one notes go to during this block (restores with ``set``, like
+def bind_call(call: CallTrust | None) -> Iterator[CallTrust | None]:
+    """Make ``call`` the one notes go to during this block, or none (restores with ``set``, like
     ``status.bind_bus``)."""
     prev = _call.get()
     _call.set(call)

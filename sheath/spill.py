@@ -104,17 +104,20 @@ class _Spiller:
     """Turns the results of one tool into what the model sees."""
 
     def __init__(self, session: Session, name: str, source: str | None = None,
-                 trust: str | None = None) -> None:
+                 trust: str | None = None, own: Callable[[Any], Any] | None = None) -> None:
         self.session = session
         self.name = printable_label(name)
         self.source = source or f"tool:{self.name}"
         self.trust = trust   # of the handles made here; None: as the running call has it
+        self.own = own       # the tool's own parser, which comes first
         self.threshold = session.config.spill_threshold_bytes
         self.limit = session.config.max_spill_bytes
 
-    def parse(self, result: Any, *, parsed: bool = False) -> list[Content]:
-        """``parsed``: the tool's own parser made ``result``, so what fits is left as it is."""
-        parts = self.parse_parts(result, parsed)
+    def parse(self, result: Any) -> list[Content]:
+        """What fits is left as the tool's own parser made it, if there is one."""
+        if self.own is not None:
+            result = self.own(result)
+        parts = self.parse_parts(result, self.own is not None)
         shown = parts[0].handle if len(parts) == 1 else None
         claim_only_handles(shown is not None and shown.shows_only_itself and shown.has_auto_id)
         return [p.content for p in parts]
@@ -346,6 +349,12 @@ def make_spill_parser(session: Session, tool_name: str) -> Callable[[Any], list[
     return _Spiller(session, tool_name).parse
 
 
+def has_spill_parser(function: FunctionTool) -> bool:
+    """Whether the results of ``function`` are what ``_Spiller.parse`` returns, as opposed to
+    those of a tool that only calls one like it."""
+    return isinstance(getattr(function.result_parser, "__self__", None), _Spiller)
+
+
 def spill_text(session: Session, name: str, text: str, *, source: str,
                trust: str | None = None) -> str:
     """``text`` for the model: as it is, or the summary of a handle holding it when it is over
@@ -378,16 +387,10 @@ def spill_tool(session: Session, fn: Callable, trust: ToolTrust | None = None) -
 
 
 def _spilling_copy(session: Session, tool: FunctionTool, trust: ToolTrust) -> FunctionTool:
-    spill = make_spill_parser(session, tool.name)
     own = tool.result_parser
-    parser: Any = spill
-    if callable(own):
-        def parser(result: Any) -> list[Content]:
-            return spill(own(result), parsed=True)
-    elif own is not None:     # SKIP_PARSING: the tool asked for its raw return
-        parser = own
     out = copy.copy(tool)
-    out.result_parser = parser
+    if own is None or callable(own):     # else SKIP_PARSING: the tool asked for its raw return
+        out.result_parser = _Spiller(session, tool.name, own=own).parse
     out.sheath_origin = tool
     out.sheath_trust = trust
     return out
