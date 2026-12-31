@@ -44,7 +44,8 @@ dependencies = [
 [project.optional-dependencies]
 docling = ["docling>=2.0"]         # heavy + downloads models; opt-in. Enables read_document.
 agui = ["agent-framework-ag-ui>=1.9.0,<1.10"]  # sheath imports private names from it; raise after testing a new minor
-screen = ["onnxruntime>=1.20", "tokenizers>=0.20,<1", "huggingface-hub>=0.30"]  # downloads a model; tokenizers 1.0 changed the API
+# Downloads a model; onnxruntime before 1.23 cannot run it. tokenizers 1.0 changed the API.
+screen = ["onnxruntime>=1.23", "tokenizers>=0.20,<1", "huggingface-hub>=0.30"]
 
 [project.urls]
 Homepage = "https://github.com/jspv/sheath"

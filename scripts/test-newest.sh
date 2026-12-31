@@ -22,7 +22,7 @@ from importlib.metadata import PackageNotFoundError, version
 
 print("python", sys.version.split()[0])
 for name in ("openai", "httpx", "httpx2", "pandas", "pyarrow", "mcp", "agent-framework-core",
-             "agent-framework-ag-ui"):
+             "agent-framework-ag-ui", "onnxruntime", "tokenizers", "huggingface-hub"):
     try:
         print(name, version(name))
     except PackageNotFoundError:
@@ -30,5 +30,5 @@ for name in ("openai", "httpx", "httpx2", "pandas", "pyarrow", "mcp", "agent-fra
 '
 
 exec uv run --no-config --resolution highest --isolated --no-project --refresh \
-    --with-editable '.[agui]' --with pytest \
+    --with-editable '.[agui,screen]' --with pytest \
     bash -c 'python -c "$1" && shift && exec python -m pytest "$@"' bash "$show_versions" "$@"
