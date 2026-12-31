@@ -17,8 +17,10 @@ from .publish import OnPublish
 from .status import StatusEvent
 from .behaviors import Behaviors
 from .prompts import PromptOverrides
+from .screen import ContentScreen, check_screen
 from .session import check_behavior_types
 from .subagents import SpawnPolicy, SubagentSpec
+from .trust import ToolTrust, TrustRule
 
 if TYPE_CHECKING:
     from .conversation import Conversation
@@ -112,12 +114,19 @@ class Sheath:
                  prompt_overrides: PromptOverrides | None = None,
                  client_factory: Callable[[str], Any] | None = None,
                  subagent_middleware: Callable[[str], Any] | None = None,
-                 transcript_redact: Callable[[str], str] | None = None) -> None:
+                 transcript_redact: Callable[[str], str] | None = None,
+                 trust_rules: Mapping[str | tuple[str, str], TrustRule] | None = None,
+                 screen: ContentScreen | None = None) -> None:
         """``transcript_redact`` is applied to every string the session transcript records,
-        after sheath's own redaction (``SheathConfig.transcript``)."""
+        after sheath's own redaction (``SheathConfig.transcript``). ``trust_rules`` decide per
+        call whether a tool's result is trusted, and ``screen`` scans what is not
+        (``SheathConfig.screen``): see ``Session.create``."""
         check_behavior_types(behaviors, prompt_overrides)
         if transcript_redact is not None and not callable(transcript_redact):
             raise TypeError("transcript_redact must be a function that takes and returns a string")
+        ToolTrust(rules={} if trust_rules is None else trust_rules)   # raises if one is invalid
+        if screen is not None:
+            check_screen(screen)
         cfg = config or SheathConfig()
         if cfg.search.api_key is None:
             key = os.environ.get("TAVILY_API_KEY") or _dotenv_value("TAVILY_API_KEY")
@@ -146,6 +155,8 @@ class Sheath:
         # to a run's error text (Result.error).
         self._redact: Callable[[str], str] | None = None
         self._transcript_redact = transcript_redact
+        self._trust_rules = trust_rules
+        self._screen = screen
         # The secrets a profile declares, read anew for each conversation: kept out of transcripts.
         self._secrets: Callable[[], Iterable[str]] = tuple
 
@@ -359,7 +370,8 @@ class Sheath:
                               else self._prompt_overrides),
             client_factory=self._subagent_client_factory(),
             subagent_middleware=self._subagent_middleware,
-            secrets=self._secrets(), transcript_redact=self._transcript_redact)
+            secrets=self._secrets(), transcript_redact=self._transcript_redact,
+            trust_rules=self._trust_rules, screen=self._screen)
 
     async def agui_stream(self, input_data: dict, *, tools: list | None = None,
                           **agui_kwargs: Any) -> AsyncIterator[Any]:
@@ -452,13 +464,16 @@ def solve(problem: str, *, tools: list | None = None,
           behaviors: Behaviors | None = None,
           prompt_overrides: PromptOverrides | None = None,
           client_factory: Callable[[str], Any] | None = None,
-          subagent_middleware: Callable[[str], Any] | None = None) -> Result:
+          subagent_middleware: Callable[[str], Any] | None = None,
+          trust_rules: Mapping[str | tuple[str, str], TrustRule] | None = None,
+          screen: ContentScreen | None = None) -> Result:
     """One-shot convenience: build a Sheath and solve a single problem (ephemeral unless keep)."""
     return Sheath(config, client=client, tools=tools, on_status=on_status,
                   agent_instructions=agent_instructions,
                   subagents=subagents, spawn=spawn, behaviors=behaviors,
                   prompt_overrides=prompt_overrides, client_factory=client_factory,
-                  subagent_middleware=subagent_middleware).solve(problem, keep=keep)
+                  subagent_middleware=subagent_middleware, trust_rules=trust_rules,
+                  screen=screen).solve(problem, keep=keep)
 
 
 # --- the profile lock -------------------------------------------------------------------------

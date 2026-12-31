@@ -27,7 +27,7 @@ def golden():
 def test_registry_names_and_order():
     assert list(FRAGMENTS) == ["core", "bundle.code", "bundle.files", "bundle.web",
         "bundle.deliver", "subagent", "delegation.provider", "delegation.top_messaging",
-        "input_trees", "behavior.plan", "behavior.todos", "behavior.verify"]
+        "input_trees", "screen", "behavior.plan", "behavior.todos", "behavior.verify"]
 
 
 def test_registry_is_read_only():
@@ -37,7 +37,7 @@ def test_registry_is_read_only():
 
 def test_protective_flags():
     assert {n for n, f in FRAGMENTS.items() if f.protective} == {
-        "core", "subagent", "delegation.top_messaging", "input_trees"}
+        "core", "subagent", "delegation.top_messaging", "input_trees", "screen"}
 
 
 def test_defaults_render_byte_identical_to_v050(golden):

@@ -42,6 +42,8 @@ from .sandbox import (
     ControlPlaneLimits, LocalSubprocessSandbox, NoSandboxIsolationWarning,
     SandboxExecutor, SandboxQuarantinedError, SandboxRuntimeUnavailable,
 )
+from .screen import (ContentScreen, ScreenState, check_screen, default_screen, gate_provider,
+                     refuse_detailed_errors)
 from .status import StatusBus, StatusEvent, bind_bus
 from .transcript import (Transcript, environment_secrets, record_agent, redact_values,
                          transcript_middleware)
@@ -190,6 +192,8 @@ class Session:
     transcript: Transcript | None = field(default=None, init=False, repr=False)
     # Why the transcript stopped, until a turn's Result.warnings has said so.
     _transcript_failure: str | None = field(default=None, init=False, repr=False)
+    # What every agent's results are scanned with; None when config.screen.enabled is off.
+    screen_state: ScreenState | None = field(default=None, init=False, repr=False)
     # The agent tree and its tasks (sheath.delegation), created on first use.
     _delegation: Any = field(default=None, init=False, repr=False)
     # The subagent_max_concurrent semaphore, created lazily inside the running loop.
@@ -199,7 +203,8 @@ class Session:
     def create(cls, config: SheathConfig, *, on_publish: OnPublish | None = None,
                bundles: tuple[str, ...] | None = None, secrets: Iterable[str] = (),
                transcript_redact: Callable[[str], str] | None = None,
-               trust_rules: Mapping[str | tuple[str, str], TrustRule] | None = None) -> "Session":
+               trust_rules: Mapping[str | tuple[str, str], TrustRule] | None = None,
+               screen: ContentScreen | None = None) -> "Session":
         """Open the workspace. Sandbox ``publish()`` is enabled only when ``on_publish`` is set
         and the ``deliver`` bundle is selected (``bundles=None`` means all bundles).
 
@@ -212,10 +217,19 @@ class Session:
         MCP tool. They go before the lists in ``config.screen``. An argument the model left out
         is absent from the dict: test for the value you want, never for the absence of a bad one.
         One that the host fills in with ``function_invocation_kwargs`` is not in the dict either.
-        See ``sheath.trust.ToolTrust``."""
+        See ``sheath.trust.ToolTrust``.
+
+        ``screen`` scans untrusted tool results when ``config.screen.enabled`` is set, and is
+        not used otherwise. ``None``: the classifier of the ``sheath[screen]`` extra, or
+        ``ScreenUnavailable`` if that is not installed. One screen can serve several sessions:
+        closing a session does not close it."""
         tool_trust = ToolTrust(tools=config.screen.trusted_tools,
                                mcp_tools=config.screen.trusted_mcp_tools,
                                rules={} if trust_rules is None else trust_rules)
+        if screen is not None:
+            check_screen(screen)
+        elif config.screen.enabled:
+            screen = default_screen()   # before there is a workspace to leave behind
         load_packages()   # before there is a folder that scripts can write to
         root, pre_existing = _resolve_root(config)
         contained = config.sandbox.backend == "container"   # scripts can't write in .sheath/
@@ -244,6 +258,8 @@ class Session:
                       on_publish=on_publish)
         session.tool_trust = tool_trust
         session.root_pre_existing = pre_existing
+        if config.screen.enabled:
+            session.screen_state = ScreenState(session, screen, config.screen)
         session._start_mark(tracked=config.screen.enabled and contained
                             and not config.sandbox.network)
         if hasattr(sandbox, "lock"):
@@ -413,11 +429,16 @@ class Session:
                     pass
             self._mcp_connected.clear()
             self._mcp_trust.clear()
+            self._close_screen()
             await asyncio.to_thread(self.store.close)
             self._close_transcript()
             if self.config.cleanup and not self.root_pre_existing:
                 await asyncio.to_thread(_remove_root_locked, self.root, self.io_lock,
                                         getattr(self.sandbox, "check_quarantine", None))
+
+    def _close_screen(self) -> None:
+        if self.screen_state is not None:
+            self.screen_state.close()
 
     def _close_transcript(self) -> None:
         if self.transcript is not None:
@@ -457,12 +478,14 @@ class Session:
     def harness_fragments(self, *bundles: str, behaviors: Behaviors | None = None,
                           overrides: PromptOverrides | None = None) -> list[tuple[str, str]]:
         """``(fragment name, rendered text)`` of every fragment in an agent's harness
-        instructions, in order: core, the selected bundles, then the plan and verify
-        behaviors. ``create_agent`` joins the non-empty ones (a sub-agent's preamble follows)."""
+        instructions, in order: core, the selected bundles, the content screen's if it is on,
+        then the plan and verify behaviors. ``create_agent`` joins the non-empty ones (a
+        sub-agent's preamble follows)."""
         behaviors = behaviors or Behaviors()
         parts = _bundles.instruction_fragments(bundles, exclude=self._unavailable_bundles(),
                                                overrides=overrides)
-        for flag, fragment in ((behaviors.plan, "behavior.plan"),
+        for flag, fragment in ((self.config.screen.enabled, "screen"),
+                               (behaviors.plan, "behavior.plan"),
                                (behaviors.verify, "behavior.verify")):
             if flag:
                 parts.append((fragment, render(fragment, overrides)))
@@ -793,6 +816,11 @@ class Session:
         if fixed:
             raise TypeError(f"{', '.join(fixed)}: set by sheath; turn todos on with "
                             "behaviors=Behaviors(todos=True)")
+        if self.config.screen.enabled:
+            if self.screen_state is None:
+                raise RuntimeError("the content screen is on (ScreenConfig.enabled), but this "
+                                   "session has none: open it with Session.create")
+            refuse_detailed_errors(client, name)
         behaviors = behaviors or Behaviors()
         _quiet_rejected_compaction_summaries()
         if subagent_middleware is not None and not callable(subagent_middleware):
@@ -872,9 +900,10 @@ class Session:
         builtin = self.tools(*bundles, overrides=prompt_overrides)
         trust = _trust or (ToolTrust() if _agent_path else self.tool_trust)
         ambiguous = _ambiguous_servers([t for t in tools or [] if looks_like_mcp(t)])
-        if ambiguous:
+        distrusted = ambiguous & trust.servers()
+        if distrusted:
             _log.warning("more than one MCP server is named %s: none of their tools is trusted",
-                         " or ".join(sorted(ambiguous)))
+                         " or ".join(sorted(distrusted)))
         external: list = []
         for tool in tools or []:
             if looks_like_mcp(tool):
@@ -903,6 +932,8 @@ class Session:
         maf_kwargs["context_providers"] = [*(maf_kwargs.get("context_providers") or []),
                                            _input_trees.context_provider(self, prompt_overrides),
                                            *providers]
+        if self.screen_state is not None:
+            maf_kwargs["context_providers"].append(gate_provider(self.screen_state))   # the last
         maf_kwargs.setdefault("max_context_window_tokens", self.config.max_context_window_tokens)
         maf_kwargs.setdefault("max_output_tokens", self.config.max_output_tokens)
         _default_compaction(maf_kwargs, self.config.keep_last_tool_call_groups)
@@ -1108,6 +1139,7 @@ class Session:
                 self._status_cm = None
 
     def cleanup(self) -> None:
+        self._close_screen()
         self.store.close()
         self._close_transcript()
         if self.root.exists():

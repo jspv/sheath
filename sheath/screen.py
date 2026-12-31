@@ -10,6 +10,9 @@ but their names and other properties are scanned. So are a file whose type is te
 a kind not known here, as JSON. Whatever goes wrong goes down the ``on_error`` path: no text passes
 unchecked without a notice. Nothing that is logged or recorded quotes the text, or an exception
 that could.
+
+Every scan and every action is in the transcript as a ``screen`` event, and the host is told of
+each result that was flagged or could not be checked with a status event.
 """
 
 from __future__ import annotations
@@ -24,20 +27,22 @@ import itertools
 import json
 import logging
 import math
+import numbers
 import re
 import threading
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 from urllib.parse import unquote
 
-from agent_framework import Content, FunctionMiddleware, FunctionTool
+from agent_framework import Content, ContextProvider, FunctionMiddleware, FunctionTool
 
 from .config import ScreenConfig
 from .runtime._normalize import normalize
+from .status import StatusEvent
 from .trust import TRUSTED, UNTRUSTED, CallTrust, bind_call, call_label, is_own_tool
 
 if TYPE_CHECKING:
@@ -97,6 +102,30 @@ class ContentScreen(Protocol):
         """One verdict for each text, in order. A plain method runs in a thread, maybe in
         several at once; an async one runs on the event loop."""
         ...
+
+
+class ScreenUnavailable(RuntimeError):
+    """The content screen is on, but there is nothing to scan with."""
+
+
+def check_screen(screen: Any) -> None:
+    """Raise ``TypeError`` unless ``screen`` can be a ``ContentScreen``."""
+    if (isinstance(screen, type) or not callable(getattr(screen, "screen", None))
+            or not isinstance(getattr(screen, "name", None), str)):
+        raise TypeError("screen must be a ContentScreen: an object with a name (a string) and a "
+                        f"screen(texts) method, got {screen!r}")
+
+
+def default_screen() -> ContentScreen:
+    """The local classifier, which needs the ``screen`` extra."""
+    try:
+        from .screen_local import LocalScreen  # local: its packages are optional
+
+        return LocalScreen()
+    except ImportError as e:
+        raise ScreenUnavailable(
+            "ScreenConfig.enabled is set, but the default classifier is not installed. Install "
+            "the extra sheath[screen], or give a screen of your own (screen=...).") from e
 
 
 class _ScreenFailed(Exception):
@@ -226,6 +255,7 @@ class ScreenState:
     def __init__(self, session: Session, screen: ContentScreen, config: ScreenConfig) -> None:
         self._session = session
         self._screen = screen
+        self._name = screen.name
         self._config = config
         self._threads = _Threads()
         self._lock = threading.Lock()
@@ -236,6 +266,7 @@ class ScreenState:
         # Of whole handles, by id. With the handle, as an id can be given to a new one. Its bytes
         # are checked at each read, so a verdict holds for as long as the handle can be read.
         self._handles: dict[str, tuple[Handle, Verdict]] = {}
+        self._warned: set[str] = set()     # the kinds of failure the host was warned of
 
     def verdict_of(self, handle_id: str) -> str | None:
         """``clean`` or ``flagged`` if the handle was scanned whole, else ``None``."""
@@ -285,7 +316,11 @@ class ScreenState:
                 return result if result is None or isinstance(result, str) else found.items
             return await self._act(function.name, found, failure, time.monotonic() - started)
         except Exception as e:  # noqa: BLE001 - as above
-            _log.error("the content screen failed (%s); a result was withheld", type(e).__name__)
+            kind = type(e).__name__
+            _log.error("the content screen failed (%s); a result was withheld", kind)
+            self.record(function.name, "withheld", ERROR, sha256=found.sha,
+                        size=_size(found.text), seconds=time.monotonic() - started, error=kind)
+            self._tell(function.name, False, kind, withheld=True)
             return [Content.from_text(WITHHELD_UNCHECKED_NOTICE + _NOT_SAVED)]
 
     async def _scan(self, function: FunctionTool, call: CallTrust, found: _Found) -> None:
@@ -402,11 +437,14 @@ class ScreenState:
             self.record(tool, "flagged", FLAGGED, **about)
         policy = self._config.on_error if flagged is None else self._config.on_flag
         if policy != "withhold" and found.items is not None:
-            return _with_notice(found.items,
-                                UNCHECKED_NOTICE if flagged is None else FLAGGED_NOTICE)
-        self.record(tool, "withheld", verdict, **about)
+            noticed = _with_notice(found.items,
+                                   UNCHECKED_NOTICE if flagged is None else FLAGGED_NOTICE)
+            self._tell(tool, flagged is not None, failure, withheld=False)
+            return noticed
         # In a thread, as it waits for the disk and for the store's lock.
         held = found.held or await asyncio.to_thread(self._keep, tool, found, flagged)
+        self.record(tool, "withheld", verdict, **about)
+        self._tell(tool, flagged is not None, failure, withheld=True)
         notice = WITHHELD_UNCHECKED_NOTICE if flagged is None else WITHHELD_NOTICE
         notice += ", ".join(held) or _NOT_SAVED
         if any(item.type not in ("text", "text_reasoning", "error") for item in found.items or ()):
@@ -435,16 +473,46 @@ class ScreenState:
     def record(self, tool: str, action: str, verdict: str, *, sha256: str | None, size: int,
                seconds: float, score: float | None = None, tokens: int | None = None,
                error: str | None = None) -> None:
-        """Called for each text ``scanned`` and for each action on a result: ``flagged``,
+        """Put in the transcript each text ``scanned`` and each action on a result: ``flagged``,
         ``error`` and ``withheld``, the last after one of the others. ``verdict`` is ``clean``,
         ``flagged`` or ``error``; ``sha256`` and ``size`` (in bytes) are of the text scanned or
         acted on; ``seconds`` is the time of the whole batch, or of all work on the result;
-        ``error`` is the name of an exception type. Must not raise: the result would be lost."""
+        ``error`` is the name of an exception type. Never raises: the result would be lost."""
         from .session import printable_label  # local: session imports this module -> circular
 
-        _log.debug("%s: %s, %s (screen %s, score %s, sha256 %s, %d bytes, tokens %s, %.3f s, "
-                   "error %s)", printable_label(tool), action, verdict, self._screen.name, score,
-                   sha256, size, tokens, seconds, error)
+        try:
+            fields = {"action": action, "verdict": verdict, "score": _number(score),
+                      "sha256": sha256, "bytes": size, "screen": self._name,
+                      "tokens": _number(tokens), "seconds": round(seconds, 3), "error": error}
+            fields = {name: value for name, value in fields.items() if value is not None}
+            _log.debug("%s: %s", printable_label(tool), fields)
+            if self._session.transcript is not None:
+                self._session.transcript.screened(tool, **fields)
+        except Exception as e:  # noqa: BLE001
+            _log.warning("a scan could not be recorded (%s)", type(e).__name__)
+
+    def _tell(self, tool: str, flagged: bool, failure: str | None, *, withheld: bool) -> None:
+        """Tell the host what became of a result, all in one status event. The first failure of
+        each kind is a warning of the turn as well (``Result.warnings``). Never raises."""
+        from .session import printable_label  # local: session imports this module -> circular
+
+        try:
+            what = ["flagged"] if flagged else []
+            if failure is not None:
+                what.append(f"not checked{' in full' if flagged else ''} "
+                            f"({printable_label(failure)})")
+            if withheld:
+                what.append("withheld")
+            message = f"content screen: result {', '.join(what)}"
+            if failure is not None and failure not in self._warned:
+                self._warned.add(failure)
+                self._session.warn_result(tool, f"{message}. Later failures of this kind are not "
+                                                "listed in the warnings")
+            else:
+                self._session.status_bus.emit(StatusEvent(tool=printable_label(tool),
+                                                          message=message))
+        except Exception as e:  # noqa: BLE001
+            _log.warning("the host could not be told of a result (%s)", type(e).__name__)
 
 
 class _Gate(FunctionMiddleware):
@@ -470,12 +538,49 @@ def gate(state: ScreenState) -> FunctionMiddleware:
     return _Gate(state)
 
 
+class _GateProvider(ContextProvider):
+    def __init__(self, state: ScreenState) -> None:
+        super().__init__("sheath_screen")
+        self._gate = gate(state)    # one object, so that the framework can reuse its pipeline
+
+    async def before_run(self, *, agent: Any, session: Any, context: Any, state: Any) -> None:
+        context.extend_middleware(self.source_id, self._gate)
+
+
+def gate_provider(state: ScreenState) -> ContextProvider:
+    """What puts the gate on one agent. Not ``middleware=``: the framework puts what a run is given
+    (by AG-UI, for a tool the user approved) and what context providers add inside of that. So it
+    has to be the last of the agent's context providers."""
+    return _GateProvider(state)
+
+
+def refuse_detailed_errors(client: Any, agent: str) -> None:
+    """Raise ``ValueError`` if ``client`` is set to show the model the text of a tool's exception.
+    The framework writes that result after the gate, so nothing would scan it."""
+    settings = getattr(client, "function_invocation_configuration", None)
+    if isinstance(settings, Mapping) and settings.get("include_detailed_errors"):
+        raise ValueError(
+            f"the client of agent {agent!r} has include_detailed_errors set in its "
+            "function_invocation_configuration, which shows the model the text of a tool's "
+            "exception without a scan. Turn that off, or the content screen "
+            "(ScreenConfig.enabled)")
+
+
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
 def _size(text: str) -> int:
     return len(text.encode("utf-8", errors="surrogatepass"))
+
+
+def _number(value: Any) -> int | float | None:
+    """``value`` as a plain, finite number, or ``None``: a screen can put anything in a verdict,
+    also text."""
+    if (isinstance(value, bool) or not isinstance(value, numbers.Real)
+            or not math.isfinite(value)):
+        return None
+    return int(value) if isinstance(value, numbers.Integral) else float(value)
 
 
 def _is_approval_request(result: Any) -> bool:

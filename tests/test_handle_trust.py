@@ -17,6 +17,7 @@ from sheath.handles import Handle, HandleStore
 from sheath.runtime._normalize import normalize
 from sheath.testing import StubChatClient, text
 from sheath.trust import (DERIVED, REPORTED, TRUSTED, UNTRUSTED, CallTrust, TrustMark, bind_call)
+from test_screen_gate import Fake
 
 
 @pytest.fixture
@@ -320,6 +321,12 @@ def container(monkeypatch):
     import sheath.container_runtime as cr
     monkeypatch.setattr(cr, "require_usable_runtime", lambda override, **kw: "podman")
     monkeypatch.setattr(cr, "detect_runtime", lambda override, **kw: "podman")
+
+
+@pytest.fixture(autouse=True)
+def screen(monkeypatch):
+    """A screen for the sessions that have it on, though nothing here is scanned."""
+    monkeypatch.setattr(session_module, "default_screen", Fake)
 
 
 def _config(root, *, enabled=True, backend="container", network=False, trust_inputs=False, **kw):

@@ -74,6 +74,11 @@ def parse_overrides(table: Mapping[str, Any] | None, tool_table: Mapping[str, An
                 "keep one of them."))
             continue
         where, src_file, src_key, ov = sources[0]
+        if name == "screen" and ov.replace is not None and not ov.replace.strip():
+            problems.append(Problem(
+                src_file, src_key, "cannot be empty: it tells the model what the notices of the "
+                "content screen mean.", "write your own wording, or remove the override."))
+            continue
         try:
             PromptOverrides(fragments={name: ov})
         except (TypeError, ValueError) as e:

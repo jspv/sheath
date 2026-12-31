@@ -61,14 +61,15 @@ def fake():
 
 
 @pytest.fixture
-def sess(tmp_path, monkeypatch):
+def sess(tmp_path, monkeypatch, fake):
     """A session of the container tier, with no runtime, on a new root: it starts clean."""
     import sheath.container_runtime as cr
     monkeypatch.setattr(cr, "require_usable_runtime", lambda override, **kw: "podman")
     monkeypatch.setattr(cr, "detect_runtime", lambda override, **kw: "podman")
     sess = Session.create(SheathConfig(
         root_dir=tmp_path / "r", sandbox=SandboxConfig(backend="container"),
-        screen=ScreenConfig(enabled=True), fetch=FetchConfig(trusted_hosts=("a.example",))))
+        screen=ScreenConfig(enabled=True), fetch=FetchConfig(trusted_hosts=("a.example",))),
+        screen=fake)
     assert not sess.mark.marked
     return sess
 
@@ -1504,7 +1505,7 @@ def test_each_scan_and_each_action_is_recorded(sess, fake, records, caplog):
 
 # --- with an agent ----------------------------------------------------------------------------
 
-def test_each_call_of_an_agent_has_a_record_of_its_own(sess, fake):
+def test_each_call_of_an_agent_has_a_record_of_its_own(sess):
     calls = []
 
     @tool
@@ -1524,7 +1525,7 @@ def test_each_call_of_an_agent_has_a_record_of_its_own(sess, fake):
             agent = await sess.create_agent(
                 StubChatClient([[tool_call("look", {"what": "a"}, "1"),
                                  tool_call("look", {"what": BAD}, "2")], last]),
-                tools=[look], middleware=[gate(new_state(sess, fake))])
+                tools=[look])
             await agent.run("go")
         assert current_call() is None
 

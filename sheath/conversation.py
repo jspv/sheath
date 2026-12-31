@@ -193,6 +193,8 @@ class Conversation:
                       subagent_middleware: Any | None = None,
                       secrets: Iterable[str] = (),
                       transcript_redact: Callable[[str], str] | None = None,
+                      trust_rules: Any | None = None,
+                      screen: Any | None = None,
                       _session: Session | None = None) -> "Conversation":
         """Open the workspace, build the agent once, start a MAF conversation thread.
 
@@ -201,7 +203,8 @@ class Conversation:
         ``agent_kwargs`` are forwarded to ``Session.create_agent``; ``subagents``, ``spawn``,
         ``behaviors``, ``prompt_overrides``, ``client_factory`` and ``subagent_middleware`` likewise, and win over the same keys in
         ``agent_kwargs`` when given. ``secrets`` and ``transcript_redact`` keep text out of the
-        transcript (``Session.create``).
+        transcript; ``trust_rules`` and ``screen`` are for the content screen
+        (``Session.create``).
 
         ``_session`` is a workspace ``Session`` to use instead of opening one from ``config``;
         the conversation owns it from then on. The lock capture passes one with no sandbox.
@@ -221,7 +224,8 @@ class Conversation:
             extra["subagent_middleware"] = subagent_middleware
         session = (_session if _session is not None
                    else Session.create(config, on_publish=on_publish, bundles=bundles,
-                                       secrets=secrets, transcript_redact=transcript_redact))
+                                       secrets=secrets, transcript_redact=transcript_redact,
+                                       trust_rules=trust_rules, screen=screen))
         await session.__aenter__()
         try:
             agent = await session.create_agent(client, agent_instructions=agent_instructions,

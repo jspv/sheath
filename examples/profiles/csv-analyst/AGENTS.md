@@ -75,8 +75,8 @@ This folder defines one sheath agent. It is meant to be edited by a person or a 
   where unsafe settings surface (local sandbox, sandbox network, protective-fragment overrides,
   MCP servers, Python tools from outside `tools/`, custom endpoints).
 - Prefer `instructions/<fragment>.append.md` to replacing a fragment. The protective fragments
-  (they carry a safety statement) are `core`, `subagent`, `delegation.top_messaging` and
-  `input_trees`.
+  (they carry a safety statement) are `core`, `subagent`, `delegation.top_messaging`,
+  `input_trees` and `screen`.
 - `sheath schema > sheath.schema.json` regenerates the schema file. Do not hand-edit it or
   the `#:schema` line of `sheath.toml`.
 

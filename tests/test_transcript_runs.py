@@ -15,7 +15,9 @@ from agent_framework._types import Content
 from profile_helpers import write_profile
 from sheath import Behaviors, Session, Sheath, SheathConfig, SpawnPolicy, SubagentSpec
 from sheath import transcript as transcript_module
+from sheath.config import ScreenConfig
 from sheath.conversation import _LIMIT_REACHED, Conversation
+from sheath.screen import Verdict
 from sheath.status import bind_agent
 from sheath.testing import RecordingChatClient, StubChatClient, text, tool_call
 from sheath.transcript import CURRENT_CALL, transcript_middleware
@@ -915,6 +917,16 @@ def test_what_the_model_sees_is_unchanged(tmp_path):
     assert requests("full") == requests("off") == requests("metadata")
 
 
+class _Screen:
+    """Finds nothing, or fails with SECRET in the error if SECRET is all there is."""
+    name = "s"
+
+    def screen(self, texts):
+        if SECRET in texts:
+            raise RuntimeError(SECRET)
+        return [Verdict(False, 0.5, tokens=7)] * len(texts)
+
+
 def _busy_run(tmp_path, mode):
     """Two turns, the second failing, that write every kind of event, with SECRET in all
     content."""
@@ -929,17 +941,23 @@ def _busy_run(tmp_path, mode):
         conv.session.warn_result("broken", SECRET)
         raise ValueError(SECRET)
 
+    def plain():
+        """Plain."""
+        return SECRET
+
     def boom(messages):
         raise RuntimeError(SECRET)
 
     async def run():
         nonlocal conv
         conv = await _open(tmp_path, _Usage([
-            [text(SECRET), tool_call("rows", {"q": SECRET}, "1"), tool_call("broken", {}, "2")],
-            text(SECRET), boom]), tools=[rows, broken], config={"transcript": mode})
+            [text(SECRET), tool_call("rows", {"q": SECRET}, "1"), tool_call("broken", {}, "2"),
+             tool_call("plain", {}, "3")],
+            text(SECRET), boom]), tools=[rows, broken, plain], screen=_Screen(), config={
+                "transcript": mode, "screen": ScreenConfig(enabled=True, on_error="pass")})
         await conv.aadd_input(SECRET.encode(), input_id="u1", name="data.csv", description=SECRET)
         first, second = await conv.aask(SECRET), await conv.aask(SECRET)
-        assert SECRET in first.warnings[0] and SECRET in second.error
+        assert any(SECRET in w for w in first.warnings) and SECRET in second.error
         await conv.aclose()
     asyncio.run(run())
     return _lines(tmp_path / "r")
@@ -960,9 +978,9 @@ def test_every_field_is_a_declared_one(tmp_path):
 def test_metadata_holds_no_content(tmp_path):
     lines = _busy_run(tmp_path, "metadata")
     assert SECRET not in json.dumps(lines)
-    [call, _], results_ = _only(lines, "tool_call"), _only(lines, "tool_result")
+    [call, *_], results_ = _only(lines, "tool_call"), _only(lines, "tool_result")
     assert call["name"] == "rows" and call["id"] == "1"
-    assert {x["id"]: x["ok"] for x in results_} == {"1": True, "2": False}
+    assert {x["id"]: x["ok"] for x in results_} == {"1": True, "2": False, "3": True}
     assert _only(lines, "model")[0]["usage"]["input_token_count"] == 7
     assert [x["ok"] for x in _only(lines, "result")] == [True, False]
     assert len(_setups(lines)) == 1

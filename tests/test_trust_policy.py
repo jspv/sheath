@@ -449,6 +449,15 @@ def test_servers_with_the_same_name_have_no_trusted_tools(tmp_path, caplog):
     assert "graph" in warning.getMessage() and "mail" not in warning.getMessage()
 
 
+def test_servers_with_the_same_name_that_nothing_is_set_for_are_not_warned_of(tmp_path, caplog):
+    async def body(sess, functions):
+        assert labels(functions, "g_a", "m_a") == [UNTRUSTED] * 2
+
+    on_agent(tmp_path, body, settings={"mcp": {"mail": ("a",)}},
+             tools=[FakeMCP("graph", "a", prefix=prefix) for prefix in ("g_", "m_")])
+    assert "graph" not in caplog.text
+
+
 def test_servers_of_two_agents_can_have_the_same_name(tmp_path, caplog):
     client = RecordingChatClient([text("done")])
     spec = SubagentSpec(description="d", client=client, tools=(FakeMCP("graph", "a", "b"),),

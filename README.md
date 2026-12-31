@@ -557,6 +557,7 @@ There is one JSON object per line, each with `v` (the format, 1), `ts` (UTC), `e
 | `tool_call` | `id`, `name`, `arguments` |
 | `tool_result` | `id`, `name`, `result` as the model got it, `seconds`, `ok`. `ok` is false when the tool raised (`error` holds the exception, whose text the model may not have seen) or the user rejected the call. A tool that returns its failure as text, as sheath's own do, has `ok` true |
 | `handle` | A handle was created, by a tool, a script, a sub-agent or an upload: its summary, and `created_by` (`"<call id> <tool>"`, or `"host"`) |
+| `screen` | The content screen scanned a text or acted on a tool result: `tool`, `action` (`scanned`, `flagged`, `error`, `withheld`), `verdict`, `score`, `sha256` and `bytes` of the text, `screen`, `tokens`, `seconds`, and `error`, the type of a failure |
 | `turn_end` | `answer` or `error`, `seconds`, `ok` |
 | `result` | `Result.error` and `Result.warnings`, after `solve`, `asolve` and `aask` only: an AG-UI turn or a direct `agent.run` has no `Result` |
 
@@ -658,6 +659,7 @@ The agent's instructions are built from named fragments. `FRAGMENTS` lists them 
 | `delegation.provider` | How to delegate to sub-agents |
 | `delegation.top_messaging` | Messaging rules for the top agent (protective) |
 | `input_trees` | How to read staged input trees; placeholder `<trees>` (protective) |
+| `screen` | What the notices of the content screen mean; sent only while it is on (protective) |
 | `behavior.plan`, `behavior.todos`, `behavior.verify` | The text each behavior adds |
 
 Change them with `PromptOverrides`. Each `Override` takes exactly one of `append=` (joined to the fragment after a blank line) or `replace=`. `tool_descriptions` replaces the description the model sees for a built-in tool:

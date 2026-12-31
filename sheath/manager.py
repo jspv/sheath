@@ -178,6 +178,8 @@ class SessionManager:
                 subagent_middleware=self._sheath._subagent_middleware,
                 secrets=self._sheath._secrets(),
                 transcript_redact=self._sheath._transcript_redact,
+                trust_rules=self._sheath._trust_rules,
+                screen=self._sheath._screen,
             )
         conv.redact = self._sheath._redact
         # Subscribed once per conversation, here at creation: resuming an id must not add it again.

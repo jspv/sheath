@@ -70,7 +70,8 @@ _LOCKED_OPTIONS = ("store",)
 # unless an agent selects the deliver bundle, which it switches on (its tools and text).
 _NAMED_BEFORE = ("tools", "subagents")
 _NAMED_AFTER = ("subagent_middleware", "client", "client_factory", "config", "bundles",
-                "agent_instructions", "behaviors", "prompt_overrides", "spawn")
+                "agent_instructions", "behaviors", "prompt_overrides", "spawn", "screen",
+                "trust_rules")
 # Host values that replace what the top agent's instructions are rendered from; all but
 # agent_instructions also change its built-in tools. Only the last three reach the roles.
 _REPLACES_INSTRUCTIONS = frozenset({"agent_instructions", "behaviors", "prompt_overrides",

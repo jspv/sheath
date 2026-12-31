@@ -176,6 +176,10 @@ class ToolTrust:
             mcp_tools={k: v for k, v in self.mcp_tools.items() if k == name},
             rules={k: v for k, v in self.rules.items() if isinstance(k, tuple) and k[0] == name})
 
+    def servers(self) -> set[str]:
+        """The MCP servers that something is set for."""
+        return {*self.mcp_tools, *(key[0] for key in self.rules if isinstance(key, tuple))}
+
 
 _NOTHING_TRUSTED = ToolTrust()
 

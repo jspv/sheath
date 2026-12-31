@@ -98,6 +98,12 @@ def _number(value: Any, redact: Callable[[str], str]) -> Any:
     return value if type(value) in (int, float) else _DROP
 
 
+def _digest(value: Any, redact: Callable[[str], str]) -> Any:
+    """A SHA-256. One is written as it is in both modes, past the redactors: it is there to be
+    compared, and a short secret can be part of it by chance."""
+    return value if type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) else _DROP
+
+
 def _flag(value: Any, redact: Callable[[str], str]) -> Any:
     return value if type(value) is bool else _DROP
 
@@ -134,6 +140,9 @@ _EVENTS: dict[str, dict[str, Callable[[Any, Callable[[str], str]], Any] | None]]
                "preview": None, "schema": None, "n_rows": _number, "n_cols": _number,
                "input_id": _name, "content_type": None, "description": None, "note": None,
                "schema_omitted": _number, "created_by": _name},
+    "screen": {"tool": _name, "action": _name, "verdict": _name, "score": _number,
+               "sha256": _digest, "bytes": _number, "screen": _name, "tokens": _number,
+               "seconds": _number, "error": _name},
     "turn_end": {"answer": None, "error": None, "seconds": _number, "ok": _flag},
     "result": {"error": None, "warnings": None, "ok": _flag},
 }
@@ -424,13 +433,7 @@ class Transcript:
         ``HandleStore.on_create``. Uses only the handle's record, never its file."""
         if self._stopped:
             return
-        call, agent, recorded = CURRENT_CALL.get(), status.current_agent(), _RECORDED_CALL.get()
-        if recorded is not None:
-            transcript, own, tagged = recorded
-            if agent == tagged:   # not inside a sub-agent that the call runs
-                agent = own if transcript is self else None
-            if transcript is not self:   # another session's tool uses this one, as a host does
-                call = None
+        call, agent = self._under_way()
         known = isinstance(call, tuple) and len(call) == 2 and all(
             isinstance(part, str) for part in call)
         created_by = " ".join(call) if known else "host"
@@ -439,6 +442,21 @@ class Transcript:
         except (Exception, SystemExit):  # noqa: BLE001
             described = {"id": getattr(handle, "id", None)}
         self.write("handle", agent=agent, **described, created_by=created_by)
+
+    def screened(self, tool: str, **fields: Any) -> None:
+        """Record what the content screen found or did in a result of ``tool``."""
+        self.write("screen", agent=self._under_way()[1], tool=tool, **fields)
+
+    def _under_way(self) -> tuple[Any, str | None]:
+        """The tool call that is running, if it is one of this transcript, and its agent."""
+        call, agent, recorded = CURRENT_CALL.get(), status.current_agent(), _RECORDED_CALL.get()
+        if recorded is not None:
+            transcript, own, tagged = recorded
+            if agent == tagged:   # not inside a sub-agent that the call runs
+                agent = own if transcript is self else None
+            if transcript is not self:   # another session's tool uses this one, as a host does
+                call = None
+        return call, agent
 
     def labels_for(self, value: Any, store: HandleStore) -> list[str]:
         """``labels_for`` with this transcript's redactors: what to pass as ``handles``."""
@@ -495,7 +513,8 @@ class Transcript:
             if written >= _MAX_FIELDS or room < _MIN_ROOM:
                 omitted += 1
                 continue
-            field = _Field(self._redact, min(room, _FIELD_BYTES), converter)
+            digest = known.get(name) is _digest and _digest(value, self._redact) is value
+            field = _Field(str if digest else self._redact, min(room, _FIELD_BYTES), converter)
             start = field.room
             try:
                 shown = field.value(value)
