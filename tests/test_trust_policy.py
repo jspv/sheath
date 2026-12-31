@@ -552,8 +552,8 @@ def test_a_server_without_a_usable_name_is_untrusted(tmp_path, name):
 
 
 def test_a_real_server_with_a_name_prefix_and_a_tool_added_later(tmp_path):
-    server = MCPStdioTool(name="deferred", command=sys.executable, args=[str(_FIXTURES / "mcp_deferred_server.py")],
-                          tool_name_prefix="d")
+    server = MCPStdioTool(name="deferred", command=sys.executable, tool_name_prefix="d",
+                          args=[str(_FIXTURES / "mcp_deferred_server.py")])
 
     def by_remote_name():
         return {ft.additional_properties["_mcp_remote_name"]: ft for ft in server.functions}
