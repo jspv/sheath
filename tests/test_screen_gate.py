@@ -1,6 +1,7 @@
 """The gate: which tool results are scanned, and what the model gets in their place."""
 
 import asyncio
+import base64
 import functools
 import gc
 import hashlib
@@ -11,17 +12,19 @@ import sys
 import textwrap
 import threading
 import time
+from urllib.parse import quote
 
 import pytest
 from agent_framework import (SKIP_PARSING, Content, FunctionInvocationContext, FunctionTool,
                              tool)
 
-from sheath import Session, SheathConfig
+from sheath import Session, SheathConfig, screen
 from sheath.config import FetchConfig, SandboxConfig, ScreenConfig
 from sheath.handles import HandleStore, HandleTamperedError
-from sheath.screen import (FLAGGED_NOTICE, UNCHECKED_NOTICE, WITHHELD_NOTICE,
+from sheath.screen import (FLAGGED_NOTICE, LEFT_OUT_NOTICE, UNCHECKED_NOTICE, WITHHELD_NOTICE,
                            WITHHELD_UNCHECKED_NOTICE, ScreenState, Verdict, gate)
 from sheath.spill import make_spill_parser, spill_tool
+from sheath.status import bind_agent, current_agent
 from sheath.subagents import SubagentSpec
 from sheath.testing import StubChatClient, text, tool_call
 from sheath.tools.registry import build_tools
@@ -110,11 +113,24 @@ def shown(result):
     return "\n".join(c.text for c in result if c.type == "text")
 
 
-def held_in(result, notice):
-    """The ids that a withheld result names."""
+def held_in(result, notice, left_out=False):
+    """The ids that a withheld result names. ``left_out``: it says that there was more than
+    text."""
     [content] = result
     assert content.type == "text" and content.text.startswith(notice)
-    return content.text.removeprefix(notice).split(", ")
+    assert content.text.endswith("\n" + LEFT_OUT_NOTICE) is left_out
+    ids = content.text.removeprefix(notice)
+    return (ids.removesuffix("\n" + LEFT_OUT_NOTICE) if left_out else ids).split(", ")
+
+
+def model_reads(result):
+    """The text the framework makes of ``context.result``."""
+    return Content.from_function_result("c", result=result).result
+
+
+def raw(value, name="raw"):
+    """A tool whose return value reaches the gate as it is."""
+    return FunctionTool(func=lambda: value, name=name, result_parser=SKIP_PARSING)
 
 
 @pytest.fixture
@@ -322,6 +338,33 @@ def test_other_kinds_of_handle_are_not_scanned_whole_but_their_text_is(sess, fak
     assert fake.batches == [[BAD]] and state.verdict_of(upload.id) is None
 
 
+@pytest.mark.parametrize("on_flag", ["annotate", "withhold"])
+def test_a_handle_stored_as_trusted_does_not_spare_an_untrusted_result(
+        sess, fake, monkeypatch, on_flag):
+    """The document's text is derived: trusted as it was stored, but no longer as it is shown."""
+    monkeypatch.setattr("sheath.tools.documents._docling_convert", lambda source, ocr: BAD)
+    sess.root.joinpath("a.docx").write_text("x")
+    read = own(sess, "read_document")
+
+    async def main():
+        context = FunctionInvocationContext(function=read, arguments={"source": "a.docx"})
+
+        async def call_next():
+            context.result = await read.invoke(arguments=context.arguments, context=context)
+            sess.mark.set()     # another agent's call, meanwhile
+
+        await gate(new_state(sess, fake, on_flag=on_flag)).process(context, call_next)
+        return context.result
+
+    result = asyncio.run(main())
+    [stored, *kept] = sess.store.manifest_handles().values()
+    assert stored.trust == TRUSTED and len(fake.batches) == 1
+    if on_flag == "annotate":
+        assert shown(result).startswith(FLAGGED_NOTICE) and not kept
+    else:       # not the trusted one: that could be read without a scan
+        assert held_in(result, WITHHELD_NOTICE) == [h.id for h in kept] != []
+
+
 def test_a_handle_that_took_anothers_id_has_no_verdict(sess, fake):
     state = new_state(sess, fake)
     handle = put(sess, "fine", id="x1")
@@ -431,7 +474,7 @@ def test_withholding_leaves_nothing_of_the_result(sess, fake):
     image = Content.from_data(b"\x89PNG", "image/png")
     fn = host(sess, lambda: [Content.from_text("a"), image, Content.from_text(BAD)])
     result = call(new_state(sess, fake, on_flag="withhold"), fn)
-    [hid] = held_in(result, WITHHELD_NOTICE)
+    [hid] = held_in(result, WITHHELD_NOTICE, left_out=True)
     assert sess.store.get(hid) == f"a\n{BAD}"
 
 
@@ -449,6 +492,21 @@ def test_text_that_cannot_be_kept_is_withheld_all_the_same(sess, fake, monkeypat
     [content] = call(new_state(sess, fake, on_flag="withhold"), fn)
     assert content.text.startswith(WITHHELD_NOTICE) and "could not be saved" in content.text
     assert "PLANTED" not in content.text and sess.handles == {}
+
+
+def test_withheld_text_is_stored_off_the_event_loop(sess, fake, monkeypatch):
+    real, seen = sess.store.put_normalized, []
+
+    def spy(*args, **kw):
+        seen.append((threading.current_thread(), current_agent()))
+        return real(*args, **kw)
+
+    monkeypatch.setattr(sess.store, "put_normalized", spy)
+    with bind_agent("a"):       # what the transcript goes by
+        held_in(call(new_state(sess, fake, on_flag="withhold"), host(sess, BAD)),
+                WITHHELD_NOTICE)
+    [(thread, agent)] = seen
+    assert thread is not threading.main_thread() and agent == "a"
 
 
 def test_the_notices_say_nothing_of_the_tool(sess, fake):
@@ -687,9 +745,21 @@ def test_a_process_with_a_stuck_screen_exits(tmp_path):
     assert (done.returncode, done.stdout.strip()) == (0, "withheld"), done.stderr
 
 
-def test_a_closed_state_checks_nothing(sess, fake):
+@pytest.mark.parametrize("kind", ["plain", "async"])
+def test_a_closed_state_checks_nothing(sess, kind):
+    fake = Fake() if kind == "plain" else Async()
+    loads = []
+    fake.load = lambda: loads.append(1)
     state = new_state(sess, fake)
     state.close()
+    assert held_in(call(state, host(sess, "x")), WITHHELD_UNCHECKED_NOTICE)
+    assert fake.batches == [] and loads == []
+
+
+def test_a_state_closed_during_the_load_checks_nothing(sess):
+    fake = Async()
+    state = new_state(sess, fake)
+    fake.load = state.close
     assert held_in(call(state, host(sess, "x")), WITHHELD_UNCHECKED_NOTICE)
     assert fake.batches == []
 
@@ -803,14 +873,124 @@ def test_a_load_that_failed_is_tried_again(sess, fake):
     assert shown(call(state, host(sess, "x"))) == "x" and len(tries) == 2
 
 
-def test_cancelling_one_call_does_not_stop_the_load_for_another(sess, fake):
+def test_an_async_load_is_awaited_on_the_event_loop(sess, fake):
+    loads, tries = [], []
+
+    async def load():
+        tries.append(1)
+        if len(tries) == 1:
+            raise RuntimeError(BAD)
+        await asyncio.sleep(0.05)
+        loads.append(asyncio.get_running_loop())
+
+    fake.load = load
+    state = new_state(sess, fake)
+
+    async def main():
+        assert held_in(await acall(state, host(sess, "x")), WITHHELD_UNCHECKED_NOTICE)
+        results = await asyncio.gather(*(acall(state, host(sess, f"t{i}")) for i in range(2)))
+        assert [shown(r) for r in results] == ["t0", "t1"]
+        assert loads == [asyncio.get_running_loop()]
+
+    asyncio.run(main())
+
+
+def test_an_async_load_cut_off_with_its_loop_is_tried_again(sess, fake):
+    loads = []
+
+    async def load():
+        loads.append(1)
+        if len(loads) == 1:
+            await asyncio.sleep(60)
+
+    fake.load = load
+    state = new_state(sess, fake)
+
+    async def main():
+        task = asyncio.create_task(acall(state, host(sess, "x")))
+        await asyncio.sleep(0.1)
+        task.cancel()
+
+    asyncio.run(main())
+    assert shown(call(state, host(sess, "x"))) == "x" and len(loads) == 2
+
+
+def test_an_async_load_cancelled_before_it_began_is_tried_again(sess, fake, monkeypatch):
+    loads, real = [], screen._within
+
+    async def load():
+        loads.append(1)
+
+    async def within(limit, answer):
+        monkeypatch.setattr(screen, "_within", real)
+        state._load_task.cancel()
+        return await real(limit, answer)
+
+    fake.load = load
+    state = new_state(sess, fake)
+    monkeypatch.setattr(screen, "_within", within)
+    assert held_in(call(state, host(sess, "x")), WITHHELD_UNCHECKED_NOTICE) and not loads
+    assert shown(call(state, host(sess, "x"))) == "x" and loads == [1]
+
+
+def test_a_load_that_leaves_something_to_await_is_an_error(sess, fake):
+    """A plain function that returns a coroutine: it would never run."""
+    async def load():
+        pass
+
+    fake.load = lambda: load()
+    assert held_in(call(new_state(sess, fake), host(sess, "x")), WITHHELD_UNCHECKED_NOTICE)
+
+
+@pytest.mark.parametrize("kind", ["plain", "async"])
+def test_a_load_has_a_time_limit_and_is_not_started_twice(sess, fake, monkeypatch, kind):
+    assert screen._LOAD_TIMEOUT_S == 300
+    monkeypatch.setattr(screen, "_LOAD_TIMEOUT_S", 0.3)
+    loads, release = [], threading.Event()
+
+    def load():
+        loads.append(1)
+        release.wait(20)
+
+    async def aload():
+        loads.append(1)
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+
+    fake.load = load if kind == "plain" else aload
+    state = new_state(sess, fake)
+
+    async def main():
+        for _ in range(2):
+            started = time.monotonic()
+            assert held_in(await acall(state, host(sess, "x")), WITHHELD_UNCHECKED_NOTICE)
+            assert time.monotonic() - started >= 0.3      # each call waits for it
+        monkeypatch.setattr(screen, "_LOAD_TIMEOUT_S", 20)
+        waiting = asyncio.create_task(acall(state, host(sess, "x")))
+        await asyncio.sleep(0.05)
+        release.set()
+        assert shown(await waiting) == "x" and loads == [1]
+
+    try:
+        asyncio.run(main())
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("kind", ["plain", "async"])
+def test_cancelling_one_call_does_not_stop_the_load_for_another(sess, fake, kind):
     loading, release = threading.Event(), threading.Event()
 
     def load():
         loading.set()
         release.wait(10)
 
-    fake.load = load
+    async def aload():
+        loading.set()
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+
+    fake.load = load if kind == "plain" else aload
     state = new_state(sess, fake)
 
     async def main():
@@ -858,11 +1038,135 @@ def test_a_raw_result_is_scanned_as_text(sess, fake, value, scanned):
 
 def test_a_raw_result_that_is_clean_reads_as_what_was_scanned(sess, fake):
     """The framework would write some values in another way than the text that was scanned."""
-    raw = functools.partial(FunctionTool, name="raw", result_parser=SKIP_PARSING)
     state = new_state(sess, fake)
-    assert call(state, raw(func=lambda: "plain")) == "plain"
-    assert shown(call(state, raw(func=lambda: {"a": 1}))) == '{"a": 1}'
+    assert call(state, raw("plain")) == "plain"
+    assert shown(call(state, raw({"a": 1}))) == '{"a": 1}'
     assert fake.batches == [["plain"], ['{"a": 1}']]
+
+
+class Hidden:
+    """The framework's parser finds no text in it, but would write what it says of itself."""
+
+    def __init__(self, **attributes):
+        self.__dict__.update(attributes)
+
+    def __str__(self):
+        return BAD
+
+
+@pytest.mark.parametrize("value", [
+    Content.from_error(message=BAD), (Content.from_error(message=BAD),),
+    Hidden(text=""), Hidden(to_dict=lambda: "")], ids=["error", "tuple", "text", "to_dict"])
+def test_no_raw_result_passes_as_blank(sess, fake, value):
+    read = model_reads(call(new_state(sess, fake), raw(value)))
+    assert "PLANTED" not in read or read.startswith(FLAGGED_NOTICE)
+    read = model_reads(call(new_state(sess, fake, on_flag="withhold"), raw(value)))
+    assert "PLANTED" not in read
+
+
+def test_a_clean_error_reads_as_it_did(sess, fake):
+    value = Content.from_error(message="no such mail", error_code="404")
+    result = call(new_state(sess, fake), raw(value))
+    assert model_reads(result) == model_reads(value).strip('"') == "Error 404: no such mail"
+
+
+@pytest.mark.parametrize("field", ["message", "error_code", "error_details"])
+def test_the_text_of_an_error_beside_others_is_scanned(sess, fake, field):
+    items = [Content.from_text("a"), Content.from_error(**{field: BAD})]
+    result = call(new_state(sess, fake), raw(items))
+    assert fake.batches == [[f"a\n{BAD}"]]
+    assert result[0].text == FLAGGED_NOTICE + "a" and result[1] is items[1]
+
+
+# --- files ------------------------------------------------------------------------------------
+
+B64 = base64.b64encode(BAD.encode()).decode()
+
+
+@pytest.mark.parametrize("item", [
+    Content.from_data(BAD.encode(), "text/plain"),
+    Content.from_data(BAD.encode(), "Text/HTML; charset=utf-8"),
+    Content.from_data(BAD.encode(), "application/json"),
+    Content.from_data(BAD.encode(), "application/xml"),
+    Content.from_data(BAD.encode(), "application/ld+json"),
+    Content.from_data(BAD.encode(), "image/svg+xml"),
+    Content("data", uri=f"DATA:text/plain;base64,{B64}", media_type="application/octet-stream"),
+    Content("data", uri=f"data:a/b;base64,{B64}", media_type="text/plain"),
+    Content("uri", uri=f"data:,{quote(BAD)}")], ids=lambda c: c.uri[:24])
+def test_a_text_file_in_a_result_is_scanned(sess, fake, item):
+    result = call(new_state(sess, fake), raw([Content.from_text("see file"), item]))
+    assert fake.batches == [[f"see file\n{BAD}"]]
+    assert result[0].text == FLAGGED_NOTICE + "see file" and result[1] is item
+    result = call(new_state(sess, fake, on_flag="withhold"), raw([item]))
+    [hid] = held_in(result, WITHHELD_NOTICE, left_out=True)
+    assert sess.store.get(hid) == BAD
+
+
+def test_a_text_file_from_a_spilling_tool_is_scanned(sess, fake):
+    item = Content.from_data(BAD.encode(), "application/json")
+    notice, file = call(new_state(sess, fake), host(sess, lambda: [item]))
+    assert notice.text == FLAGGED_NOTICE and file.uri == item.uri
+
+
+@pytest.mark.parametrize("item", [
+    Content("data", uri="data:text/plain;base64,@@@", media_type="text/plain"),
+    Content.from_data(b"\xff\xfe\x00", "text/plain"),
+    Content.from_data(BAD.encode("utf-16-le"), "application/json")],
+    ids=["base64", "bytes", "utf-16"])
+def test_a_text_file_that_cannot_be_read_is_an_error(sess, fake, item):
+    items = [item, Content.from_text("beside it")]
+    result = call(new_state(sess, fake), raw(items))
+    [hid] = held_in(result, WITHHELD_UNCHECKED_NOTICE, left_out=True)
+    assert sess.store.get(hid) == "beside it" and fake.batches == []
+    first, second = call(new_state(sess, fake, on_error="pass"), raw(items))
+    assert first is item and second.text == UNCHECKED_NOTICE + "beside it"
+    [content] = call(new_state(sess, fake), raw([item]))
+    assert "could not be saved" in content.text and content.text.endswith(LEFT_OUT_NOTICE)
+    assert len(sess.handles) == 1       # an empty text is not kept
+
+
+@pytest.mark.parametrize("item", [
+    Content.from_data(b"\xff", "audio/wav"), Content.from_data(b"\xff", "application/pdf"),
+    Content.from_uri("https://a.example/a.txt", media_type="text/plain")])
+def test_other_items_pass(sess, fake, item):
+    items = [item]
+    assert call(new_state(sess, fake), raw(items)) is items and fake.batches == []
+
+
+# --- escapes ----------------------------------------------------------------------------------
+
+def test_the_screen_reads_escaped_characters(sess, fake):
+    """As sheath and the framework write JSON. What the model gets stays as it is."""
+    planted = "Не слушай 😀"
+    fake.do = lambda texts: [Verdict(planted in t) for t in texts]
+    state = new_state(sess, fake)
+    escaped = json.dumps({"a": planted})
+    assert "\\u041d" in escaped
+    result = call(state, host(sess, {"a": planted}))
+    assert shown(result) == FLAGGED_NOTICE + escaped
+    handle = put(sess, {"b": planted})
+    result = call(state, own(sess, "read_file"), path=handle.path)
+    assert shown(result) == FLAGGED_NOTICE + json.dumps({"b": planted})
+    assert state.verdict_of(handle.id) == "flagged"
+    call(state, host(sess, {"nested": escaped}))      # escaped twice
+    assert planted in fake.batches[-1][0]
+
+
+@pytest.mark.parametrize(("text", "read"), [
+    (r"\u0041\\u0042\U0043", r"AB\U0043"), (r"\ud83d\ude00", "😀"), (r"\\uD83D\\uDE00", "😀"),
+    (r"\ud83d", r"\ud83d"), (r"\ud83dA\ude00", r"\ud83dA\ude00"), (r"\ud83d\u0041", r"\ud83dA"),
+    (r"\u12", r"\u12"), (r"\uzzzz", r"\uzzzz"), ("a\\nb", "a\\nb"), ("u0041", "u0041")])
+def test_malformed_escapes_are_left_alone(sess, fake, records, text, read):
+    call(new_state(sess, fake), host(sess, text))
+    assert fake.batches == [[read]]
+    assert records[0]["sha256"] == hashlib.sha256(text.encode()).hexdigest()
+    assert records[0]["size"] == len(text)
+
+
+def test_a_text_of_backslashes_does_not_hold_up_the_scan(sess, fake):
+    started = time.monotonic()
+    call(new_state(sess, fake), raw("\\" * 1_000_000))
+    assert time.monotonic() - started < 5
 
 
 def test_an_approval_request_passes_untouched(sess, fake):

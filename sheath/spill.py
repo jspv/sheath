@@ -259,7 +259,7 @@ class _Spiller:
         def convert() -> _Part:
             nonlocal used
             if is_data:
-                return self.store(normalize(_data_uri_bytes(uri), max_bytes=self.limit),
+                return self.store(normalize(data_uri_bytes(uri), max_bytes=self.limit),
                                   ext=mimetypes.guess_extension(media_type) or ".bin")
             n = normalize(item, max_bytes=self.limit)  # leaves out what is for the host only
             shown = _json_within(n.value, room)
@@ -334,7 +334,8 @@ def _as_array(obj: Any, split: dict[str, Any]) -> Any:
     return split
 
 
-def _data_uri_bytes(uri: str) -> bytes:
+def data_uri_bytes(uri: str) -> bytes:
+    """The content of a data URI. Raises ``Unconvertible`` if it is malformed."""
     head, _, body = uri.partition(",")
     try:
         if not head.lower().endswith(";base64"):
