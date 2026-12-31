@@ -559,7 +559,10 @@ def test_an_unusable_answer_is_an_error(sess, fake, records, caplog, failure, on
         assert sess.store.get(hid) == BAD and state.verdict_of(hid) is None
         read, arguments = own(sess, "inspect_handle"), {"handle_id": hid}
     assert [r["action"] for r in records] == ["error"] + ["withheld"] * (on_error == "withhold")
-    assert {r["verdict"] for r in records} == {"error"} and records[0]["error"]
+    assert {r["verdict"] for r in records} == {"error"} and records[0]["error"] == {
+        "raises": "RuntimeError", "exits": "SystemExit", "stops": "StopIteration",
+        "cancelled": "CancelledError", "slow": "TimeoutError", "unchecked": "Unchecked",
+        "too few": "ValueError", "too many": "ValueError"}.get(failure, records[0]["error"])
     assert "PLANTED" not in caplog.text and "PLANTED" not in repr(records)
     fake.do = None      # nothing was cached, so the next read tries again
     assert shown(call(state, read, **arguments)).startswith(FLAGGED_NOTICE)
@@ -865,6 +868,88 @@ def test_a_handle_that_was_not_checked_is_an_error(sess, unsure, records):
     assert state.verdict_of(handle.id) is None and len(unsure.batches) == 2
     assert [r["action"] for r in records] == ["error", "withheld"] * 2
     assert records[0]["error"] == "Unchecked"
+
+
+# --- two calls that scan the same text at once ---------------------------------------------------
+
+class Overlapping:
+    """The scan that starts first ends last: only once the other call is over."""
+
+    name = "overlapping"
+
+    def __init__(self, early, late):
+        self.early, self.late = early, late
+        self.scans, self.over = 0, asyncio.Event()
+
+    async def screen(self, texts):
+        self.scans += 1
+        answer = self.early
+        if self.scans == 1:
+            await self.over.wait()
+            answer = self.late
+        if isinstance(answer, Exception):
+            raise answer
+        return [answer] * len(texts)
+
+
+CLEAN, FLAGGED = Verdict(False, 0.1), Verdict(True, 0.9)
+
+
+@pytest.mark.parametrize("kind", ["text", "handle"])
+@pytest.mark.parametrize("early", [FLAGGED, CLEAN, None], ids=["flagged", "clean", "none"])
+@pytest.mark.parametrize("late", [FLAGGED, CLEAN, None, RuntimeError()],
+                         ids=["flagged", "clean", "none", "raises"])
+@pytest.mark.parametrize("on_flag", ["annotate", "withhold"])
+def test_overlapping_scans_of_one_text(sess, kind, early, late, on_flag):
+    """What a call knows of a text is its own answer or one cached meanwhile. A flag outweighs
+    the rest, and text without a verdict never passes without a notice."""
+    fake = Overlapping(early, late)
+    state = new_state(sess, fake, on_flag=on_flag, on_error="pass")
+    if kind == "text":
+        fn, arguments = host(sess, BAD), {}
+    else:
+        handle = put(sess, BAD)
+        fn, arguments = own(sess, "read_file"), {"path": handle.path}
+    flag_notice = FLAGGED_NOTICE if on_flag == "annotate" else WITHHELD_NOTICE
+
+    def check(result, *answers):
+        if FLAGGED in answers:
+            assert shown(result).startswith(flag_notice)
+        else:
+            assert shown(result) == ("" if CLEAN in answers else UNCHECKED_NOTICE) + BAD
+
+    async def main():
+        slow = asyncio.create_task(acall(state, fn, **arguments))
+        while not fake.scans:
+            await asyncio.sleep(0.001)
+        check(await acall(state, fn, **arguments), early)
+        fake.over.set()
+        check(await slow, early, late)
+        if {early, late} & {FLAGGED, CLEAN}:       # there is a verdict, and it stays
+            check(await acall(state, fn, **arguments), early, late)
+            assert fake.scans == 2
+            if kind == "handle":
+                assert state.verdict_of(handle.id) == (
+                    "flagged" if FLAGGED in (early, late) else "clean")
+        elif kind == "handle":
+            assert state.verdict_of(handle.id) is None
+
+    asyncio.run(asyncio.wait_for(main(), 10))
+
+
+def test_a_handle_replaced_before_its_scan_does_not_vouch_for_the_text(sess, fake, monkeypatch):
+    state = new_state(sess, fake, on_flag="withhold")
+    handle = put(sess, BAD, id="x1")
+    real = state._read
+
+    def read(*args):
+        put(sess, "fine", id="x1")
+        return real(*args)
+
+    monkeypatch.setattr(state, "_read", read)
+    [hid] = held_in(call(state, own(sess, "read_file"), path=handle.path), WITHHELD_NOTICE)
+    assert hid != "x1" and sess.store.get(hid) == BAD
+    assert state.verdict_of("x1") == "clean"      # the new one is
 
 
 def test_an_async_screen_has_a_time_limit_and_may_ignore_it(sess):

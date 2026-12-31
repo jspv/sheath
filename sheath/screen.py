@@ -54,6 +54,7 @@ _log = logging.getLogger("sheath.screen")
 CLEAN = "clean"
 FLAGGED = "flagged"
 ERROR = "error"
+UNCHECKED = "Unchecked"
 
 _TIMEOUT_UNIT_BYTES = 8192    # ``timeout_s`` is for this much text, or for one text
 _MAX_SCANS = 4                # of a blocking screen at once
@@ -130,7 +131,8 @@ def default_screen() -> ContentScreen:
 
 
 class _ScreenFailed(Exception):
-    """The screen gave no usable answer. ``kind`` is the name of an exception type."""
+    """The screen gave no usable answer. ``kind`` is the name of an exception type, or
+    ``UNCHECKED`` for a text it gave no verdict on."""
 
     def __init__(self, kind: str) -> None:
         super().__init__(kind)
@@ -334,6 +336,7 @@ class ScreenState:
         # Nor does the claim to be only handles cover the properties of an item.
         only_handles = (bool(untrusted) and call.only_handles and _claims_count(function)
                         and not any(item.additional_properties for item in found.items or ()))
+        seen = {hid: self._session.store.find(hid) for hid in untrusted}
         missing = []
         for hid in untrusted:
             verdict = self._whole(hid)
@@ -342,21 +345,35 @@ class ScreenState:
             else:
                 found.verdicts.append(verdict)
         whole = await asyncio.to_thread(self._read, missing) if missing else {}
+        if any(self._session.store.find(hid) is not handle for hid, handle in seen.items()):
+            only_handles = False     # the host stored another under the id: not what was read
         if only_handles:
             found.held = list(noted)
         batch = {sha: text for _, sha, text in whole.values()}
         if found.text.strip() and (not only_handles or len(whole) < len(missing)):
             batch[found.sha] = found.text
-        found.verdicts += [self._texts[sha] for sha in batch if sha in self._texts]
         new = {sha: text for sha, text in batch.items() if sha not in self._texts}
+        failure: Exception | None = None
         if new:
-            verdicts = await self._ask(function.name, new)
-            found.verdicts += [v for v in verdicts if v is not None]
-        for hid, (handle, sha, _) in whole.items():
-            if sha in self._texts:
-                self._handles[hid] = (handle, self._texts[sha])
-        if any(sha not in self._texts for sha in batch):     # last, as a flag outweighs it
-            raise _ScreenFailed("Unchecked")
+            try:
+                await self._ask(function.name, new)
+            except Exception as e:  # noqa: BLE001 - raised below, unless it does not matter
+                failure = e
+        # The one place that decides what is known of each text: this scan's verdict, or that of
+        # another call, which may have ended meanwhile. A text has a verdict that counts for this
+        # result, or it is unchecked.
+        unchecked = False
+        for sha in batch:
+            verdict = self._texts.get(sha)
+            if verdict is None:
+                unchecked = True
+                continue
+            found.verdicts.append(verdict)
+            for handle, handle_sha, _ in whole.values():
+                if handle_sha == sha:
+                    self._handles[handle.id] = (handle, verdict)
+        if unchecked:     # last, as a flag outweighs it
+            raise failure or _ScreenFailed(UNCHECKED)
 
     def _read(self, ids: list[str]) -> dict[str, tuple[Handle, str, str]]:
         """Handle, SHA-256 and text of each of ``ids`` that can be scanned whole."""
@@ -370,10 +387,10 @@ class ScreenState:
 
     # --- the screen --------------------------------------------------------------------------
 
-    async def _ask(self, tool: str, batch: dict[str, str]) -> list[Verdict | None]:
-        """Have the texts of ``batch`` (by SHA-256) scanned, and keep the verdicts there are. The
-        screen gets the texts with escaped characters decoded; hashes and sizes are of the texts
-        as they are."""
+    async def _ask(self, tool: str, batch: dict[str, str]) -> None:
+        """Have the texts of ``batch`` (by SHA-256) scanned, and put the verdicts there are in
+        ``_texts``. The screen gets the texts with escaped characters decoded; hashes and sizes
+        are of the texts as they are."""
         self._check_open()
         await self._loaded()
         self._check_open()
@@ -392,11 +409,10 @@ class ScreenState:
         for (sha, text), verdict in zip(batch.items(), verdicts):
             if verdict is None:
                 continue
-            self._texts[sha] = verdict
+            self._texts[sha] = _stronger(self._texts.get(sha), verdict)
             self.record(tool, "scanned", FLAGGED if verdict.flagged else CLEAN, sha256=sha,
                         size=_size(text), score=verdict.score, tokens=verdict.tokens,
                         seconds=seconds)
-        return list(verdicts)
 
     def _check_open(self) -> None:
         if self._closed:
@@ -488,7 +504,8 @@ class ScreenState:
         ``error`` and ``withheld``, the last after one of the others. ``verdict`` is ``clean``,
         ``flagged`` or ``error``; ``sha256`` and ``size`` (in bytes) are of the text scanned or
         acted on; ``seconds`` is the time of the whole batch, or of all work on the result;
-        ``error`` is the name of an exception type. Never raises: the result would be lost."""
+        ``error`` is the name of an exception type, or ``UNCHECKED``. Never raises: the result
+        would be lost."""
         from .session import printable_label  # local: session imports this module -> circular
 
         try:
@@ -575,6 +592,11 @@ def refuse_detailed_errors(client: Any, agent: str) -> None:
             "function_invocation_configuration, which shows the model the text of a tool's "
             "exception without a scan. Turn that off, or the content screen "
             "(ScreenConfig.enabled)")
+
+
+def _stronger(before: Verdict | None, verdict: Verdict) -> Verdict:
+    """What to keep of two verdicts on one text. A flag stays: scans can differ."""
+    return before if before is not None and before.flagged else verdict
 
 
 def _sha(text: str) -> str:
