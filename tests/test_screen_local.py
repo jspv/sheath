@@ -202,7 +202,10 @@ def test_the_pinned_models():
     assert HORIZON_SMALL.repo == "Horizon-Labs/prompt-injection-guard-small"
     assert HORIZON_SMALL.revision == "e06f9626dc214338093993e1ac7a6bc687b1a555"
     assert WOLF_SMALL.flagged_label == HORIZON_SMALL.flagged_label == 1
-    assert DEFAULT_MODEL in (WOLF_SMALL, HORIZON_SMALL)
+    # The compressed file that its authors made for any processor: their other one can return scores
+    # near random on some.
+    assert DEFAULT_MODEL is WOLF_SMALL
+    assert WOLF_SMALL.weights == "onnx/int8_int4_embeddings_x86/model.onnx"
 
 
 # --- the packages -----------------------------------------------------------------------------
@@ -238,7 +241,7 @@ def test_files_missing_in_the_folder(packages, folder, default):
     (folder / "onnx" / "model.onnx").unlink()
     with pytest.raises(ScreenUnavailable) as e:
         LocalScreen(default, path=folder)
-    for part in ("onnx/model.onnx", "tokenizer.json", "acme/guard", "600 MB",
+    for part in ("onnx/model.onnx", "tokenizer.json", "acme/guard", "140 MB",
                  f"sheath-prefetch-screen --path {folder}"):
         assert part in str(e.value)
 
@@ -313,7 +316,7 @@ def test_a_screen_never_downloads(hub, default):
     (hub.cache / "tokenizer.json").unlink()
     with pytest.raises(ScreenUnavailable) as e:
         LocalScreen(default)
-    for part in ("tokenizer.json", "acme/guard", "sheath-prefetch-screen", "600 MB", "path="):
+    for part in ("tokenizer.json", "acme/guard", "sheath-prefetch-screen", "140 MB", "path="):
         assert part in str(e.value)
     assert "onnx/model.onnx" not in str(e.value)     # that one is there
     assert {how for _, how in hub.calls} == {"local"}
@@ -322,7 +325,7 @@ def test_a_screen_never_downloads(hub, default):
 def test_the_script_is_not_the_advice_for_another_model(hub, default):
     with pytest.raises(ScreenUnavailable) as e:
         LocalScreen(make_model(window=10))
-    assert "sheath-prefetch-screen" not in str(e.value) and "600 MB" not in str(e.value)
+    assert "sheath-prefetch-screen" not in str(e.value) and "140 MB" not in str(e.value)
     assert "sheath.screen_local.prefetch(" in str(e.value)
 
 

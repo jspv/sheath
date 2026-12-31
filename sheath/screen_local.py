@@ -75,13 +75,20 @@ class ScreenModel:
         return next(name for name in self.files if name != self.weights)
 
 
-# Window, overlap and threshold are provisional, and so is the default: a measurement decides.
+# The default is provisional until the project's owner confirms it. Measured on 2026-12-31 with
+# 400 planted instructions and 400 harmless texts (evals/README-screen.md): Wolf small found the
+# most and stayed under 5% false alarms, and this compressed file did as well as full precision,
+# for a quarter of the download and less than half of the memory. Longer windows and other
+# thresholds gave nothing that the data can tell from chance, and windows of 2,048 tokens take twice
+# the time and four times the memory.
 WOLF_SMALL = ScreenModel(
     repo="patronus-studio/wolf-defender-prompt-injection-small",
     revision="abe07c1cb4a50eee451db8a931f36b14ca3e3787",
     files={
-        "onnx/onnx_fp32/model.onnx":
-            "ab3fa3c0b08c3d99fdd25c6b3a2e6e8655a5ce09d1b0f4a75ea891fd50b70ccb",
+        # Not onnx/int8_int4_embeddings: its authors say that it can return scores near random on
+        # an x86 processor without VNNI, and that this one is consistent on any.
+        "onnx/int8_int4_embeddings_x86/model.onnx":
+            "a524ecf800e45c5492e310c09375605d900cee98075e8ddbdc96464d61b7d06e",
         "tokenizer.json":
             "609d8f4c067cd3950f88594c5a802616cea245823836ef5848ee4fc40aab5b6f",
     },
@@ -97,7 +104,7 @@ HORIZON_SMALL = ScreenModel(
     },
     flagged_label=1, window=512, overlap=64, threshold=0.5)
 DEFAULT_MODEL = WOLF_SMALL
-_DEFAULT_SIZE = "about 600 MB"
+_DEFAULT_SIZE = "about 140 MB"
 
 
 def windows(ids: Sequence[int], size: int, overlap: int) -> list[Sequence[int]]:

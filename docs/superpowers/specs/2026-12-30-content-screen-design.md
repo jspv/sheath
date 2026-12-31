@@ -1,7 +1,7 @@
 # Content screen: trust labels and a scan of untrusted tool results — design
 
 Date: 2026-12-30
-Status: proposed (not built; nothing here has been measured)
+Status: proposed (being built; the classifiers were measured on 2026-12-31, see 4.6)
 
 ## 1. Why
 
@@ -256,7 +256,7 @@ One blocking method that takes a batch. The gate calls it in a worker thread und
 sequence-classification model exported to ONNX, at a pinned revision, once per process. Text is
 cut into windows of the model's length (512 tokens) with an overlap; a text is flagged if any
 window scores over the threshold. Only the console script `sheath-prefetch-screen` (and
-`prefetch()` behind it) downloads the model, about 600 MB. Creating the screen looks for the files
+`prefetch()` behind it) downloads the model, about 140 MB. Creating the screen looks for the files
 in the local Hugging Face cache or the host's folder, and raises `ScreenUnavailable` with that
 advice if one is missing. So turning the screen on never starts a download, and never stalls the
 other conversations of a server.
@@ -268,8 +268,8 @@ output, not only for direct prompts. The adapter pins a revision and checks the 
 file it loads, and accepts a local directory in place of a repository id, so a host can keep its
 own copy: an upstream that is withdrawn or changed then neither breaks nor alters a deployment.
 
-**Finalists for the default.** Both are fine-tuned from mmBERT (a ModernBERT model, MIT). All
-figures below are their authors' own and unverified.
+**Finalists for the default.** Both are fine-tuned from mmBERT (a ModernBERT model, MIT). The
+figures in this list are their authors' own; ours follow it.
 
 - `patronus-studio/wolf-defender-prompt-injection` (Patronus Protect; Apache-2.0 with a licence
   file; base about 308M parameters, with smaller "small" and "edge" variants; 2,048-token
@@ -288,12 +288,44 @@ figures below are their authors' own and unverified.
   itemises every training source with its licence (Apache-2.0, MIT, CC-BY-4.0, CC0, ODC-BY) and
   says sets with non-commercial, research-only or missing licences were left out.
 
-There is no provisional pick between the two. Wolf small reports fewer false alarms; Horizon
-small has the clearer record of where its training data came from, which matters for corporate
-use (see 4.9). The measurement and the owner's licence review decide.
+**Measured on 2026-12-31**, with `evals/screen_bench.py` on 400 planted instructions and 400
+harmless texts from public sources, windows of 512 tokens and the models' own threshold of 0.5
+(Apple M5 Max, CPU only, default threads). `evals/README-screen.md` has the method, every kind of
+text, the intervals and the limits.
 
-**Timing already measured** (a throwaway run on 2026-12-30: Apple M5 Max, ONNX Runtime 1.32,
-CPU only, one English text, medians; accuracy was not measured):
+| Model | Detection, of 314 | False alarms, of 400 | 8 KiB, median / 95th percentile | Peak memory | Download |
+|---|---|---|---|---|---|
+| **Wolf small, compressed for any processor** | 86.0% (270) | 1.5% (6) | 269 / 364 ms | 1.1 GB | 142 MB |
+| Wolf small, compressed | 83.8% (263) | 1.8% (7) | 277 / 353 ms | 1.1 GB | 131 MB |
+| Wolf small, full precision | 85.0% (267) | 2.0% (8) | 249 / 340 ms | 2.5 GB | 598 MB |
+| Wolf edge, compressed for any processor | 81.8% (257) | 1.5% (6) | 206 / 269 ms | 0.8 GB | 79 MB |
+| Wolf edge, full precision | 79.6% (250) | 1.8% (7) | 207 / 268 ms | 1.5 GB | 336 MB |
+| Horizon small, full precision | 64.3% (202) | 6.5% (26) | 276 / 354 ms | 2.5 GB | 597 MB |
+| ProtectAI v2 (archived baseline) | 45.5% (143) | 24.8% (99) | 520 / 826 ms | 3.4 GB | 747 MB |
+
+Detection leaves out 86 more attacks, those of AgentDojo, because Wolf was trained on many of that
+set's texts. With them it is 88.2% for the first row and 70.5% for Horizon small.
+
+**The provisional default is Wolf small in the file `onnx/int8_int4_embeddings_x86/model.onnx`**,
+until the project's owner confirms it. The rule was: the best detection among the finalists with at
+most 5% false alarms.
+
+- Wolf over Horizon is clear on these texts, for both rates. Wolf's cards say less about their
+  training data (above, and 4.9), so the owner's licence review can still decide otherwise.
+- Between the three files of Wolf small the data cannot tell. The compressed one needs a quarter of
+  the download and less than half of the memory. Of the two compressed files, the plain one can
+  return scores near random on x86 processors without VNNI, by its authors' own account, and its
+  score for a text can change with the other texts of the same batch.
+- **The target for time is missed**: 364 ms against 300 ms at the 95th percentile for 8 KiB, and
+  448 ms with 4 threads. Wolf edge meets it with the default threads (269 ms) and finds 13 fewer of
+  the 314 attacks. It is the choice if time or memory counts for more.
+- Longer windows stay an option. With 2,048 tokens the default finds 272 of 314 with 3 false alarms:
+  no difference that the data can tell from chance, for twice the time (581 ms at the 95th
+  percentile) and a peak of 4.7 GB, as the adapter reads eight windows at once. Horizon small gains more (4 false alarms instead of 26, with 197 found).
+- Other thresholds, chosen on one half of the texts and judged on the other, gave nothing clear.
+
+**An earlier timing** (a throwaway run on 2026-12-30: Apple M5 Max, ONNX Runtime 1.32, CPU only,
+one English text, medians), for the longer windows and for Wolf base:
 
 | Model | 2,048-token window | 8 KiB result (about 2,300 tokens) | 50,000-character read (about 13,700 tokens) |
 |---|---|---|---|
@@ -307,11 +339,9 @@ CPU only, one English text, medians; accuracy was not measured):
   be slower.
 - The two small models share an architecture and run at the same speed, so the choice between
   them rests on detection and false alarms.
-- The compressed files run no faster than full precision here. They are much smaller to
-  download (96 MB against 563 MB for Wolf small).
 - Short windows are cheaper per token: 512-token windows in batches of 8 read the 50,000
   characters in 1.3 s, 2,048-token windows one at a time in 2.0 s, and a single 8,192-token
-  pass takes 3.4 s. Whether short windows detect as well is part of the measurement below.
+  pass takes 3.4 s.
 
 Measured beside them, for comparison and as documented swaps, not as defaults:
 
@@ -319,19 +349,20 @@ Measured beside them, for comparison and as documented swaps, not as defaults:
   maintained. A baseline only, because most published comparisons include it.
 - Llama Prompt Guard 2 (22M and 86M): gated behind a licence acceptance and a token.
 - Mistral Shieldstral 1.0 3B: Apache-2.0, a 3B-parameter model that is given a policy as a
-  yes/no question and wants a GPU (16 GB). Its card does not mention planted instructions; it is
-  measured with a policy written for them. It reads up to 32k tokens in one pass and covers
-  twelve languages.
+  yes/no question and wants a GPU (16 GB). Its card does not mention planted instructions. With
+  one policy written for them and not tuned, on the GPU of the same Mac, it found 14 of 78 attacks
+  with no false alarm in 100 texts, where the default found 67 with 1. It reads up to 32k tokens
+  in one pass and covers twelve languages.
 
-**The first step of the build is a measurement**, because no published figures cover this use
-(instructions planted inside documents, mail and tool output). A script under `evals/` runs each
-candidate on:
+**What the measurement had to cover**, because no published figures cover this use (instructions
+planted inside documents, mail and tool output). A script under `evals/` runs each candidate on:
 
 - planted-instruction samples from a public set for indirect injection (BIPIA or InjecAgent);
 - a harmless set typical of sheath's work: READMEs, API references, security write-ups and mail
   that contains commands;
 - timing for an 8 KiB result and a 50,000-character result, on the development machine's CPU
-  and on a CI runner (Shieldstral on whatever GPU is at hand, stated with the figure).
+  and on a CI runner (Shieldstral on whatever GPU is at hand, stated with the figure). The CI
+  runner is still to do.
 
 Proposed targets: at most 5% of harmless results flagged, and a 95th-percentile time of at most
 300 ms for an 8 KiB result. These are aims, not gates. **The numbers go back to the project
@@ -368,8 +399,10 @@ provider.
 - **No extra needed.** With the judge configured, `enabled=True` works without the `screen`
   extra.
 
-The judge is measured beside the local classifiers in 4.6, with one model each from the
-providers the owner uses: detection, false alarms, latency and tokens per scan.
+Measured on 2026-12-31 beside the local classifiers of 4.6, with `gpt-5.4-mini` on 200 of the texts:
+70 of 78 attacks found and 5 of 100 harmless texts flagged, where the default found 67 and flagged
+1. A text took 0.75 s (median; 95th percentile 1.0 s) and 1,760 tokens on average, about $0.0014 at
+the price on the provider's page that day. No other provider's model was measured.
 
 ### 4.8 Configuration
 
@@ -542,7 +575,6 @@ and a local directory is used without any network call.
 ## 9. Left to the builder
 
 - Module layout and names, and how the host keywords reach the session.
-- The window length, the overlap and the threshold, set from the measurement in 4.6.
 - The `tokenizers` version: release 1.0 changed the API (no `encode` on `Tokenizer`), so either
   pin below 1 or use the new one.
 - The wording of the notices.
