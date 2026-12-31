@@ -512,7 +512,7 @@ h = Sheath(
 
 Uploads are untrusted unless you pass `trusted=True` to `add_input` or `add_input_tree`, and fetched pages unless they come over `https` from a host in `FetchConfig.trusted_hosts`. What a script prints counts as untrusted once anything untrusted is in the workspace. Sub-agents are covered too.
 
-**What happens on a hit.** By default the model gets the text with a notice in front that says to treat it as data. `on_flag="withhold"` holds the text back and keeps it in a handle. Text that could not be checked is withheld (`on_error="pass"` lets it through with a notice). You see each case through `on_status` and in the [transcript](#session-transcript), `Result.warnings` says how many there were, and a missing model is an error when a session is created. A model file with a wrong checksum shows only at the first untrusted text, which then counts as not checked.
+**What happens on a hit.** By default the model gets the text with a notice in front that says to treat it as data. `on_flag="withhold"` holds the text back and keeps it in a handle. Text that could not be checked is withheld (`on_error="pass"` lets it through with a notice). You see each case through `on_status` and in the [transcript](#session-transcript), `Result.warnings` counts the flagged and withheld results of a turn, and a missing model is an error when a session is created. A model file with a wrong checksum shows only at the first untrusted text, which then counts as not checked.
 
 **Which screen.** Measured on 2026-12-31 on 314 planted instructions and 400 harmless texts, on one Apple M5 Max:
 
@@ -582,7 +582,7 @@ and the host gets a [warning](#incomplete-runs-and-warnings). A generator is sto
 
 **The limit check is best effort.** MAF does not report that it stopped a run, so sheath infers it from the last model request, and prefers a miss to a false alarm. A flagged run may still hold a complete answer, because the model gets one last request without tools. The check is off when the provider stores the conversation (`store=True`), and it covers `solve`, `asolve` and `aask` only: an AG-UI stream still ends with `RUN_FINISHED`, an agent you run directly reports nothing, and a parent agent is not told that a sub-agent was cut off.
 
-`Result.warnings` lists problems the run survived: a tool result over `max_spill_bytes`, in the top agent or a sub-agent, and a transcript that could not be written. Each one is also logged and sent to `on_status` as a `warning: …` message, which is how an AG-UI host sees it. `Result.error` stays `None`, since the model was told and could try again.
+`Result.warnings` lists problems the run survived: a tool result over `max_spill_bytes`, in the top agent or a sub-agent, a transcript that could not be written, and a [content screen](#content-screen) that could not check a text. Each one is also logged and sent to `on_status` as a `warning: …` message, which is how an AG-UI host sees it. With the content screen on there is also one line that counts the results it flagged or withheld in the turn; `on_status` has an event for each of those results instead. `Result.error` stays `None`, since the model was told and could try again.
 
 ### Session transcript
 
