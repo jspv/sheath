@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextvars
 import copy
 import inspect
+import json
 import logging
 import os
 import stat
@@ -120,10 +121,14 @@ class ToolTrust:
 
     A rule gets the arguments the model gave. One that it left out is absent from the dict, though
     the tool may have a default for it: test for the value you want, never for the absence of a
-    bad one. A rule for an MCP tool is asked only if the server gets every argument, so not about
+    bad one. Nor is an argument there that the host itself fills in for an MCP tool with
+    ``function_invocation_kwargs``.
+
+    A rule for an MCP tool is asked only if the server gets every argument as it is, so not about
     a call with one that the tool's schema does not name, even if the host allowed it with
-    ``additional_tool_argument_names``, or with a name the framework keeps for itself (``session``,
-    ``options``, ``conversation_id``, ...). Such a call is untrusted."""
+    ``additional_tool_argument_names``, with a name the framework keeps for itself (``session``,
+    ``options``, ``conversation_id``, ...), or with a value that JSON cannot carry, such as an
+    infinite number. Such a call is untrusted."""
 
     tools: tuple[str, ...] = ()                                          # the host's tools
     mcp_tools: Mapping[str, tuple[str, ...]] = field(default_factory=dict)   # by server name
@@ -213,7 +218,7 @@ def _is_mcp(function: FunctionTool, properties: Mapping[str, Any]) -> bool:
 def _sends_all(function: FunctionTool, arguments: Mapping[str, Any]) -> bool:
     """Whether the server gets every one of ``arguments`` in a call to the MCP tool ``function``.
     MAF drops some without a word, so the model could show a rule one thing and the server
-    another. What is inside an argument is sent as it is. Raises if MAF's list is gone."""
+    another. Only their names are looked at here. Raises if MAF's list is gone."""
     from agent_framework import _mcp  # local: heavy; loaded by now, as there is an MCP tool
 
     properties = function.parameters().get("properties")
@@ -239,7 +244,14 @@ def _passes(rule: TrustRule, key: str | tuple[str, str], arguments: Any,
             _log.warning("the trust rule for %s was not asked, as the server would not get every "
                          "argument: the call is untrusted", key)
             return False
-        result: Any = rule(copy.deepcopy(dict(arguments)))
+        if mcp_function is not None:
+            # A copy of what is sent. Raises for what JSON cannot carry: the MCP client sends an
+            # infinite number, which the model can write as 1e400, as null.
+            arguments = json.loads(json.dumps(dict(arguments), allow_nan=False,
+                                              ensure_ascii=False).encode())
+        else:
+            arguments = copy.deepcopy(dict(arguments))
+        result: Any = rule(arguments)
         if inspect.iscoroutine(result):
             result.close()
             _log.warning("the trust rule for %s is async, which is not supported: "

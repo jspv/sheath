@@ -211,6 +211,7 @@ class Session:
         function of the call's arguments, by a host tool's name or by ``(server, tool)`` for an
         MCP tool. They go before the lists in ``config.screen``. An argument the model left out
         is absent from the dict: test for the value you want, never for the absence of a bad one.
+        One that the host fills in with ``function_invocation_kwargs`` is not in the dict either.
         See ``sheath.trust.ToolTrust``."""
         tool_trust = ToolTrust(tools=config.screen.trusted_tools,
                                mcp_tools=config.screen.trusted_mcp_tools,

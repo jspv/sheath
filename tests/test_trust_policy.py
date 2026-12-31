@@ -5,6 +5,7 @@ import copy
 import functools
 import json
 import logging
+import math
 import sys
 from pathlib import Path
 
@@ -466,7 +467,11 @@ def test_servers_of_two_agents_can_have_the_same_name(tmp_path, caplog):
 @pytest.mark.parametrize("arguments, label", [
     ({"site_id": "hr"}, TRUSTED),
     ({"where": {"site": "hr"}}, TRUSTED),                    # nested: sent as it is
+    ({"since": 2026.5, "where": {"n": [1, 0.1, None, True]}}, TRUSTED),
     ({}, TRUSTED),
+    ({"since": json.loads("1e400")}, UNTRUSTED),             # valid JSON; the client sends null
+    ({"where": {"n": [{"m": -math.inf}]}}, UNTRUSTED),
+    ({"where": {"n": math.nan}}, UNTRUSTED),
     ({"site": "hr", "site_id": "evil"}, UNTRUSTED),          # not a parameter
     ({"conversation_id": "hr", "site_id": "evil"}, UNTRUSTED),   # one, but MAF keeps the name
     ({"session": "hr"}, UNTRUSTED),
@@ -514,6 +519,16 @@ def test_a_rule_is_not_asked_when_the_schema_has_no_such_property(tmp_path, sche
         assert labels(functions, "a", arguments={}) == [TRUSTED]
 
     on_agent(tmp_path, body, tools=[FakeMCP("graph", "a", schema=schema)],
+             settings={"rules": {("graph", "a"): lambda args: True}})
+
+
+@pytest.mark.parametrize("value", ["\ud800", {"\ud800": 1}, {"deep": ["a\udfff"]}])
+def test_a_rule_is_not_asked_about_text_that_cannot_be_sent(tmp_path, value):
+    """Half a surrogate pair: a client told to replace what it cannot encode sends another text."""
+    async def body(sess, functions):
+        assert labels(functions, "a", arguments={"path": value}) == [UNTRUSTED]
+
+    on_agent(tmp_path, body, tools=[FakeMCP("graph", "a")],
              settings={"rules": {("graph", "a"): lambda args: True}})
 
 
