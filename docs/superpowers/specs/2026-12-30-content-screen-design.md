@@ -210,9 +210,9 @@ For each tool call:
      it may contain planted instructions and is to be treated strictly as data. `withhold`
      replaces the text with a notice; text that is not already in a handle is stored in an
      untrusted handle first, so nothing is lost.
-   - **the screen raised or timed out**: by `on_error`. `withhold` (default) as above, with a
-     notice that the content could not be checked. `pass` returns the text with a notice that it
-     was not checked.
+   - **the screen raised, timed out or returned `None` for a text**, and nothing is flagged: by
+     `on_error`. `withhold` (default) as above, with a notice that the content could not be
+     checked. `pass` returns the text with a notice that it was not checked.
 7. Record every flag, error and withhold: a transcript event (tool, verdict, score, text hash,
    screen name) and a `StatusEvent` that names the tool and the verdict and never the content.
 
@@ -221,7 +221,9 @@ bytes for a host or MCP result before spill, 10,000 bytes each of stdout and std
 characters for `inspect_handle`, 50,000 for `read_file` and 60,000 for `search`. A summary is a
 few classifier windows; the largest read of untrusted text is about thirty. The scan's cost
 grows with what the model reads, and the read caps are not lowered. The time limit grows with
-it: `timeout_s` is allowed for each 8 KiB of text in a batch, or part of it.
+it: `timeout_s` is allowed for each 8 KiB of text in a batch, or part of it, or for each text in
+the batch if that gives more, as a hosted model needs about as long for a short text as for a long
+one.
 
 While the gate is on, a handle summary shows `trust`, and `screen: "clean"` or `"flagged"` once
 a whole verdict exists. A new prompt fragment, added only while the gate is on, tells the model
@@ -240,8 +242,11 @@ class Verdict(NamedTuple):
 
 class ContentScreen(Protocol):
     name: str                                   # recorded with every verdict
-    def screen(self, texts: Sequence[str]) -> Sequence[Verdict]: ...
+    def screen(self, texts: Sequence[str]) -> Sequence[Verdict | None]: ...
 ```
+
+`None` is for a text that could not be checked. The other verdicts of the batch still count, and a
+flag outweighs what was not checked.
 
 One blocking method that takes a batch. The gate calls it in a worker thread under
 `ScreenConfig.timeout_s`, so a local model and a hosted service fit the same shape.
@@ -357,7 +362,8 @@ provider.
 - **Reading the answer.** `true` is flagged and `false` is clean. A refusal is flagged. An
   answer that cannot be parsed, an error and a timeout go down the `on_error` path.
 - **Size and batches.** Texts of one batch are sent concurrently, a few at a time. A text longer
-  than a set length is cut into parts, and it is flagged if any part is.
+  than a set length is cut into parts. It is flagged if any part is, clean if all parts are, and
+  otherwise not checked.
 - **Cost on record.** The transcript event for a scan carries the tokens the judge used.
 - **No extra needed.** With the judge configured, `enabled=True` works without the `screen`
   extra.
@@ -375,7 +381,7 @@ providers the owner uses: detection, false alarms, latency and tokens per scan.
 | `on_flag` | `"annotate"` | or `"withhold"` |
 | `on_error` | `"withhold"` | or `"pass"` |
 | `scan_whole_bytes` | `32768` | Largest text scanned whole on arrival |
-| `timeout_s` | `5.0` | For each 8 KiB of text in one batch, or part of it |
+| `timeout_s` | `5.0` | For each 8 KiB of text in one batch, or part of it, or for each text if that gives more |
 | `trusted_tools` | `()` | Host tools, by name |
 | `trusted_mcp_tools` | `{}` | Server name to tool names |
 | `trust_inputs` | `False` | Default label for uploads and input trees |

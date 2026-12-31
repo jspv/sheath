@@ -55,7 +55,7 @@ CLEAN = "clean"
 FLAGGED = "flagged"
 ERROR = "error"
 
-_TIMEOUT_UNIT_BYTES = 8192    # ``timeout_s`` is for this much text
+_TIMEOUT_UNIT_BYTES = 8192    # ``timeout_s`` is for this much text, or for one text
 _MAX_SCANS = 4                # of a blocking screen at once
 _LOAD_TIMEOUT_S = 300         # for ``load()``, which may have to download a model
 
@@ -98,9 +98,10 @@ class ContentScreen(Protocol):
 
     name: str       # recorded with every verdict
 
-    def screen(self, texts: Sequence[str]) -> Sequence[Verdict]:
-        """One verdict for each text, in order. A plain method runs in a thread, maybe in
-        several at once; an async one runs on the event loop."""
+    def screen(self, texts: Sequence[str]) -> Sequence[Verdict | None]:
+        """One verdict for each text, in order, or ``None`` for a text that could not be checked:
+        the other verdicts then still count, which they do not if this raises. A plain method
+        runs in a thread, maybe in several at once; an async one runs on the event loop."""
         ...
 
 
@@ -349,9 +350,13 @@ class ScreenState:
         found.verdicts += [self._texts[sha] for sha in batch if sha in self._texts]
         new = {sha: text for sha, text in batch.items() if sha not in self._texts}
         if new:
-            found.verdicts += await self._ask(function.name, new)
+            verdicts = await self._ask(function.name, new)
+            found.verdicts += [v for v in verdicts if v is not None]
         for hid, (handle, sha, _) in whole.items():
-            self._handles[hid] = (handle, self._texts[sha])
+            if sha in self._texts:
+                self._handles[hid] = (handle, self._texts[sha])
+        if any(sha not in self._texts for sha in batch):     # last, as a flag outweighs it
+            raise _ScreenFailed("Unchecked")
 
     def _read(self, ids: list[str]) -> dict[str, tuple[Handle, str, str]]:
         """Handle, SHA-256 and text of each of ``ids`` that can be scanned whole."""
@@ -365,23 +370,29 @@ class ScreenState:
 
     # --- the screen --------------------------------------------------------------------------
 
-    async def _ask(self, tool: str, batch: dict[str, str]) -> list[Verdict]:
-        """Have the texts of ``batch`` (by SHA-256) scanned, and keep the verdicts. The screen
-        gets them with escaped characters decoded; hashes and sizes are of the texts as they are."""
+    async def _ask(self, tool: str, batch: dict[str, str]) -> list[Verdict | None]:
+        """Have the texts of ``batch`` (by SHA-256) scanned, and keep the verdicts there are. The
+        screen gets the texts with escaped characters decoded; hashes and sizes are of the texts
+        as they are."""
         self._check_open()
         await self._loaded()
         self._check_open()
         texts = list(batch.values())
-        limit = math.ceil(sum(map(_size, texts)) / _TIMEOUT_UNIT_BYTES) * self._config.timeout_s
+        # By number too: a hosted model needs about as long for a short text as for a long one.
+        units = max(math.ceil(sum(map(_size, texts)) / _TIMEOUT_UNIT_BYTES), len(texts))
+        limit = units * self._config.timeout_s
         started = time.monotonic()
         verdicts = await _within(limit, self._answer([_unescaped(t) for t in texts]))
         seconds = time.monotonic() - started
         if not isinstance(verdicts, Sequence) or len(verdicts) != len(texts):
             raise ValueError("the screen did not return one verdict for each text")
-        if not all(isinstance(v, Verdict) and isinstance(v.flagged, bool) for v in verdicts):
+        if not all(v is None or isinstance(v, Verdict) and isinstance(v.flagged, bool)
+                   for v in verdicts):
             raise TypeError("the screen returned something else than verdicts")
-        self._texts.update(zip(batch, verdicts))
         for (sha, text), verdict in zip(batch.items(), verdicts):
+            if verdict is None:
+                continue
+            self._texts[sha] = verdict
             self.record(tool, "scanned", FLAGGED if verdict.flagged else CLEAN, sha256=sha,
                         size=_size(text), score=verdict.score, tokens=verdict.tokens,
                         seconds=seconds)

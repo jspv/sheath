@@ -128,7 +128,8 @@ class ScreenConfig:
     on_flag: Literal["annotate", "withhold"] = "annotate"
     on_error: Literal["withhold", "pass"] = "withhold"
     scan_whole_bytes: int = 32768     # largest text scanned whole when it arrives
-    timeout_s: float = 5.0            # for each 8 KiB of text in one batch, or part of it
+    # For each 8 KiB of text in one batch, or part of it, or for each text if that gives more.
+    timeout_s: float = 5.0
     trusted_tools: tuple[str, ...] = ()                    # host tools, by exact name
     trusted_mcp_tools: dict[str, tuple[str, ...]] = field(default_factory=dict)  # by server
     trust_inputs: bool = False        # the default label of uploads and input trees

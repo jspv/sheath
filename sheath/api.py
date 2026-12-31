@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 import inspect
 import os
+import weakref
 from contextlib import aclosing, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,7 +19,7 @@ from .status import StatusEvent
 from .behaviors import Behaviors
 from .prompts import PromptOverrides
 from .screen import ContentScreen, check_screen
-from .screen_judge import JudgeScreen
+from .screen_judge import NO_CLIENT, JudgeScreen
 from .session import check_behavior_types
 from .subagents import SpawnPolicy, SubagentSpec
 from .trust import ToolTrust, TrustRule
@@ -159,8 +160,9 @@ class Sheath:
         self._transcript_redact = transcript_redact
         self._trust_rules = trust_rules
         self._screen = screen
-        # The judge with a client made here, and the event loop it is for.
-        self._judge: tuple[asyncio.AbstractEventLoop, JudgeScreen] | None = None
+        # The judge with a client made here, for each event loop.
+        self._judges: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, JudgeScreen] = (
+            weakref.WeakKeyDictionary())
         # The secrets a profile declares, read anew for each conversation: kept out of transcripts.
         self._secrets: Callable[[], Iterable[str]] = tuple
 
@@ -187,17 +189,21 @@ class Sheath:
             return judge
         if judge.client is None:
             loop = asyncio.get_running_loop()
-            if self._judge is None or self._judge[0] is not loop:
+            made = self._judges.get(loop)
+            if made is None:
                 factory = self._subagent_client_factory()
                 if judge.model is None:
                     raise ValueError("the JudgeScreen has no model: name a small one, "
                                      "JudgeScreen(model=...)")
                 if factory is None:
-                    raise ValueError(
-                        "the JudgeScreen has no client, and a Sheath with a client of yours cannot "
-                        "make one: pass client_factory=..., or JudgeScreen(client, model)")
-                self._judge = loop, judge.with_client(factory(judge.model))
-            judge = self._judge[1]
+                    raise ValueError(NO_CLIENT)
+                made = judge.with_client(factory(judge.model))
+                # An open connection refers to its loop, so weak keys alone may keep both.
+                for old in [ref() for ref in self._judges.keyrefs()]:
+                    if old is not None and old.is_closed():
+                        self._judges.pop(old, None)
+                self._judges[loop] = made
+            judge = made
         if judge.client is self._client:
             raise ValueError("the JudgeScreen has the agent's own client: give it another one, "
                              "or have client_factory return a new client for each call")

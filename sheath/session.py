@@ -226,8 +226,12 @@ class Session:
         tool_trust = ToolTrust(tools=config.screen.trusted_tools,
                                mcp_tools=config.screen.trusted_mcp_tools,
                                rules={} if trust_rules is None else trust_rules)
+        from .screen_judge import check_client  # local: it imports this module -> circular
+
         if screen is not None:
             check_screen(screen)
+            if config.screen.enabled:
+                check_client(screen)
         elif config.screen.enabled:
             screen = default_screen()   # before there is a workspace to leave behind
         load_packages()   # before there is a folder that scripts can write to

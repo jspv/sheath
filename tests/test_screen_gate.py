@@ -538,6 +538,7 @@ FAILURES = {
     "too few": lambda texts: [], "too many": lambda texts: [Verdict(False)] * 2,
     "none": lambda texts: None, "not a verdict": lambda texts: [False],
     "truthy": lambda texts: [Verdict(1)], "unset": lambda texts: [Verdict(None)],
+    "unchecked": lambda texts: [None],
     "slow": lambda texts: time.sleep(1.5),
 }
 
@@ -624,6 +625,20 @@ def test_the_time_limit_grows_with_the_batch(sess, fake):
     fake.do = slow
     result = shown(call(state, own(sess, "read_file"), path=handle.path))
     assert len(result) > 50_000 and result.startswith("xxx")
+
+
+def test_the_time_limit_grows_with_the_number_of_texts(sess, fake):
+    """A hosted model needs about as long for a short text as for a long one."""
+    handles = [put(sess, f"short {n}") for n in range(5)]
+
+    def slow(texts):
+        time.sleep(0.1 * len(texts))
+        return fake.verdicts(texts)
+
+    fake.do = slow
+    fn = host(sess, lambda: [Content.from_text("beside"), *(h.view() for h in handles)])
+    assert "Content screen" not in shown(call(new_state(sess, fake, timeout_s=0.25), fn))
+    assert [len(batch) for batch in fake.batches] == [6]
 
 
 def test_a_screen_that_never_returns_holds_up_only_itself(sess, fake):
@@ -787,6 +802,69 @@ def test_an_async_screen_runs_on_the_running_loop(sess):
         return result
 
     assert shown(asyncio.run(main())) == FLAGGED_NOTICE + BAD
+
+
+# --- a screen that could not check every text ----------------------------------------------------
+
+@pytest.fixture(params=[Fake, Async])
+def unsure(request):
+    """Returns ``None`` for a text with UNSURE in it."""
+    fake = request.param()
+    fake.verdicts = lambda texts: [None if "UNSURE" in text else verdict
+                                   for text, verdict in zip(texts, Fake.verdicts(texts))]
+    return fake
+
+
+def two_texts(sess, stored, beside):
+    """A handle with ``stored`` where its summary does not show it, and a tool that returns both."""
+    handle = put(sess, "x\n" * 5000 + stored + "\ny" * 5000)
+    return handle, host(sess, lambda: [Content.from_text(beside), handle.view()])
+
+
+@pytest.mark.parametrize("stored, beside, verdict", [(BAD, "UNSURE", "flagged"),
+                                                     ("UNSURE", BAD, None)])
+def test_a_flag_outweighs_a_text_that_was_not_checked(sess, unsure, records, stored, beside,
+                                                      verdict):
+    state = new_state(sess, unsure, on_flag="withhold", on_error="pass")
+    handle, fn = two_texts(sess, stored, beside)
+    held_in(call(state, fn), WITHHELD_NOTICE)
+    assert [r["action"] for r in records] == ["scanned", "error", "flagged", "withheld"]
+    assert records[0]["verdict"] == "flagged" and records[1]["error"] == "Unchecked"
+    assert state.verdict_of(handle.id) == verdict
+    held_in(call(state, fn), WITHHELD_NOTICE)
+    assert [len(batch) for batch in unsure.batches] == [2, 1]     # only the other one again
+    assert "UNSURE" in unsure.batches[1][0]
+
+
+@pytest.mark.parametrize("stored, beside, verdict", [("fine", "UNSURE", "clean"),
+                                                     ("UNSURE", "fine", None)])
+@pytest.mark.parametrize("on_error", ["withhold", "pass"])
+def test_a_clean_text_does_not_make_up_for_one_that_was_not_checked(
+        sess, unsure, records, stored, beside, verdict, on_error):
+    state = new_state(sess, unsure, on_error=on_error)
+    handle, fn = two_texts(sess, stored, beside)
+    for _ in range(2):
+        result = call(state, fn)
+        if on_error == "pass":
+            assert shown(result).startswith(UNCHECKED_NOTICE + beside)
+        else:
+            held_in(result, WITHHELD_UNCHECKED_NOTICE)
+    assert state.verdict_of(handle.id) == verdict
+    assert [r["verdict"] for r in records if r["action"] == "scanned"] == ["clean"]
+    assert [len(batch) for batch in unsure.batches] == [2, 1]
+    assert "UNSURE" in unsure.batches[1][0]
+
+
+def test_a_handle_that_was_not_checked_is_an_error(sess, unsure, records):
+    state = new_state(sess, unsure)
+    handle = put(sess, "x\n" * 3000 + "UNSURE")
+    read = own(sess, "read_file")
+    for _ in range(2):
+        assert held_in(call(state, read, path=handle.path, limit=1),
+                       WITHHELD_UNCHECKED_NOTICE) == [handle.id]
+    assert state.verdict_of(handle.id) is None and len(unsure.batches) == 2
+    assert [r["action"] for r in records] == ["error", "withheld"] * 2
+    assert records[0]["error"] == "Unchecked"
 
 
 def test_an_async_screen_has_a_time_limit_and_may_ignore_it(sess):
