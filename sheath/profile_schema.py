@@ -94,6 +94,17 @@ _FIELD_DOCS: Mapping[str, str] = {
     "FetchConfig.total_timeout_s": "Wall-clock bound, in seconds, on one fetch.",
     "FetchConfig.max_bytes_ceiling": "Hard cap on a per-call max_bytes the model supplies.",
     "FetchConfig.trusted_hosts": "Exact hostnames whose content is labelled trusted.",
+    "ScreenConfig.enabled": "Turn the content screen on.",
+    "ScreenConfig.on_flag": "A flagged result: annotate (the model gets it with a notice) or "
+                            "withhold.",
+    "ScreenConfig.on_error": "A result that could not be checked: withhold, or pass (the model "
+                             "gets it with a notice).",
+    "ScreenConfig.scan_whole_bytes": "Largest text, in bytes, scanned whole when it arrives; a "
+                                     "larger one is scanned as the model reads it.",
+    "ScreenConfig.timeout_s": "Seconds for each 8 KiB of text scanned at once, or for each text "
+                              "if that gives more.",
+    "ScreenConfig.trust_inputs": "Whether uploads and input folders are trusted unless the host "
+                                 "says otherwise.",
     "SearchConfig.provider": "The search provider.",
     "SearchConfig.max_results": "Results returned per search.",
     "SearchConfig.timeout_s": "Seconds to wait on a search.",

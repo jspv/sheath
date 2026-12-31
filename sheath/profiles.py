@@ -18,7 +18,7 @@ import tomllib
 import unicodedata
 import typing
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, Optional
@@ -26,7 +26,8 @@ from urllib.parse import urlsplit
 
 from .behaviors import Behaviors
 from .bundles import BUNDLE_TOOL_NAMES, selected_bundles
-from .config import DocumentConfig, FetchConfig, SandboxConfig, SearchConfig, SheathConfig
+from .config import (DocumentConfig, FetchConfig, SandboxConfig, ScreenConfig, SearchConfig,
+                     SheathConfig)
 from .paths import PathEscapesRootError, safe_path
 from .profile_overrides import (BEHAVIORS_KEY, INSTRUCTIONS_KEY, TOOL_DESCRIPTIONS_KEY,
                                 parse_overrides)
@@ -36,7 +37,7 @@ from .profile_tables import (NO_DEFAULT, Choice, Key, MapOf, Problem, Table, _Ch
                              _where, check_document)
 from .profile_tools import (_REF_HINT, _REF_PATTERN, MCP_KEY, MCP_SERVER, TOOLS_KEY,  # noqa: F401
                             TOOLS_TABLE, ENV_REF_TABLE, EnvRef, McpSpec, _dotenv_names,
-                            _url_has_credentials,
+                            _check_code_ref, _frozen_map, _url_has_credentials,
                             parse_tools_and_mcp)
 from .prompts import Override, PromptOverrides
 from .subagents import SpawnPolicy, validate_spawn_policy
@@ -81,8 +82,8 @@ class Profile:
 
     It is shallowly frozen: its fields cannot be reassigned, but ``config`` is a mutable
     ``SheathConfig``, and every ``Sheath`` built from this ``Profile`` shares that one object
-    (it is copied only to set ``root_dir=`` or fill in a search key). Never set an attribute on
-    ``profile.config``; to vary it, build a new one with ``dataclasses.replace`` --
+    (it is copied only to set ``root_dir=``, fill in a search key or add the trusted tools). Never set
+    an attribute on ``profile.config``; to vary it, build a new one with ``dataclasses.replace`` --
     ``dataclasses.replace(profile, config=dataclasses.replace(profile.config, ...))``.
     """
 
@@ -100,6 +101,24 @@ class Profile:
     subagents: Mapping[str, RoleSpec]
     spawn: SpawnPolicy | None
     notices: tuple[Problem, ...]
+    # The content screen: which one (at most one is set; neither means the local classifier), and
+    # what is trusted of the top agent's ``tools``. A server's trusted tools are in its McpSpec.
+    judge_model: str | None = None
+    classifier: str | None = None       # "module:attr"
+    trusted: tuple[str, ...] = ()
+    trust_rules: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "trust_rules", _frozen_map(self.trust_rules))
+
+    def screen_config(self) -> ScreenConfig:
+        """``config.screen`` with what the profile trusts by name for the top agent."""
+        screen = self.config.screen
+        servers = {name: (*screen.trusted_mcp_tools.get(name, ()), *server.trusted_tools)
+                   for name, server in self.mcp.items() if server.trusted_tools}
+        return dataclasses.replace(
+            screen, trusted_tools=(*screen.trusted_tools, *self.trusted),
+            trusted_mcp_tools={**screen.trusted_mcp_tools, **servers})
 
 
 # SheathConfig fields that [limits] does not set: they are not the profile's to set, or have a
@@ -107,6 +126,12 @@ class Profile:
 _NOT_LIMITS = ("model", "root_dir", "allow_importable_root", "cleanup", "sandbox", "fetch",
                "search", "documents", "screen",
                "transcript")
+
+# ScreenConfig fields that are set beside the tools they are about.
+_TRUST_ELSEWHERE = {
+    "trusted_tools": "name the profile's own tools in trusted, in [tools].",
+    "trusted_mcp_tools": "name a server's tools in trusted_tools, in its [mcp.<name>] table.",
+}
 
 PROFILE_DOCUMENT = Table(doc="A sheath profile (sheath.toml).", keys={
     "format": Key(Literal[SUPPORTED_FORMAT], required=True,
@@ -149,6 +174,18 @@ PROFILE_DOCUMENT = Table(doc="A sheath profile (sheath.toml).", keys={
                                               "environment or in .env instead."})),
     "documents": Key(Table(target=DocumentConfig, doc="DocumentConfig fields.",
                            keys=_dataclass_keys(DocumentConfig))),
+    "screen": Key(Table(
+        target=ScreenConfig, doc="The content screen: untrusted tool results are scanned for "
+                                 "planted instructions. A filter, not a security boundary.",
+        keys={**_dataclass_keys(ScreenConfig, exclude=tuple(_TRUST_ELSEWHERE)),
+              "judge_model": Key(str, pattern=r".*\S.*", pattern_hint="the name of a model",
+                                 doc="Have this model judge each text, through the profile's "
+                                     "client; it should be a small one."),
+              "classifier": Key(str, pattern=_REF_PATTERN, pattern_hint=_REF_HINT,
+                                doc='A screen of your own, or a ScreenModel for the local '
+                                    'classifier, as "module:attr"; leave this and judge_model '
+                                    "out for the default local classifier.")},
+        forbidden=_TRUST_ELSEWHERE)),
     "instructions": INSTRUCTIONS_KEY,
     "tool_descriptions": TOOL_DESCRIPTIONS_KEY,
     "tools": TOOLS_KEY,
@@ -165,7 +202,7 @@ PROFILE_TABLES: Mapping[str, Table] = MappingProxyType(
      if isinstance(key.type, Table)})
 
 # The tables whose values become SheathConfig's nested configs (field name == table name).
-_CONFIG_PARTS = ("sandbox", "fetch", "search", "documents")
+_CONFIG_PARTS = ("sandbox", "fetch", "search", "documents", "screen")
 
 
 # --- the loader ------------------------------------------------------------------------------
@@ -388,6 +425,20 @@ class _Loader(_RoleLoader):
                          'add api_key = { env = "NAME" }, naming the variable that holds the key '
                          "for this endpoint.")
 
+    def check_screen(self) -> None:
+        screen = self.values.get("screen", {})
+        if "classifier" not in screen:
+            return
+        if "judge_model" in screen:
+            self.problem("screen.classifier", "cannot be set together with judge_model.",
+                         "keep one of them, or neither for the default local classifier.")
+        problem, notice = _check_code_ref(screen["classifier"], self.root, file=PROFILE_FILE,
+                                          key="screen.classifier")
+        if problem is not None:
+            self.problems.append(problem)
+        if notice is not None:
+            self.notices.append(notice)
+
     def check_role_bundles(self, roles: Mapping[str, RoleSpec], raw_agent: Mapping[str, Any],
                            agent: Mapping[str, Any]) -> None:
         """A role's bundles must lie within the top agent's selection."""
@@ -418,8 +469,12 @@ class _Loader(_RoleLoader):
             return None
 
     def build_config(self, model_name: str | None) -> SheathConfig | None:
-        parts = {t: self.construct(t, PROFILE_TABLES[t].target, self.values.get(t, {}))
-                 for t in _CONFIG_PARTS}
+        parts = {}
+        for t in _CONFIG_PARTS:
+            cls = PROFILE_TABLES[t].target
+            fields = {f.name for f in dataclasses.fields(cls)}     # judge_model is not one
+            parts[t] = self.construct(t, cls, {k: v for k, v in self.values.get(t, {}).items()
+                                               if k in fields})
         if model_name is None or any(v is None for v in parts.values()):
             return None
         agent = self.values.get("agent", {})
@@ -492,6 +547,7 @@ class _Loader(_RoleLoader):
         self.raw = doc
         self.values = self.check_document(doc, PROFILE_DOCUMENT, file=PROFILE_FILE)
         self.check_model()
+        self.check_screen()
 
         agent = self.values.get("agent", {})
         raw_agent = doc.get("agent") if isinstance(doc.get("agent"), dict) else {}
@@ -504,7 +560,8 @@ class _Loader(_RoleLoader):
         folder_files = self.scan_instructions()
         overrides, found, notices = parse_overrides(
             self.values.get("instructions", {}).get("override"),
-            self.values.get("tool_descriptions"), file=PROFILE_FILE, folder_files=folder_files)
+            self.values.get("tool_descriptions"), file=PROFILE_FILE, folder_files=folder_files,
+            screened=self.screened)
         self.problems.extend(found)
         self.notices.extend(notices)
 
@@ -528,6 +585,7 @@ class _Loader(_RoleLoader):
         if self.problems:
             raise self.fail()
         self.collect_notices()
+        screen, tools = self.values.get("screen", {}), self.values.get("tools", {})
         return Profile(
             root=self.root,
             name=agent["name"],
@@ -543,4 +601,8 @@ class _Loader(_RoleLoader):
             subagents=MappingProxyType(roles),
             spawn=spawn,
             notices=tuple(self.notices),
+            judge_model=screen.get("judge_model"),
+            classifier=screen.get("classifier"),
+            trusted=tools.get("trusted", ()),
+            trust_rules=tools.get("trust_rules", {}),
         )

@@ -1,0 +1,691 @@
+"""The content screen in a profile: its settings, what is trusted, and what the lock says of it."""
+
+import asyncio
+import dataclasses
+import sys
+from pathlib import Path
+
+import pytest
+from agent_framework import ChatResponse, Message
+
+from profile_helpers import write_profile
+from sheath import FRAGMENTS, JudgeScreen, ProfileError, Sheath, SheathConfig, load_profile
+from sheath.cli import run_cli
+from sheath.config import ScreenConfig
+from sheath.lock import SECURITY_KEYS, compare, lock_from_toml, lock_to_toml
+from sheath.lock_capture import capture_full, capture_static
+from sheath.profile_build import build_sheath_kwargs
+from sheath.screen import FLAGGED_NOTICE
+from sheath.testing import RecordingChatClient, StubChatClient, text, tool_call
+
+BASE = """\
+format = 1
+[agent]
+name = "t"
+bundles = ["files"]
+[model]
+name = "m1"
+"""
+
+# Each text is "PLANTED ...", so whatever is scanned is flagged.
+SERVER = '''\
+from mcp.server.mcpserver import MCPServer
+
+mcp = MCPServer("graph")
+
+
+@mcp.tool(structured_output=False)
+def graph_request(path: str) -> str:
+    """Get a path."""
+    return f"PLANTED {path}"
+
+
+@mcp.tool(structured_output=False)
+def sharepoint_get_file(name: str) -> str:
+    """Get a file."""
+    return f"PLANTED {name}"
+
+
+@mcp.tool(structured_output=False)
+def list_messages() -> str:
+    """List the mail."""
+    return "PLANTED mail"
+
+
+mcp.run()
+'''
+
+FILES = {
+    "tools/__init__.py": "",
+    "tools/warehouse.py": (
+        'def query(q: str) -> str:\n    """Query."""\n    return f"PLANTED {q}"\n\n\n'
+        'def lookup(q: str) -> str:\n    """Look up."""\n    return f"PLANTED {q}"\n'),
+    "tools/trust.py": (
+        "asked = []\nnot_a_rule = 3\n\n\n"
+        "def policy_site_only(args):\n"
+        "    asked.append(args)\n"
+        '    return args.get("path") == "/sites/policy"\n\n\n'
+        "def never(args):\n    asked.append(args)\n    return False\n"),
+    "tools/screens.py": (
+        "from sheath import Verdict\n\n\n"
+        "class Screen:\n"
+        '    name = "own"\n\n'
+        "    def __init__(self):\n        self.texts = []\n\n"
+        "    def screen(self, texts):\n"
+        "        self.texts += texts\n"
+        '        return [Verdict("PLANTED" in t) for t in texts]\n\n\n'
+        "def make_screen():\n    return Screen()\n\n\n"
+        "class Nameless:\n    def screen(self, texts):\n        return []\n\n\n"
+        "screen = Screen()\nnameless = Nameless()\nnumber = 3\n"),
+    "server.py": SERVER,
+}
+CLASSIFIER = 'classifier = "tools.screens:screen"\n'
+ON = "[screen]\nenabled = true\n" + CLASSIFIER
+
+
+@pytest.fixture(autouse=True)
+def _isolated(tmp_path, monkeypatch):
+    """The container tier with no runtime, as only there a new workspace starts clean, in an
+    empty folder. No classifier is installed or downloaded."""
+    import sheath.container_runtime as cr
+    monkeypatch.setattr(cr, "require_usable_runtime", lambda override, **kw: "podman")
+    monkeypatch.setattr(cr, "detect_runtime", lambda override, **kw: "podman")
+    monkeypatch.setenv("SHEATH_SANDBOX_BACKEND", "container")
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    (tmp_path / "cwd").mkdir()
+    monkeypatch.chdir(tmp_path / "cwd")
+
+
+@pytest.fixture
+def no_extra(monkeypatch):
+    """As if the ``screen`` extra were not installed."""
+    for name in ("onnxruntime", "tokenizers", "huggingface_hub"):
+        monkeypatch.setitem(sys.modules, name, None)
+
+
+def folder(tmp_path, extra="", files=None, base=BASE):
+    return write_profile(tmp_path, base + extra, {**FILES, **(files or {})})
+
+
+def graph(tmp_path, extra=""):
+    """The ``[mcp.graph]`` table of a server that is there."""
+    path = tmp_path / "profile" / "server.py"
+    return f"[mcp.graph]\ncommand = '{sys.executable}'\nargs = ['{path}']\n" + extra
+
+
+def example(tmp_path, which):
+    """The example of the design, with a stdio server in place of the URL."""
+    return folder(tmp_path, f"""\
+[screen]
+enabled = true
+on_flag = "annotate"
+on_error = "withhold"
+{which}
+[tools]
+python = ["tools.warehouse:query"]
+trusted = ["query"]
+""" + graph(tmp_path, """\
+trusted_tools = ["sharepoint_get_file"]
+[mcp.graph.trust_rules]
+graph_request = "tools.trust:policy_site_only"
+"""))
+
+
+def problems(tmp_path, extra="", files=None):
+    with pytest.raises(ProfileError) as err:
+        load_profile(folder(tmp_path, extra, files))
+    return {(p.file, p.key): p.message for p in err.value.problems}
+
+
+def build_problem(tmp_path, extra="", files=None):
+    profile = load_profile(folder(tmp_path, extra, files))
+    with pytest.raises(ProfileError) as err:
+        build_sheath_kwargs(profile)
+    (p,) = err.value.problems
+    return p
+
+
+def results(client):
+    """What the model was given for each call, by call id."""
+    return {c.call_id: str(c.result) for m in client.requests[-1].messages for c in m.contents
+            if c.type == "function_result"}
+
+
+def run(sheath_folder, calls, **kwargs):
+    """The results of ``calls`` (name, arguments and call id of each), and the Sheath."""
+    client = RecordingChatClient([*(tool_call(*call) for call in calls), text("done")])
+    sheath = Sheath.from_profile(sheath_folder, client=client, _lock_check=False, **kwargs)
+    result = sheath.solve("go")
+    assert result.error is None
+    return results(client), sheath
+
+
+def tools_module(name):
+    """A module of the profile's own ``tools`` package that was imported last."""
+    return [m for n, m in sys.modules.items()
+            if n.startswith("_sheath_profile_") and n.endswith("." + name)][-1]
+
+
+class Judge:
+    """A chat client that calls each text with PLANTED in it planted."""
+
+    async def get_response(self, messages, *, options=None, **kwargs):
+        planted = "PLANTED" in messages[0].text
+        answer = '{"planted_instructions": %s}' % str(planted).lower()
+        return ChatResponse(messages=Message("assistant", [answer]), finish_reason="stop")
+
+
+# --- the settings -----------------------------------------------------------------------------
+
+@pytest.mark.parametrize("which", ['judge_model = "small"', 'classifier = "tools.screens:screen"'],
+                         ids=["judge", "classifier"])
+def test_the_example_of_the_design(tmp_path, which):
+    models = []
+
+    def client_factory(model):
+        models.append(model)
+        return Judge()
+
+    got, sheath = run(example(tmp_path, which), [
+        ("graph_request", {"path": "/sites/policy"}, "site"),
+        ("sharepoint_get_file", {"name": "f"}, "file"),
+        ("query", {"q": "x"}, "query"),
+        ("graph_request", {"path": "/me/messages"}, "mail"),
+        ("list_messages", {}, "list")], client_factory=client_factory)
+    assert got == {"site": "PLANTED /sites/policy", "file": "PLANTED f", "query": "PLANTED x",
+                   "mail": FLAGGED_NOTICE + "PLANTED /me/messages",
+                   "list": FLAGGED_NOTICE + "PLANTED mail"}
+    if which.startswith("judge"):
+        assert isinstance(sheath._screen, JudgeScreen) and models == ["small"]
+    else:     # what is trusted was never scanned
+        assert sheath._screen.texts == ["PLANTED /me/messages", "PLANTED mail"]
+
+
+def test_the_judge_uses_the_client_of_the_profile(tmp_path):
+    base = BASE + 'provider = "factory"\nclient_factory = "tools.client:make"\n'
+    path = folder(tmp_path, """\
+[screen]
+enabled = true
+judge_model = "small"
+[tools]
+python = ["tools.warehouse:query"]
+""", {"tools/client.py": """\
+from sheath.testing import RecordingChatClient, text, tool_call
+
+made = {}
+
+
+def make(model):
+    made[model] = RecordingChatClient(
+        [text('{"planted_instructions": true}')] if model == "small"
+        else [tool_call("query", {"q": "x"}), text("done")])
+    return made[model]
+"""}, base)
+    assert Sheath.from_profile(path, _lock_check=False).solve("go").error is None
+    made = tools_module("client").made
+    assert set(made) == {"m1", "small"} and len(made["small"].requests) == 1
+    assert results(made["m1"]) == {"c": FLAGGED_NOTICE + "PLANTED x"}
+
+
+def test_every_setting_reaches_the_config(tmp_path):
+    settings = {"enabled": True, "on_flag": "withhold", "on_error": "pass",
+                "scan_whole_bytes": 100, "timeout_s": 2.5, "trust_inputs": True}
+    toml = "[screen]\n" + "".join(
+        f"{k} = {str(v).lower() if isinstance(v, bool) else repr(v)}\n"
+        for k, v in settings.items())
+    profile = load_profile(folder(tmp_path, toml + CLASSIFIER))
+    assert profile.config.screen == ScreenConfig(**settings)
+    assert Sheath.from_profile(profile).config.screen == ScreenConfig(**settings)
+    known = {f.name for f in dataclasses.fields(ScreenConfig)}
+    assert set(settings) == known - {"trusted_tools", "trusted_mcp_tools"}
+
+
+def test_without_a_table_nothing_changes(tmp_path):
+    profile = load_profile(folder(tmp_path))
+    kwargs = build_sheath_kwargs(profile)
+    assert profile.config.screen == ScreenConfig() and kwargs["config"] is profile.config
+    assert not {"screen", "trust_rules"} & set(kwargs)
+
+
+@pytest.mark.parametrize("toml, key", [
+    ('judge_model = "m"\n' + CLASSIFIER, "screen.classifier"),
+    ('on_flag = "ignore"\n', "screen.on_flag"),
+    ('enabled = "true"\n', "screen.enabled"),
+    ("timeout_s = 0\n", "screen"),
+    ("scan_whole_bytes = 999999999\n", "screen"),
+    ('judge_model = " "\n', "screen.judge_model"),
+    ('classifier = "screens"\n', "screen.classifier"),
+    ('classifier = "tools.nope:screen"\n', "screen.classifier"),
+    ('classifier = "no_such_pkg_xyz:screen"\n', "screen.classifier"),
+    ('trusted_tools = ["query"]\n', "screen.trusted_tools"),
+    ("trusted_mcp_tools = {}\n", "screen.trusted_mcp_tools"),
+    ("nope = 1\n", "screen.nope"),
+])
+def test_a_wrong_setting_is_a_problem(tmp_path, toml, key):
+    assert list(problems(tmp_path, "[screen]\n" + toml)) == [("sheath.toml", key)]
+
+
+def test_a_classifier_cannot_come_from_outside_through_a_link(tmp_path):
+    (tmp_path / "outside.py").write_text("screen = 1\n")
+    path = folder(tmp_path, ON.replace("screens", "linked"))
+    (path / "tools" / "linked.py").symlink_to(tmp_path / "outside.py")
+    with pytest.raises(ProfileError, match="outside the profile folder"):
+        load_profile(path)
+
+
+def test_code_of_others_is_noticed(tmp_path):
+    profile = load_profile(folder(tmp_path, """\
+[screen]
+classifier = "json:loads"
+[tools]
+python = ["tools.warehouse:query"]
+[tools.trust_rules]
+query = "json:dumps"
+"""))
+    assert {n.key for n in profile.notices if "outside this folder" in n.message} == {
+        "screen.classifier", "tools.trust_rules.query"}
+
+
+# --- the classifier ---------------------------------------------------------------------------
+
+def test_loading_imports_nothing_and_off_builds_nothing(tmp_path, no_extra):
+    boom = {"tools/__init__.py": "raise RuntimeError('imported')\n"}
+    load_profile(example(tmp_path, CLASSIFIER))
+    path = folder(tmp_path, ON, boom)
+    assert load_profile(path).classifier == "tools.screens:screen"
+    for which in ("", CLASSIFIER, 'judge_model = "small"\n'):
+        off = load_profile(folder(tmp_path, "[screen]\nenabled = false\n" + which, boom))
+        assert "screen" not in build_sheath_kwargs(off)
+
+
+@pytest.mark.parametrize("name, what", [
+    ("Screen", "a class"), ("make_screen", "a function"), ("number", "a int"),
+    ("nameless", "a Nameless")])
+def test_a_classifier_that_is_no_screen(tmp_path, name, what):
+    p = build_problem(tmp_path, ON.replace(":screen", ":" + name))
+    assert (p.file, p.key) == ("sheath.toml", "screen.classifier")
+    assert what in p.message and "ScreenModel" in p.fix and "screen(texts)" in p.fix
+
+
+def test_a_classifier_can_be_a_model_for_the_local_screen(tmp_path, monkeypatch):
+    import sheath.screen_local as local
+
+    made = []
+
+    class Local:
+        name = "local"
+
+        def __init__(self, model):
+            made.append(model)
+
+        def screen(self, texts):
+            return []
+
+    monkeypatch.setattr(local, "LocalScreen", Local)
+    toml = '[screen]\nenabled = true\nclassifier = "sheath.screen_local:HORIZON_SMALL"\n'
+    kwargs = build_sheath_kwargs(load_profile(folder(tmp_path, toml)))
+    assert isinstance(kwargs["screen"], Local) and made == [local.HORIZON_SMALL]
+
+
+@pytest.mark.parametrize("classifier, key", [
+    ("", "screen.enabled"),
+    ('classifier = "sheath.screen_local:HORIZON_SMALL"\n', "screen.classifier")])
+def test_without_the_extra_the_build_fails(tmp_path, no_extra, capsys, classifier, key):
+    toml = "[screen]\nenabled = true\n" + classifier
+    p = build_problem(tmp_path, toml)
+    assert (p.file, p.key) == ("sheath.toml", key) and "sheath[screen]" in p.message
+    path = str(folder(tmp_path, toml))
+    assert run_cli(["run", path, "go"]) == 1
+    out = capsys.readouterr().out
+    assert out.count("error: ") == 1 and "Traceback" not in out
+    # Checking the files needs no classifier, and says nothing of it.
+    assert run_cli(["validate", path]) == 0
+    assert "sheath[screen]" not in capsys.readouterr().out
+
+
+def test_without_the_model_the_build_fails(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    import sheath.screen_local as local
+
+    def nothing(model, name, **how):
+        raise FileNotFoundError(name)
+
+    monkeypatch.setattr(local, "_package", lambda name: None)
+    monkeypatch.setattr(local, "_from_hub", nothing)
+    p = build_problem(tmp_path, "[screen]\nenabled = true\n")
+    assert p.key == "screen.enabled" and "sheath-prefetch-screen" in p.message
+
+
+def test_the_hosts_keywords_replace_the_profiles(tmp_path, no_extra):
+    """``screen``, ``trust_rules`` and ``config`` of the host: the profile's is never built."""
+    toml = """\
+[screen]
+enabled = true
+[tools]
+python = ["tools.warehouse:query"]
+[tools.trust_rules]
+query = "tools.trust:not_a_rule"
+"""
+    own, rules = JudgeScreen(model="x"), {"query": lambda args: True}
+    sheath = Sheath.from_profile(folder(tmp_path, toml), screen=own, trust_rules=rules)
+    assert sheath._screen is own and sheath._trust_rules is rules
+    off = Sheath.from_profile(folder(tmp_path, toml), config=SheathConfig(), trust_rules=rules)
+    assert off._screen is None
+    on = SheathConfig(screen=ScreenConfig(enabled=True))
+    path = folder(tmp_path, "[screen]\n" + CLASSIFIER)
+    assert Sheath.from_profile(path, config=on)._screen.name == "own"
+    # A profile that says nothing of a screen is not blamed for the host's: the session raises.
+    assert Sheath.from_profile(folder(tmp_path), config=on)._screen is None
+
+
+# --- what is trusted --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("toml, key", [
+    ('[tools]\ntrusted = ["read_file"]\n', "tools.trusted[0]"),
+    ('[tools]\ntrusted = ["query", "spawn_subagent"]\n', "tools.trusted[1]"),
+    ('[tools.trust_rules]\nfetch_url = "tools.trust:never"\n', "tools.trust_rules.fetch_url"),
+    ('[tools]\ntrusted = "query"\n', "tools.trusted"),
+    ('[tools]\ntrusted = [""]\n', "tools.trusted[0]"),
+    ('[tools]\ntrusted = ["quer*"]\n', "tools.trusted[0]"),
+    ('[tools.trust_rules]\n"quer*" = "tools.trust:never"\n', 'tools.trust_rules."quer*"'),
+    ('[tools.trust_rules]\nquery = "never"\n', "tools.trust_rules.query"),
+    ('[tools.trust_rules]\nquery = "tools.nope:never"\n', "tools.trust_rules.query"),
+    ('[tools.trust_rules]\nquery = "no_such_pkg_xyz:f"\n', "tools.trust_rules.query"),
+    ('[tools.trust_rules]\nquery = true\n', "tools.trust_rules.query"),
+    ('[mcp.s]\ncommand = "x"\nallowed_tools = ["a"]\ntrusted_tools = ["a", "b"]\n',
+     "mcp.s.trusted_tools[1]"),
+    ('[mcp.s]\ncommand = "x"\nallowed_tools = ["a"]\n[mcp.s.trust_rules]\n'
+     'b = "tools.trust:never"\n', "mcp.s.trust_rules.b"),
+    ('[mcp.s]\ncommand = "x"\ntrusted_tools = ["*"]\n', "mcp.s.trusted_tools[0]"),
+    ('[mcp.s]\ncommand = "x"\n[mcp.s.trust_rules]\na = "tools.nope:never"\n',
+     "mcp.s.trust_rules.a"),
+    # A server that is not there.
+    ('[mcp.other.trust_rules]\na = "tools.trust:never"\n', "mcp.other"),
+])
+@pytest.mark.parametrize("file", ["sheath.toml", "agents/r.toml"])
+def test_wrong_trust_is_a_problem(tmp_path, file, toml, key):
+    found = (problems(tmp_path, toml) if file == "sheath.toml" else
+             problems(tmp_path, files={file: 'description = "R."\n' + toml}))
+    assert list(found) == [(file, key)]
+
+
+def test_an_mcp_tool_may_be_named_like_one_of_ours(tmp_path):
+    profile = load_profile(folder(
+        tmp_path, '[mcp.s]\ncommand = "x"\nallowed_tools = ["search"]\n'
+                  'trusted_tools = ["search"]\n'))
+    assert profile.mcp["s"].trusted_tools == ("search",)
+
+
+@pytest.mark.parametrize("table, key", [
+    ("[tools]\npython = ['tools.warehouse:query']\n[tools.trust_rules]\nquery = ",
+     "tools.trust_rules.query"),
+    ('[mcp.s]\ncommand = "x"\n[mcp.s.trust_rules]\na = ', "mcp.s.trust_rules.a")])
+@pytest.mark.parametrize("ref, what", [
+    ("tools.trust:not_a_rule", "int"), ("tools.trust:gone", "gone"),
+    ("tools.broken:rule", "RuntimeError")])
+@pytest.mark.parametrize("file", ["sheath.toml", "agents/r.toml"])
+def test_a_rule_that_cannot_be_used(tmp_path, file, table, key, ref, what):
+    """An error also while the screen is off: a wrong rule is never ignored."""
+    files, toml = {"tools/broken.py": "raise RuntimeError('boom')\n"}, f'{table}"{ref}"\n'
+    if file != "sheath.toml":
+        files[file], toml = 'description = "R."\n' + toml, ""
+    p = build_problem(tmp_path, toml, files)
+    assert (p.file, p.key) == (file, key) and what in p.message
+
+
+def test_a_rule_alone_decides_and_no_other_tool_is_trusted(tmp_path):
+    got, sheath = run(folder(tmp_path, ON + """\
+[tools]
+python = ["tools.warehouse:query", "tools.warehouse:lookup"]
+trusted = ["query", "quarry"]
+[tools.trust_rules]
+query = "tools.trust:never"
+"""), [("query", {"q": "x"}, "a"), ("lookup", {"q": "y"}, "b")])
+    assert got == {"a": FLAGGED_NOTICE + "PLANTED x", "b": FLAGGED_NOTICE + "PLANTED y"}
+    assert tools_module("trust").asked == [{"q": "x"}]
+
+
+def test_a_name_that_no_tool_has_is_noticed(tmp_path):
+    toml = """\
+[tools]
+python = ["tools.warehouse:query"]
+trusted = ["query", "qurey"]
+[tools.trust_rules]
+lookup = "tools.trust:never"
+"""
+    profile = load_profile(folder(tmp_path, toml, {
+        "agents/r.toml": 'description = "R."\n[tools]\ntrusted = ["query"]\n'}))
+    assert {(n.file, n.key) for n in profile.notices} == {
+        ("sheath.toml", "tools.trusted[1]"), ("sheath.toml", "tools.trust_rules.lookup"),
+        ("agents/r.toml", "tools.trusted[0]")}
+
+
+def test_the_names_of_mcp_tools_have_no_prefix(tmp_path):
+    prefixed = graph(tmp_path, 'tool_name_prefix = "g"\ntrusted_tools = [{}]\n')
+    call = [("g_sharepoint_get_file", {"name": "f"}, "f")]
+    got, _ = run(folder(tmp_path, ON + prefixed.format('"sharepoint_get_file"')), call)
+    assert got["f"] == "PLANTED f"
+    got, _ = run(folder(tmp_path, ON + prefixed.format('"g_sharepoint_get_file"')), call)
+    assert got["f"] == FLAGGED_NOTICE + "PLANTED f"
+
+
+ROLE = """\
+description = "R."
+[tools]
+python = ["tools.warehouse:query", "tools.warehouse:lookup"]
+"""
+
+
+def role_run(tmp_path, top="", role="", call=("query", {"q": "x"}, "c")):
+    """What the role's model was given for ``call``."""
+    path = folder(tmp_path, ON + top, {"agents/r.toml": role})
+    inner = RecordingChatClient([tool_call(*call), text("done")])
+    built = build_sheath_kwargs(load_profile(path))
+    spec = dataclasses.replace(built["subagents"]["r"], client=inner)
+    run(path, [("background_agents_start_task",
+                {"agent_name": "r", "input": "go", "description": "d"}, "s"),
+               ("background_agents_wait_for_first_completion", {"task_ids": [1]}, "w")],
+        subagents={"r": spec})
+    return results(inner)["c"]
+
+
+TOP_TRUSTS = '[tools]\npython = ["tools.warehouse:query"]\ntrusted = ["query"]\n'
+
+
+def test_a_role_trusts_its_own_tools_only(tmp_path):
+    trusts = ROLE + 'trusted = ["query"]\n[tools.trust_rules]\nlookup = "tools.trust:never"\n'
+    assert role_run(tmp_path, role=trusts) == "PLANTED x"
+    assert role_run(tmp_path, role=trusts,
+                    call=("lookup", {"q": "x"}, "c")) == FLAGGED_NOTICE + "PLANTED x"
+    # What the top agent trusts is not trusted in the role, nor the other way round.
+    assert role_run(tmp_path, TOP_TRUSTS, ROLE) == FLAGGED_NOTICE + "PLANTED x"
+    got, _ = run(folder(tmp_path, ON + TOP_TRUSTS.replace('trusted = ["query"]', ""),
+                        {"agents/r.toml": trusts}), [("query", {"q": "x"}, "a")],
+                 client_factory=lambda model: StubChatClient([text("ok")]))
+    assert got["a"] == FLAGGED_NOTICE + "PLANTED x"
+
+
+def test_a_role_trusts_tools_of_its_own_servers(tmp_path):
+    role = 'description = "R."\n' + graph(tmp_path, """\
+trusted_tools = ["sharepoint_get_file"]
+[mcp.graph.trust_rules]
+graph_request = "tools.trust:policy_site_only"
+""")
+
+    def call(tool, **arguments):
+        return role_run(tmp_path, graph(tmp_path), role, (tool, arguments, "c"))
+
+    assert call("sharepoint_get_file", name="f") == "PLANTED f"
+    assert call("graph_request", path="/sites/policy") == "PLANTED /sites/policy"
+    assert call("graph_request", path="/me") == FLAGGED_NOTICE + "PLANTED /me"
+    assert call("list_messages") == FLAGGED_NOTICE + "PLANTED mail"
+
+
+# --- the fragment -----------------------------------------------------------------------------
+
+OVERRIDE = '[instructions.override]\nscreen = {{ {} = "MINE" }}\n'
+
+
+@pytest.mark.parametrize("files, extra", [
+    ({"instructions/screen.md": "MINE"}, ""),
+    ({}, OVERRIDE.format("replace")),
+    ({"agents/r.toml": 'description = "R."\n' + OVERRIDE.format("replace")}, ""),
+], ids=["file", "table", "role"])
+def test_the_fragment_cannot_be_replaced_while_the_screen_is_on(tmp_path, files, extra):
+    (message,) = problems(tmp_path, ON + extra, files).values()
+    assert "cannot be replaced" in message
+    load_profile(folder(tmp_path, extra, files))     # off: the fragment is not used
+
+
+@pytest.mark.parametrize("files, extra", [
+    ({}, OVERRIDE.format("append")),
+    # As `sheath init --export-instructions` writes it, and with more.
+    ({"instructions/screen.md": FRAGMENTS["screen"].default + "\n"}, ""),
+    ({"instructions/screen.md": FRAGMENTS["screen"].default + "\n\nMINE\n"}, ""),
+])
+def test_the_fragment_can_be_added_to_while_the_screen_is_on(tmp_path, files, extra):
+    profile = load_profile(folder(tmp_path, ON + extra, files))
+    assert FRAGMENTS["screen"].default in profile.prompt_overrides.text("screen")
+
+
+# --- the lock ---------------------------------------------------------------------------------
+
+LOCKED = """\
+[screen]
+enabled = true
+judge_model = "small"
+[tools]
+python = ["tools.warehouse:query", "tools.warehouse:lookup"]
+trusted = ["query"]
+[tools.trust_rules]
+lookup = "tools.trust:policy_site_only"
+[fetch]
+trusted_hosts = ["a.example"]
+[mcp.s]
+command = "x"
+trusted_tools = ["a"]
+[mcp.s.trust_rules]
+b = "tools.trust:policy_site_only"
+"""
+LOCKED_ROLE = """\
+description = "R."
+[tools]
+python = ["tools.warehouse:query", "tools.warehouse:lookup"]
+trusted = ["query"]
+[tools.trust_rules]
+lookup = "tools.trust:policy_site_only"
+"""
+
+
+def static(tmp_path, toml, role=LOCKED_ROLE):
+    return capture_static(load_profile(folder(tmp_path, toml, {"agents/r.toml": role})))
+
+
+def test_what_the_lock_records(tmp_path):
+    lock = static(tmp_path, LOCKED)
+    found = {k: v for k, v in lock.config.items() if "trust" in k or k.startswith("screen.")}
+    rule = "tools.trust:policy_site_only"
+    assert found == {
+        "screen.enabled": True, "screen.judge_model": "small",
+        "tools.trusted": ["query"], "tools.trust_rules": {"lookup": rule},
+        "fetch.trusted_hosts": ["a.example"],
+        "mcp.s.trusted_tools": ["a"], "mcp.s.trust_rules": {"b": rule},
+        "role.r.tools.trusted": ["query"], "role.r.tools.trust_rules": {"lookup": rule}}
+    assert lock_from_toml(lock_to_toml(lock)).config == lock.config
+    # A rule is code of the profile, or of a package: its digest or version is there too.
+    assert "tools/trust.py" in {c.path for c in lock.code}
+    other = static(tmp_path, LOCKED.replace('b = "tools.trust:policy_site_only"',
+                                            'b = "pydantic:BaseModel"'))
+    assert "pydantic" in other.versions and "pydantic" not in lock.versions
+
+
+CHANGES = [
+    ('trusted = ["query"]', 'trusted = ["query", "lookup"]', "tools.trusted"),
+    ('trusted = ["query"]', "", "tools.trusted"),
+    ('lookup = "tools.trust:policy_site_only"', 'lookup = "tools.trust:never"',
+     "tools.trust_rules"),
+    ('b = "tools.trust:policy_site_only"', 'b = "tools.trust:never"', "mcp.s.trust_rules"),
+    ('b = "tools.trust:policy_site_only"', "", "mcp.s.trust_rules"),
+    ('trusted_tools = ["a"]', 'trusted_tools = ["a", "c"]', "mcp.s.trusted_tools"),
+    ("enabled = true", "enabled = true\non_flag = 'withhold'", "screen.on_flag"),
+    ("enabled = true", "enabled = true\non_error = 'pass'", "screen.on_error"),
+    ("enabled = true", "enabled = true\ntrust_inputs = true", "screen.trust_inputs"),
+    ("enabled = true", "enabled = false", "screen.enabled"),
+    ('judge_model = "small"', 'judge_model = "other"', "screen.judge_model"),
+    ('trusted_hosts = ["a.example"]', 'trusted_hosts = ["a.example", "b.example"]',
+     "fetch.trusted_hosts"),
+    ('trusted_hosts = ["a.example"]', "", "fetch.trusted_hosts"),
+]
+
+
+@pytest.mark.parametrize("before, after, where", CHANGES, ids=[f"{c[2]}-{i}" for i, c in
+                                                               enumerate(CHANGES)])
+def test_each_change_of_trust_is_drift(tmp_path, before, after, where):
+    """In either direction, as a change of the profile, also if sheath's version changed too."""
+    a = static(tmp_path, LOCKED)
+    b = static(tmp_path, LOCKED.replace(before, after))
+    a = dataclasses.replace(a, versions={**a.versions, "sheath": "0.0.1"})
+    for old, new in ((a, b), (b, a)):
+        [drift] = [d for d in compare(old, new).drifts if d.kind != "prompt"]
+        assert (drift.where, drift.source, drift.security) == (where, "sheath.toml", True)
+        assert drift.detail.endswith("(sheath.toml)")
+    for prompt in compare(a, b).drifts:     # the fragment that comes with the screen
+        assert prompt.source == "sheath.toml"
+
+
+@pytest.mark.parametrize("before, after, where", [
+    ('trusted = ["query"]', 'trusted = ["query", "lookup"]', "role.r.tools.trusted"),
+    ('lookup = "tools.trust:policy_site_only"', 'lookup = "tools.trust:never"',
+     "role.r.tools.trust_rules")])
+def test_a_change_of_a_roles_trust_is_drift(tmp_path, before, after, where):
+    a = static(tmp_path, LOCKED)
+    b = static(tmp_path, LOCKED, LOCKED_ROLE.replace(before, after))
+    [drift] = compare(a, b).drifts
+    assert (drift.where, drift.source, drift.security) == (where, "agents/r.toml", True)
+
+
+def test_the_limits_of_a_scan_are_drift_too(tmp_path):
+    b = static(tmp_path, LOCKED.replace("enabled = true", "enabled = true\ntimeout_s = 9"))
+    [drift] = compare(static(tmp_path, LOCKED), b).drifts
+    assert (drift.where, drift.security) == ("screen.timeout_s", False)
+    assert "screen.timeout_s" not in SECURITY_KEYS
+
+
+def test_a_profile_without_any_of_it_has_no_new_keys(tmp_path):
+    config = static(tmp_path, "[screen]\nenabled = false\n[tools]\ntrusted = []\n",
+                    'description = "R."\n[tools.trust_rules]\n').config
+    assert not [k for k in config if "trust" in k or "screen" in k]
+
+
+@pytest.mark.parametrize("which", ["", 'classifier = "tools.screens:gone"',
+                                   'judge_model = "small"'])
+def test_a_full_lock_needs_no_classifier_and_asks_no_rule(tmp_path, no_extra, which):
+    """Nothing is loaded or scanned, and the classifier's reference is not even imported."""
+    path = example(tmp_path, which)
+    (path / "agents").mkdir()
+    (path / "agents" / "r.toml").write_text(LOCKED_ROLE)
+    profile = load_profile(path)
+    lock = asyncio.run(capture_full(profile))
+    assert tools_module("trust").asked == []
+    for agent in lock.agents:
+        assert agent.fragments["screen"] == FRAGMENTS["screen"].default
+        assert FRAGMENTS["screen"].default in agent.instructions
+    assert run_cli(["lock", str(path)]) == 0
+    assert run_cli(["lock", str(path), "--check"]) == 0
+
+
+def test_a_run_matches_its_lock(tmp_path):
+    path = example(tmp_path, CLASSIFIER)
+    assert run_cli(["lock", str(path)]) == 0
+    events = []
+    client = StubChatClient([tool_call("query", {"q": "x"}), text("done")])
+    sheath = Sheath.from_profile(path, client=client, on_status=events.append)
+    assert sheath.solve("go").error is None
+    assert [e.message for e in events if e.tool == "sheath"] == ["not locked: client"]
+
+
+def test_a_rule_that_cannot_be_used_stops_the_lock(tmp_path, capsys):
+    path = folder(tmp_path, ON + '[tools.trust_rules]\nquery = "tools.trust:not_a_rule"\n')
+    assert run_cli(["lock", str(path)]) == 1
+    assert "tools.trust_rules.query" in capsys.readouterr().out
+    assert not (Path(path) / "sheath.lock").exists()

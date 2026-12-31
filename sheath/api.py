@@ -219,7 +219,7 @@ class Sheath:
                      _lock_folder: str | None = None, _lock_warn: bool = True,
                      _observe: Callable[[str], list] | None = None, **kwargs: Any) -> Sheath:
         """Build a Sheath from a profile folder (loaded with ``load_profile``) or a loaded
-        ``Profile``. This imports the tool and client-factory references the profile names.
+        ``Profile``. This imports the references to code that the profile names.
 
         ``root_dir`` sets ``config.root_dir``. Any ``Sheath(...)`` keyword in ``kwargs``
         replaces the profile's value (the profile's is then never built), except
@@ -269,7 +269,8 @@ class Sheath:
         if not isinstance(profile, Profile):
             folder = folder or os.fspath(profile)
             profile = load_profile(profile)
-        built = _build(profile, skip=frozenset(kwargs) - {"agent_kwargs"})
+        built = _build(profile, skip=frozenset(kwargs) - {"agent_kwargs"},
+                       config=kwargs.get("config"))
         check = None
         if _lock_check:
             from .lock_runtime import LockCheck

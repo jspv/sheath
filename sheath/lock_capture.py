@@ -32,7 +32,7 @@ import shutil
 import sys
 import tempfile
 import tomllib
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,7 +41,7 @@ from urllib.parse import unquote, urlsplit
 
 from .behaviors import Behaviors
 from .bundles import subagent_instructions
-from .config import SheathConfig
+from .config import ScreenConfig, SheathConfig
 from .handles import HandleStore
 from .lock import AgentLock, CodeLock, Lock, LockError, McpLock, ToolLock, lock_to_toml
 from .paths import PathEscapesRootError, safe_path
@@ -49,6 +49,7 @@ from .profile_tools import (EnvRef, McpSpec, _looks_like_credential, _param_is_c
                             _redact_url, _redacted_args)
 from .profiles import Profile
 from .prompts import PromptOverrides, render
+from .screen import ScreenState
 from .session import Session
 
 __all__ = [
@@ -177,6 +178,11 @@ def capture_versions(profile: Profile) -> dict[str, str]:
     if profile.mcp or any(r.mcp for r in roles):
         out["mcp"] = _version("mcp")
     refs = [*profile.tools, *(ref for r in roles for ref in r.tools)]
+    for agent in (profile, *roles):
+        refs += agent.trust_rules.values()
+        refs += (ref for s in agent.mcp.values() for ref in s.trust_rules.values())
+    if profile.classifier is not None:
+        refs.append(profile.classifier)
     if profile.model.provider == "factory" and profile.model.client_factory:
         refs.append(profile.model.client_factory)
     owners: Mapping[str, list[str]] | None = None
@@ -226,6 +232,9 @@ def capture_config(profile: Profile) -> dict[str, Any]:
         del out["fetch.trusted_hosts"]
     out.update(_flat("search", cfg.search, exclude=("api_key",)))
     out.update(_flat("documents", cfg.documents))
+    screen = profile.screen_config()
+    out.update(_screen_config(profile, screen))
+    out.update(_trust_config("tools", "trusted", screen.trusted_tools, profile.trust_rules))
     out["agent.bundles"] = _value(profile.bundles)
     out["agent.transcript"] = cfg.transcript
     out.update(_flat("behaviors", profile.behaviors))
@@ -239,11 +248,12 @@ def capture_config(profile: Profile) -> dict[str, Any]:
         out[f"model.{key}"] = _value(value)
     out["model.api_key"] = "none" if model.api_key is None else f"env:{model.api_key.name}"
     for server in profile.mcp.values():
-        out.update(_mcp_config("mcp", server))
+        out.update(_mcp_config("mcp", server, screen.trusted_mcp_tools.get(server.name, ())))
     for name, role in profile.subagents.items():
         p = f"role.{name}"
         for server in role.mcp.values():
-            out.update(_mcp_config(f"{p}.mcp", server))
+            out.update(_mcp_config(f"{p}.mcp", server, server.trusted_tools))
+        out.update(_trust_config(f"{p}.tools", "trusted", role.trusted, role.trust_rules))
         out[f"{p}.description"] = role.description
         out[f"{p}.bundles"] = _value(role.bundles or profile.bundles)
         out[f"{p}.model"] = role.model or model.name
@@ -258,7 +268,24 @@ def capture_config(profile: Profile) -> dict[str, Any]:
     return out
 
 
-def _mcp_config(prefix: str, server: McpSpec) -> dict[str, Any]:
+def _screen_config(profile: Profile, screen: ScreenConfig) -> dict[str, Any]:
+    """The content screen's settings that differ from the default. Only those, so that the lock of
+    a profile that uses none does not change."""
+    default = _flat("screen", ScreenConfig())
+    out = {**_flat("screen", screen), "screen.judge_model": _value(profile.judge_model),
+           "screen.classifier": _value(profile.classifier)}
+    return {k: v for k, v in out.items() if v != default.get(k, "none")
+            and k not in ("screen.trusted_tools", "screen.trusted_mcp_tools")}
+
+
+def _trust_config(prefix: str, name: str, trusted: tuple[str, ...],
+                  rules: Mapping[str, str]) -> dict[str, Any]:
+    """The tools an agent trusts of one source, and its rules by reference; only what is set."""
+    out = {name: _value(trusted), "trust_rules": {tool: rules[tool] for tool in sorted(rules)}}
+    return {f"{prefix}.{k}": v for k, v in out.items() if v}
+
+
+def _mcp_config(prefix: str, server: McpSpec, trusted: tuple[str, ...]) -> dict[str, Any]:
     """An MCP server's declaration: how it is started or reached. The values of ``env`` and
     ``headers`` are never recorded (only their names), nor the user info or a credential
     query value of ``url``, nor an ``args`` item the loader flags as a credential."""
@@ -272,6 +299,7 @@ def _mcp_config(prefix: str, server: McpSpec) -> dict[str, Any]:
         f"{p}.headers": sorted(server.headers),
         f"{p}.allowed_tools": _value(server.allowed_tools),
         f"{p}.tool_name_prefix": _value(server.tool_name_prefix),
+        **_trust_config(p, "trusted_tools", trusted, server.trust_rules),
     }
 
 
@@ -453,10 +481,23 @@ class _NoSandbox:
     """The capture's workspace runs no code; a tool never gets this far."""
 
 
+class _NoScreen:
+    """The capture's content screen. It loads nothing, and calls no text checked."""
+
+    name = "none"
+
+    def screen(self, texts: Sequence[str]) -> list[None]:
+        return [None] * len(texts)
+
+
 def _no_sandbox_session(root: Path, config: SheathConfig) -> Session:
-    """A ``Session`` over ``root`` with no sandbox: no code can run in it."""
-    return Session(root=root, store=HandleStore(root), sandbox=_NoSandbox(),  # type: ignore[arg-type]
-                   config=config)
+    """A ``Session`` over ``root`` with no sandbox: no code can run in it. If the content screen
+    is on, agents are built as in a run, but there is nothing to scan with."""
+    session = Session(root=root, store=HandleStore(root),
+                      sandbox=_NoSandbox(), config=config)  # type: ignore[arg-type]
+    if config.screen.enabled:
+        session.screen_state = ScreenState(session, _NoScreen(), config.screen)
+    return session
 
 
 @contextmanager
@@ -707,14 +748,15 @@ async def _run(profile: Profile, root: Path, guards: _ConnectGuards) -> _Run:
         return own
 
     # The profile's own tools and roles, each tagged with the source the lock names it by;
-    # the profile's client and client factory are never built (recorders replace them).
-    built = _build(profile, skip=frozenset({"client", "client_factory"}))
+    # the profile's client, client factory and content screen are never built (recorders and
+    # _NoScreen replace them).
+    built = _build(profile, skip=frozenset({"client", "client_factory", "screen"}))
     tools, subagents = tag_profile_tools(profile, built, owner)
     top = recorder()
     # No run-time lock check: this capture is what that check compares with.
     sheath = Sheath.from_profile(profile, client=top, client_factory=lambda model: recorder(),
                                  root_dir=root, tools=tools, subagents=subagents or None,
-                                 _lock_check=False)
+                                 screen=_NoScreen(), _lock_check=False)
     session = _no_sandbox_session(root, sheath.config)
     try:
         conv = await Conversation.acreate(**sheath._oneshot_kwargs(), _session=session)

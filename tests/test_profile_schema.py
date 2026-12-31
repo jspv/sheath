@@ -53,6 +53,11 @@ VALID = [
     BASE + '[mcp.local]\ncommand = "srv"\nargs = ["a"]\nenv = { A = "x", B = { env = "B" } }\n',
     BASE + '[mcp.remote]\nurl = "https://h/mcp"\nheaders = { Authorization = { env = "T" } }\n'
            'allowed_tools = ["t"]\nrequest_timeout = 5\n',
+    BASE + '[screen]\nenabled = true\non_flag = "withhold"\non_error = "pass"\ntimeout_s = 2\n'
+           'scan_whole_bytes = 5\ntrust_inputs = true\njudge_model = "small"\n',
+    BASE + '[screen]\nclassifier = "json:loads"\n[tools]\ntrusted = ["q"]\n'
+           '[tools.trust_rules]\n"a.b" = "json:loads"\n[mcp.s]\ncommand = "x"\n'
+           'trusted_tools = ["t"]\n[mcp.s.trust_rules]\nu = "json:loads"\n',
     """
     format = 1
     [agent]
@@ -107,6 +112,13 @@ INVALID = [
     BASE + '[mcp.s]\ncommand = "x"\nenv = { A = { name = "X" } }\n',
     BASE + '[mcp.s]\nurl = "http://h"\nheaders = { A = { env = "X", extra = "y" } }\n',
     BASE + '[mcp.s]\ncommand = "x"\nallowed_tools = []\n',
+    BASE + '[screen]\non_flag = "ignore"\n',
+    BASE + '[screen]\njudge_model = " "\n',
+    BASE + '[screen]\ntrusted_tools = ["q"]\n',
+    BASE + '[tools]\ntrusted = ["q*"]\n',
+    BASE + '[tools.trust_rules]\n"q*" = "json:loads"\n',
+    BASE + '[tools.trust_rules]\nq = "nocolon"\n',
+    BASE + '[mcp.s]\ncommand = "x"\ntrusted_tools = "t"\n',
     BASE.replace('name = "m"', 'name = "m"\napi_key = { name = "X" }'),
     BASE.replace('name = "m"', 'name = "m"\napi_key = "literal"'),
     BASE.replace('name = "m"', 'name = "m"\nclient_factory = "nocolon"'),
@@ -279,13 +291,14 @@ def test_field_docs_name_real_config_fields():
 
     from sheath import profile_schema as module
     from sheath.behaviors import Behaviors
-    from sheath.config import DocumentConfig, FetchConfig, SandboxConfig, SearchConfig, SheathConfig
+    from sheath.config import (DocumentConfig, FetchConfig, SandboxConfig, ScreenConfig,
+                               SearchConfig, SheathConfig)
     from sheath.profiles import ModelSpec
     from sheath.subagents import SpawnPolicy
 
     classes = {c.__name__: c for c in (
-        Behaviors, DocumentConfig, FetchConfig, ModelSpec, SandboxConfig, SearchConfig,
-        SheathConfig, SpawnPolicy)}
+        Behaviors, DocumentConfig, FetchConfig, ModelSpec, SandboxConfig, ScreenConfig,
+        SearchConfig, SheathConfig, SpawnPolicy)}
     for key in module._FIELD_DOCS:
         cls, _, name = key.partition(".")
         assert cls in classes, key

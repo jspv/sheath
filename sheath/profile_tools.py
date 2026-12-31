@@ -21,6 +21,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
 
 from .paths import PathEscapesRootError, safe_path
 from .profile_tables import Choice, Key, MapOf, Problem, Table, _join
+from .trust import _OWN_LABELS
 
 
 @dataclass(frozen=True)
@@ -49,15 +50,33 @@ class McpSpec:
     tool_name_prefix: str | None = None
     request_timeout: int | None = None
     description: str | None = None
+    # Of the server's tools, by its own names for them: those trusted, and the references of rules.
+    trusted_tools: tuple[str, ...] = ()
+    trust_rules: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "env", _frozen_map(self.env))
-        object.__setattr__(self, "headers", _frozen_map(self.headers))
+        for name in ("env", "headers", "trust_rules"):
+            object.__setattr__(self, name, _frozen_map(getattr(self, name)))
 
 
 
 _REF_PATTERN = r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*"
 _REF_HINT = 'a "module:attr" reference, such as "mypkg.clients:make_client"'
+
+# Trust goes by exact names, so what looks like a pattern is refused: it would match nothing.
+_TOOL_NAME = r"[^*?\s]+"
+_TOOL_NAME_HINT = "the exact name of one tool (patterns are not supported)"
+
+
+def _trust_rules_key(tools: str) -> Key:
+    return Key(MapOf(
+        Key(str, pattern=_REF_PATTERN, pattern_hint=_REF_HINT,
+            doc="A function that takes a call's arguments as a dict; the result is trusted only "
+                "if it returns True."),
+        name_pattern=_TOOL_NAME, name_hint=_TOOL_NAME_HINT),
+        doc=f"Rules that decide for each call whether its result is trusted, by the name of "
+            f"{tools}; a tool with a rule is judged by it alone.")
+
 
 _SERVER_NAME = r"[A-Za-z][A-Za-z0-9_-]{0,63}"
 _SECRET_FIX = 'write it as a string, or as { env = "NAME" } to read it from the environment.'
@@ -82,11 +101,20 @@ MCP_SERVER = Table(doc="An MCP server: set command (stdio) or url (streamable HT
     "tool_name_prefix": Key(str, doc="Prefix for the names of the server's tools."),
     "request_timeout": Key(int, doc="Seconds to wait for a server response."),
     "description": Key(str, doc="What the server is for."),
+    "trusted_tools": Key(tuple[str, ...], pattern=_TOOL_NAME, pattern_hint=_TOOL_NAME_HINT,
+                         doc="Tools of the server whose results are trusted, so the content "
+                             "screen does not scan them; the server's own names, without "
+                             "tool_name_prefix."),
+    "trust_rules": _trust_rules_key("a tool of the server, without tool_name_prefix"),
 })
 TOOLS_TABLE = Table(doc="Python tools the agent gets.", keys={
     "python": Key(tuple[str, ...], pattern=_REF_PATTERN, pattern_hint=_REF_HINT,
                   doc='Tool functions, each "module:attr"; "tools.<x>:attr" is the profile\'s '
                       "own tools/ package."),
+    "trusted": Key(tuple[str, ...], pattern=_TOOL_NAME, pattern_hint=_TOOL_NAME_HINT,
+                   doc="Names of tools in python whose results are trusted, so the content "
+                       "screen does not scan them."),
+    "trust_rules": _trust_rules_key("a tool in python"),
 })
 TOOLS_KEY = Key(TOOLS_TABLE)
 MCP_KEY = Key(MapOf(Key(MCP_SERVER), name_pattern=_SERVER_NAME,
@@ -372,6 +400,35 @@ def _check_tool_ref(ref: str, root: Path) -> tuple[str, str] | None:
     return None
 
 
+def _check_code_ref(ref: str, root: Path, *, file: str, key: str,
+                    use: str = "") -> tuple[Problem | None, Problem | None]:
+    """The problem and the notice about a reference to code at ``key``. Runs no code."""
+    error = _check_tool_ref(ref, root)
+    if error is not None:
+        return Problem(file, key, f"{json.dumps(ref)} {error[0]}", error[1]), None
+    if _is_local_ref(ref):
+        return None, None
+    return None, Problem(
+        file, key, f"{json.dumps(ref)} is code outside this folder{use}; it runs on the host, "
+        "outside the sandbox.", "name only code you trust; keep the profile's own tools in tools/.")
+
+
+def _check_trust(table: Mapping[str, Any], trusted_key: str, *, root: Path, file: str, base: str
+                 ) -> tuple[list[tuple[str, str]], list[Problem], list[Problem]]:
+    """The names in the list ``trusted_key`` and in ``trust_rules`` of the table at ``base``, each
+    with its key, and the problems and notices about the rules' references."""
+    problems, notices = [], []
+    names = [(name, f"{_join(base, trusted_key)}[{i}]")
+             for i, name in enumerate(table.get(trusted_key, ()))]
+    for name, ref in table.get("trust_rules", {}).items():
+        key = _join(_join(base, "trust_rules"), name)
+        names.append((name, key))
+        problem, notice = _check_code_ref(ref, root, file=file, key=key)
+        problems += [problem] if problem else []
+        notices += [notice] if notice else []
+    return names, problems, notices
+
+
 def parse_tools_and_mcp(tools_table: Mapping[str, Any] | None,
                         mcp_table: Mapping[str, Any] | None, *, root: Path, file: str,
                         tools_key: str = "tools", mcp_key: str = "mcp",
@@ -393,16 +450,30 @@ def parse_tools_and_mcp(tools_table: Mapping[str, Any] | None,
     python_key = _join(tools_key, "python")
     for i, ref in enumerate((tools_table or {}).get("python", ())):
         key = f"{python_key}[{i}]"
-        error = _check_tool_ref(ref, root)
-        if error is None:
+        problem, notice = _check_code_ref(ref, root, file=file, key=key,
+                                          use=" that the model can call")
+        if problem is None:
             refs.append(ref)
-            if not _is_local_ref(ref):
-                notices.append(Problem(
-                    file, key, f"{json.dumps(ref)} is code outside this folder that the model "
-                    "can call; it runs on the host, outside the sandbox.",
-                    "name only code you trust; keep the profile's own tools in tools/."))
         else:
-            problems.append(Problem(file, key, f"{json.dumps(ref)} {error[0]}", error[1]))
+            problems.append(problem)
+        if notice is not None:
+            notices.append(notice)
+
+    names, found, noticed = _check_trust(tools_table or {}, "trusted", root=root, file=file,
+                                         base=tools_key)
+    problems += found
+    notices += noticed
+    listed = {ref.partition(":")[2] for ref in (tools_table or {}).get("python", ())}
+    for name, key in names:
+        if name in _OWN_LABELS:
+            problems.append(Problem(
+                file, key, f"{json.dumps(name)} is a tool of sheath's own, and its trust is "
+                "fixed.", f"remove it; name only tools that {python_key} adds."))
+        elif name not in listed:    # a tool can have another name than its reference
+            notices.append(Problem(
+                file, key, f"no reference in this file's {python_key} is named "
+                f"{json.dumps(name)}; this does nothing unless a tool of this agent has exactly "
+                "that name.", "correct the name, or remove it."))
 
     servers: dict[str, McpSpec] = {}
     dotenv: set[str] | None = None
@@ -446,9 +517,18 @@ def parse_tools_and_mcp(tools_table: Mapping[str, Any] | None,
             problems.append(Problem(file, _join(base, "request_timeout"),
                                     "must be a positive number of seconds.",
                                     "set it to a positive integer, e.g. 30."))
+        names, found, noticed = _check_trust(raw, "trusted_tools", root=root, file=file,
+                                             base=base)
+        problems += found
+        if raw.get("allowed_tools") is not None:
+            problems += [Problem(
+                file, key, f"{json.dumps(tool)} is not in this server's allowed_tools, so the "
+                "agent does not have it.", "write the server's own name of the tool in both, or "
+                "remove it here.") for tool, key in names if tool not in raw["allowed_tools"]]
         if len(problems) > before:
             continue
 
+        notices += noticed
         notices.append(Problem(
             file, base, ("runs its command as a program on the host, outside the sandbox, and "
                          if has_command else "")
@@ -493,5 +573,6 @@ def parse_tools_and_mcp(tools_table: Mapping[str, Any] | None,
             headers={k: EnvRef(v["env"]) if isinstance(v, dict) else v
                      for k, v in raw.get("headers", {}).items()},
             allowed_tools=raw.get("allowed_tools"), tool_name_prefix=raw.get("tool_name_prefix"),
-            request_timeout=raw.get("request_timeout"), description=raw.get("description"))
+            request_timeout=raw.get("request_timeout"), description=raw.get("description"),
+            trusted_tools=raw.get("trusted_tools", ()), trust_rules=raw.get("trust_rules", {}))
     return tuple(refs), servers, problems, notices

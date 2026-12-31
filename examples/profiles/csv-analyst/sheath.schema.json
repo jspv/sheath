@@ -421,6 +421,61 @@
       "additionalProperties": false,
       "description": "DocumentConfig fields."
     },
+    "screen": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Turn the content screen on."
+        },
+        "on_flag": {
+          "type": "string",
+          "enum": [
+            "annotate",
+            "withhold"
+          ],
+          "default": "annotate",
+          "description": "A flagged result: annotate (the model gets it with a notice) or withhold."
+        },
+        "on_error": {
+          "type": "string",
+          "enum": [
+            "withhold",
+            "pass"
+          ],
+          "default": "withhold",
+          "description": "A result that could not be checked: withhold, or pass (the model gets it with a notice)."
+        },
+        "scan_whole_bytes": {
+          "type": "integer",
+          "default": 32768,
+          "description": "Largest text, in bytes, scanned whole when it arrives; a larger one is scanned as the model reads it."
+        },
+        "timeout_s": {
+          "type": "number",
+          "default": 5.0,
+          "description": "Seconds for each 8 KiB of text scanned at once, or for each text if that gives more."
+        },
+        "trust_inputs": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether uploads and input folders are trusted unless the host says otherwise."
+        },
+        "judge_model": {
+          "type": "string",
+          "pattern": "^(?:.*\\S.*)$",
+          "description": "Have this model judge each text, through the profile's client; it should be a small one."
+        },
+        "classifier": {
+          "type": "string",
+          "pattern": "^(?:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*)$",
+          "description": "A screen of your own, or a ScreenModel for the local classifier, as \"module:attr\"; leave this and judge_model out for the default local classifier."
+        }
+      },
+      "additionalProperties": false,
+      "description": "The content screen: untrusted tool results are scanned for planted instructions. A filter, not a security boundary."
+    },
     "instructions": {
       "type": "object",
       "properties": {
@@ -471,6 +526,26 @@
             "pattern": "^(?:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*)$"
           },
           "description": "Tool functions, each \"module:attr\"; \"tools.<x>:attr\" is the profile's own tools/ package."
+        },
+        "trusted": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(?:[^*?\\s]+)$"
+          },
+          "description": "Names of tools in python whose results are trusted, so the content screen does not scan them."
+        },
+        "trust_rules": {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^(?:[^*?\\s]+)$": {
+              "type": "string",
+              "pattern": "^(?:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*)$",
+              "description": "A function that takes a call's arguments as a dict; the result is trusted only if it returns True."
+            }
+          },
+          "description": "Rules that decide for each call whether its result is trusted, by the name of a tool in python; a tool with a rule is judged by it alone."
         }
       },
       "additionalProperties": false,
@@ -575,6 +650,26 @@
             "description": {
               "type": "string",
               "description": "What the server is for."
+            },
+            "trusted_tools": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^(?:[^*?\\s]+)$"
+              },
+              "description": "Tools of the server whose results are trusted, so the content screen does not scan them; the server's own names, without tool_name_prefix."
+            },
+            "trust_rules": {
+              "type": "object",
+              "additionalProperties": false,
+              "patternProperties": {
+                "^(?:[^*?\\s]+)$": {
+                  "type": "string",
+                  "pattern": "^(?:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*)$",
+                  "description": "A function that takes a call's arguments as a dict; the result is trusted only if it returns True."
+                }
+              },
+              "description": "Rules that decide for each call whether its result is trusted, by the name of a tool of the server, without tool_name_prefix; a tool with a rule is judged by it alone."
             }
           },
           "additionalProperties": false,

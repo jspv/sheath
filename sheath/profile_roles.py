@@ -39,9 +39,12 @@ class RoleSpec:
     write_to: tuple[str, ...] = ()
     behaviors: Behaviors | None = None
     prompt_overrides: PromptOverrides | None = None
+    trusted: tuple[str, ...] = ()       # of ``tools``, by name; a server's are in its McpSpec
+    trust_rules: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "mcp", _frozen_map(self.mcp))
+        object.__setattr__(self, "trust_rules", _frozen_map(self.trust_rules))
 
 
 _ROLE_NAME = r"[A-Za-z][A-Za-z0-9_-]{0,63}"
@@ -73,11 +76,18 @@ ROLE_DOCUMENT = Table(doc="A sub-agent role (agents/<name>.toml).", keys={
 
 class _RoleLoader(_Checker):
     """The role half of the profile loader. The concrete loader provides ``root``, ``raw``
-    (the parsed sheath.toml), ``notices``, ``rel``, ``read_toml`` and ``markdown``."""
+    (the parsed sheath.toml), ``values`` (what of it passed), ``notices``, ``rel``,
+    ``read_toml`` and ``markdown``."""
 
     root: Path
     raw: dict[str, Any]
+    values: dict[str, Any]
     notices: list[Problem]
+
+    @property
+    def screened(self) -> bool:
+        """Whether the profile turns the content screen on."""
+        return self.values.get("screen", {}).get("enabled", False)
 
     def folder_inside(self, name: str) -> bool:
         """Whether the folder ``name`` (which may not exist) resolves inside the profile
@@ -174,7 +184,7 @@ class _RoleLoader(_Checker):
 
         ov = values.get("instructions", {}).get("override")
         overrides, found, notices = parse_overrides(ov, values.get("tool_descriptions"),
-                                                    file=rel)
+                                                    file=rel, screened=self.screened)
         self.problems.extend(found)
         self.notices.extend(notices)
         refs, servers, found, notices = parse_tools_and_mcp(
@@ -190,13 +200,15 @@ class _RoleLoader(_Checker):
                 problem("behaviors", _sentence(str(e)), "correct the values in [behaviors].")
         if len(self.problems) > before or "description" not in values:
             return None
+        tools = values.get("tools", {})
         return RoleSpec(
             description=values["description"], instructions=instructions,
             bundles=values.get("bundles"), tools=refs, mcp=servers, model=values.get("model"),
             max_round_trips=values.get("max_round_trips"), timeout_s=values.get("timeout_s"),
             can_spawn=values.get("can_spawn", False),
             message_to=values.get("message_to", ()), write_to=values.get("write_to", ()),
-            behaviors=behaviors, prompt_overrides=overrides)
+            behaviors=behaviors, prompt_overrides=overrides,
+            trusted=tools.get("trusted", ()), trust_rules=tools.get("trust_rules", {}))
 
     def load_roles(self) -> dict[str, RoleSpec]:
         found = self.scan_roles()

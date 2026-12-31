@@ -1,17 +1,19 @@
 """Turn a loaded ``Profile`` into the keyword arguments of ``Sheath``.
 
-This is the only place a profile's code runs: the tool references and the client factory it
-names are imported here, and nothing else. MCP servers become ``tool_factory`` builds, so each
-conversation gets its own server. Their ``{ env = "NAME" }`` values, and the model's
+This is the only place a profile's code runs: the references to tools, trust rules, a classifier
+and a client factory that it names are imported here, and nothing else. MCP servers become
+``tool_factory`` builds, so each conversation gets its own server. Their ``{ env = "NAME" }`` values, and the model's
 ``api_key``, are read only when a server or client is built (from ``os.environ``, then
 ``./.env``, which is never exported). No ``ProfileError`` raised here contains a resolved value.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import importlib
 import importlib.util
+import inspect
 import json
 import os
 import sys
@@ -21,27 +23,36 @@ from types import ModuleType
 from typing import Any, Callable
 
 from .api import ToolFactory, tool_factory
+from .config import SheathConfig
 from .paths import PathEscapesRootError, safe_path
 from .profile_roles import RoleSpec
 from .profile_tables import Problem, _join
 from .profile_tools import EnvRef, McpSpec
 from .profiles import PROFILE_FILE, ModelSpec, Profile, ProfileError
+from .screen import ScreenUnavailable, check_screen, default_screen
+from .screen_judge import JudgeScreen
 from .subagents import SubagentSpec
+from .trust import ToolTrust, TrustRule
 
 _PACKAGE_PREFIX = "_sheath_profile_"
 
 
 def build_sheath_kwargs(profile: Profile) -> dict[str, Any]:
-    """The keyword arguments for ``Sheath(...)`` that ``profile`` describes. Imports the tool
-    and client-factory references the profile names; raises ``ProfileError`` when one fails."""
+    """The keyword arguments for ``Sheath(...)`` that ``profile`` describes. Imports the
+    references the profile names; raises ``ProfileError`` when one fails, or when the content
+    screen is on and there is nothing to scan with."""
     return _build(profile, skip=frozenset())
 
 
-def _build(profile: Profile, *, skip: Collection[str]) -> dict[str, Any]:
+def _build(profile: Profile, *, skip: Collection[str],
+           config: SheathConfig | None = None) -> dict[str, Any]:
     """``build_sheath_kwargs``, leaving out (and so never importing or calling) the keywords in
-    ``skip``, which the caller supplies itself."""
+    ``skip``, which the caller supplies itself. ``config`` is the one it supplies, if it does: it
+    then says whether the content screen is on."""
+    screen = profile.screen_config()
     kwargs: dict[str, Any] = {
-        "config": profile.config,
+        "config": (profile.config if screen == profile.config.screen
+                   else dataclasses.replace(profile.config, screen=screen)),
         "bundles": profile.bundles,
         "agent_instructions": profile.agent_instructions,
         "behaviors": profile.behaviors,
@@ -53,6 +64,14 @@ def _build(profile: Profile, *, skip: Collection[str]) -> dict[str, Any]:
     if profile.subagents and "subagents" not in skip:
         kwargs["subagents"] = {name: _subagent(profile.root, name, role)
                                for name, role in profile.subagents.items()}
+    if "trust_rules" not in skip:
+        rules = _trust_rules(profile.root, profile.trust_rules, profile.mcp, file=PROFILE_FILE)
+        if rules:
+            kwargs["trust_rules"] = rules
+    if "screen" not in skip and (config or profile.config).screen.enabled:
+        named = profile.judge_model is not None or profile.classifier is not None
+        if named or config is None:     # else the session finds the default for the host's config
+            kwargs["screen"] = _screen(profile)
     if profile.model.store:
         kwargs["agent_kwargs"] = {"default_options": {"store": True}}
     factory = None if "client_factory" in skip and "client" in skip else _client_factory(
@@ -97,7 +116,74 @@ def _subagent(root: Path, name: str, role: RoleSpec) -> SubagentSpec:
         model=role.model, max_round_trips=role.max_round_trips, timeout_s=role.timeout_s,
         can_spawn=role.can_spawn,
         message_to=role.message_to, write_to=role.write_to, behaviors=role.behaviors,
-        prompt_overrides=role.prompt_overrides)
+        prompt_overrides=role.prompt_overrides,
+        trust=_role_trust(root, role, file=f"agents/{name}.toml"))
+
+
+# --- the content screen -----------------------------------------------------------------------
+
+def _role_trust(root: Path, role: RoleSpec, *, file: str) -> ToolTrust | None:
+    trust = ToolTrust(
+        tools=role.trusted,
+        mcp_tools={name: s.trusted_tools for name, s in role.mcp.items() if s.trusted_tools},
+        rules=_trust_rules(root, role.trust_rules, role.mcp, file=file))
+    return trust if trust != ToolTrust() else None
+
+
+def _trust_rules(root: Path, refs: Mapping[str, str], servers: Mapping[str, McpSpec], *,
+                 file: str) -> dict[str | tuple[str, str], TrustRule]:
+    """One agent's rules: ``refs`` for its host tools, and each server's own."""
+    rules: dict[str | tuple[str, str], TrustRule] = {
+        tool: _import_rule(root, ref, file=file, key=_join("tools.trust_rules", tool))
+        for tool, ref in refs.items()}
+    for name, server in servers.items():
+        base = _join(_join("mcp", name), "trust_rules")
+        for tool, ref in server.trust_rules.items():
+            rules[name, tool] = _import_rule(root, ref, file=file, key=_join(base, tool))
+    return rules
+
+
+def _import_rule(root: Path, ref: str, *, file: str, key: str) -> TrustRule:
+    rule = _resolve(root, ref, file=file, key=key)
+    if not callable(rule):
+        raise ProfileError([Problem(
+            file, key, f"{json.dumps(ref)} is a {type(rule).__name__}, not a function.",
+            "name a function that takes a call's arguments as a dict and returns True if its "
+            "result is trusted.")])
+    return rule
+
+
+def _screen(profile: Profile) -> Any:
+    """What scans untrusted text: the model judge, the profile's own screen or the default."""
+    if profile.judge_model is not None:
+        return JudgeScreen(model=profile.judge_model)    # the Sheath gives it a client
+    ref, key = profile.classifier, "screen.classifier"
+    if ref is None:
+        try:
+            return default_screen()
+        except ScreenUnavailable as e:
+            raise ProfileError([Problem(
+                PROFILE_FILE, "screen.enabled", str(e),
+                "do that, or name a judge_model or a classifier in [screen].")]) from e
+    from .screen_local import LocalScreen, ScreenModel
+
+    found = _resolve(profile.root, ref, file=PROFILE_FILE, key=key)
+    if isinstance(found, ScreenModel):
+        try:
+            return LocalScreen(found)
+        except ScreenUnavailable as e:
+            raise ProfileError([Problem(PROFILE_FILE, key, str(e), "do that, or name another "
+                                        "classifier.")]) from e
+    try:
+        check_screen(found)
+    except TypeError:
+        what = ("a class" if isinstance(found, type) else "a function" if
+                inspect.isroutine(found) else f"a {type(found).__name__}")
+        raise ProfileError([Problem(
+            PROFILE_FILE, key, f"{json.dumps(ref)} is {what}, not a screen.",
+            "name a ScreenModel, or a screen itself: an object with a name (a string) and a "
+            "screen(texts) method.")]) from None
+    return found
 
 
 def _is_tool(obj: Any) -> bool:

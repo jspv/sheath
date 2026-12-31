@@ -59,6 +59,15 @@ CONFIG = {
     "model.client_factory": "none",
     "model.api_key": "none",
     "agent.bundles": ["code"],
+    "screen.enabled": True,
+    "screen.on_flag": "withhold",
+    "screen.on_error": "pass",
+    "screen.trust_inputs": True,
+    "screen.judge_model": "small",
+    "screen.classifier": "tools.screens:screen",
+    "tools.trusted": ["query"],
+    "tools.trust_rules": {"query": "tools.trust:rule"},
+    "fetch.trusted_hosts": ["a.example"],
 }
 
 
@@ -117,7 +126,10 @@ def test_security_keys_are_the_listed_ones():
         "sandbox.backend", "sandbox.network", "sandbox.require_isolation",
         "fetch.allow_private_hosts", "fetch.allowed_schemes", "model.store",
         "model.provider", "model.base_url", "model.azure_endpoint", "sandbox.pip_packages",
-        "model.client_factory", "sandbox.preinstalled", "model.api_key"})
+        "model.client_factory", "sandbox.preinstalled", "model.api_key",
+        "screen.enabled", "screen.on_flag", "screen.on_error", "screen.trust_inputs",
+        "screen.judge_model", "screen.classifier", "tools.trusted", "tools.trust_rules",
+        "fetch.trusted_hosts"})
 
 
 def _flip(value):

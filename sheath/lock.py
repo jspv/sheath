@@ -350,12 +350,18 @@ SECURITY_KEYS: frozenset[str] = frozenset({
     "fetch.allow_private_hosts", "fetch.allowed_schemes",
     "model.store", "model.provider", "model.base_url", "model.azure_endpoint",
     "model.client_factory", "model.api_key", "sandbox.preinstalled",
+    # What the content screen does and with what, and what is not scanned.
+    "screen.enabled", "screen.on_flag", "screen.on_error", "screen.trust_inputs",
+    "screen.judge_model", "screen.classifier", "tools.trusted", "tools.trust_rules",
+    "fetch.trusted_hosts",
 })
 
 DriftKind = Literal["config", "prompt", "tool", "mcp", "code", "model", "version"]
 _KIND_ORDER: tuple[str, ...] = ("config", "prompt", "tool", "mcp", "code", "model", "version")
-# Config keys with no sheath default behind them: only the profile can change them.
-_PROFILE_ONLY = ("model.", "agent.", "role.", "behaviors.", "mcp.")
+# Config keys that only the profile can change: they have no sheath default behind them, or are
+# recorded only where the profile sets another value.
+_PROFILE_ONLY = ("model.", "agent.", "role.", "behaviors.", "mcp.", "screen.", "tools.",
+                 "fetch.trusted_hosts")
 _TOP_FRAGMENTS = "sheath.toml or instructions/"
 _MISSING = object()
 _UNKNOWN = "source unknown"
@@ -468,7 +474,8 @@ def compare(locked: Lock, current: Lock, *, static: bool = False) -> DriftReport
     ``agents/<name>.toml`` for ``role.<name>.*``). When the ``sheath`` version also changed, a
     moved default could explain it too, which the locks alone cannot tell apart; the source
     is then ``"sheath.toml or sheath <old> -> <new>"``, unless the key has no sheath default
-    (``model.*``, ``agent.*``, ``role.*``, ``behaviors.*``) or its current value is not the
+    (``model.*``, ``agent.*``, ``role.*``, ``behaviors.*``), is recorded only when it is not the
+    default (``screen.*``, ``tools.*``, ``fetch.trusted_hosts``) or its current value is not the
     running sheath's default (so the profile must set it): those stay the profile file.
 
     A protective fragment (``prompts.FRAGMENTS[...].protective``) that changed or appeared is
@@ -480,8 +487,8 @@ def compare(locked: Lock, current: Lock, *, static: bool = False) -> DriftReport
     ``agent.bundles`` or a role's ``bundles``, or ``behaviors.todos`` turned on (the top
     agent's or a role's); a code file changed or added; spawn enabled, widened, or any of its
     keys removed (spawn disabled as a whole is not); a role added, or its ``can_spawn`` turned
-    on, or its ``write_to`` / ``message_to`` widened, or its time limit made longer; an MCP
-    server declared, dropped, or any key of its declaration changed.
+    on, or its ``write_to`` / ``message_to`` widened, or its time limit made longer, or any change
+    to what it trusts; an MCP server declared, dropped, or any key of its declaration changed.
 
     Each drift's ``source`` is honest: a profile file, an environment variable
     (``current.provenance``), a version that changed, ``"not from a profile file"`` for
@@ -659,6 +666,8 @@ class _Comparer:
             return new is True and old is not True
         if key.startswith("spawn.") and key != "spawn.default_model":
             return _widened(old, new)
+        if _role_of(key) and key.endswith((".tools.trusted", ".tools.trust_rules")):
+            return True
         role_key = key.rpartition(".")[2] if _role_of(key) else None
         if role_key == "timeout_s":
             return self.longer_timeout(key)
@@ -802,8 +811,9 @@ class _Comparer:
 
     def selection_source(self, path: str) -> str:
         """Where an added or removed fragment of the agent at ``path`` came from: the profile
-        file whose keys that select fragments changed (bundles, behaviors, spawn, the roles
-        declared); else the sheath version that changed; else it cannot be told."""
+        file whose keys that select fragments changed (bundles, behaviors, spawn, the content
+        screen, the roles declared); else the sheath version that changed; else it cannot be
+        told."""
         old, new = self.old.config, self.new.config
 
         def changed(prefixes: tuple[str, ...]) -> bool:
@@ -815,10 +825,10 @@ class _Comparer:
             if changed((f"role.{path}.bundles", f"role.{path}.behaviors.",
                         f"role.{path}.can_spawn")):
                 files.append(f"agents/{path}.toml")
-            if changed(("spawn.",)):
+            if changed(("spawn.", "screen.enabled")):
                 files.append("sheath.toml")
         else:
-            if changed(("agent.bundles", "behaviors.", "spawn.")):
+            if changed(("agent.bundles", "behaviors.", "spawn.", "screen.enabled")):
                 files.append("sheath.toml")
             if self.role_names_of(self.old) != self.role_names_of(self.new):
                 files.append("agents/")
