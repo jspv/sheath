@@ -13,7 +13,7 @@ import os
 import shutil
 import stat
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -37,6 +37,7 @@ class InputTree:
     bytes: int
     source: str
     description: str | None = None
+    trusted: bool = False   # the host vouches for its content (``sheath.trust``)
 
 
 Ignore = Callable[[str], bool]
@@ -157,8 +158,9 @@ def stage(root: Path, source: Path, *, input_id: str, ignore: Ignore | None,
     return counts
 
 
-def load(root: Path) -> dict[str, InputTree]:
-    """The recorded trees whose ``inputs/<id>`` is still a real directory."""
+def load(root: Path, *, believe_trust: bool = False) -> dict[str, InputTree]:
+    """The recorded trees whose ``inputs/<id>`` is still a real directory. All are untrusted
+    unless ``believe_trust`` says that scripts can't write the records (see ``HandleStore``)."""
     state = workspace.state_dir(root)
     try:
         raw = workspace.read_control_file(state, _RECORDS, _MAX_RECORDS_BYTES)
@@ -176,7 +178,7 @@ def load(root: Path) -> dict[str, InputTree]:
     for input_id, rec in records.items():
         tree = _parse(root, input_id, rec)
         if tree is not None:
-            out[input_id] = tree
+            out[input_id] = replace(tree, trusted=believe_trust and tree.trusted is True)
     return out
 
 

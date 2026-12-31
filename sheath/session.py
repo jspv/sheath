@@ -45,6 +45,7 @@ from .sandbox import (
 from .status import StatusBus, StatusEvent, bind_bus
 from .transcript import (Transcript, environment_secrets, record_agent, redact_values,
                          transcript_middleware)
+from .trust import DERIVED, TRUSTED, UNTRUSTED, TrustMark
 from .workspace import refuse_host_code
 
 if TYPE_CHECKING:
@@ -201,6 +202,7 @@ class Session:
         goes through ``transcript_redact``. This is best effort: see ``sheath.transcript``."""
         load_packages()   # before there is a folder that scripts can write to
         root, pre_existing = _resolve_root(config)
+        contained = config.sandbox.backend == "container"   # scripts can't write in .sheath/
         # The root has to exist before the HandleStore, which has to exist before the
         # sandbox -- so it cannot simply be created last. Instead, a root this call brought
         # into being is removed again if anything downstream fails. Without that, every
@@ -208,7 +210,8 @@ class Session:
         # .sheath/runs/run-XXXX behind, one per attempt. A root that already existed (a pinned
         # root_dir, a resumed thread) is never touched: it is not ours to delete.
         try:
-            store = HandleStore(root, allow_links=config.allow_importable_root)
+            store = HandleStore(root, allow_links=config.allow_importable_root,
+                                believe_trust=contained)
             if pre_existing:
                 root_lock.join(root)
             limits = ControlPlaneLimits(max_emit_bytes=config.max_emit_bytes,
@@ -224,6 +227,8 @@ class Session:
         session = cls(root=root, store=store, sandbox=sandbox, config=config,
                       on_publish=on_publish)
         session.root_pre_existing = pre_existing
+        session._start_mark(tracked=config.screen.enabled and contained
+                            and not config.sandbox.network)
         if hasattr(sandbox, "lock"):
             session.io_lock = sandbox.lock        # one lock for sandbox runs + parent file work
         deliver = bundles is None or _DELIVER in _bundles.selected_bundles(bundles)
@@ -234,6 +239,36 @@ class Session:
                                      transcript_redact)
         store.opened()      # last, as a start that fails has run no script
         return session
+
+    def _start_mark(self, *, tracked: bool) -> None:
+        """Settle whether the workspace may hold untrusted content. If this session is not
+        ``tracked`` (the content screen is off, or scripts can get text from elsewhere), it does
+        from here on. An existing root says so itself: without a state file it is marked."""
+        if not tracked:
+            self.mark.start(clean=False)
+        elif not self.root_pre_existing:
+            self.mark.start(clean=True)
+        elif any(not tree.trusted for tree in self.input_trees.values()):
+            self.mark.set()
+
+    @property
+    def mark(self) -> TrustMark:
+        """Whether this workspace holds untrusted content, for every session on it."""
+        return self.store.mark
+
+    def label_at(self, rel: str) -> tuple[str, str | None]:
+        """The trust label of the workspace file ``rel`` (relative to the root, links resolved),
+        and the id of the handle whose file it is. A file that belongs to no handle and no input
+        tree is ``derived``: any script may have written it."""
+        handle = self.store.handle_at(rel)
+        if handle is not None:
+            return self.store.trust_of(handle.id), handle.id
+        parts = PurePosixPath(rel).parts
+        if len(parts) > 1 and parts[0] == _INPUTS and ".." not in parts:
+            tree = self.input_trees.get(parts[1])
+            if tree is not None:
+                return TRUSTED if tree.trusted else UNTRUSTED, None
+        return DERIVED, None
 
     def _open_transcript(self, secrets: Iterable[str | None],
                          redact: Callable[[str], str] | None) -> None:
@@ -459,7 +494,8 @@ class Session:
         return self.store.inputs()
 
     def add_input(self, source: Path | bytes, *, input_id: str, name: str,
-                  content_type: str | None = None, description: str | None = None) -> Handle:
+                  content_type: str | None = None, description: str | None = None,
+                  trusted: bool | None = None) -> Handle:
         """Place a user upload at ``inputs/<input_id>/<name>`` and register it as a handle.
 
         The upload is untrusted and is **never parsed here**: it becomes a ``binary`` handle
@@ -469,13 +505,26 @@ class Session:
         use ``Conversation.add_input`` / ``aadd_input``, which enforce that. Holds the sandbox
         lock, so no sandboxed code can swap paths under ``inputs/`` while it writes; raises
         ``SandboxQuarantinedError`` while the sandbox is quarantined.
+
+        ``trusted=True`` says that you vouch for the content, so the content screen does not
+        scan it; ``None`` means ``config.screen.trust_inputs``. The label is that of the last
+        call. One that raises may leave an earlier upload under the same id untrusted.
         """
+        label = self._input_label(trusted)
         with self.file_io():
             return self._add_input(source, input_id=input_id, name=name,
-                                   content_type=content_type, description=description)
+                                   content_type=content_type, description=description,
+                                   label=label)
+
+    def _input_label(self, trusted: bool | None) -> str:
+        if trusted is None:
+            trusted = self.config.screen.trust_inputs
+        if not isinstance(trusted, bool):   # "false" would count as true
+            raise TypeError(f"trusted must be True, False or None, got {trusted!r}")
+        return TRUSTED if trusted else UNTRUSTED
 
     def _add_input(self, source: Path | bytes, *, input_id: str, name: str,
-                   content_type: str | None, description: str | None) -> Handle:
+                   content_type: str | None, description: str | None, label: str) -> Handle:
         validate_segment(input_id, what="input id")
         if input_id in _input_trees.load(self.root):
             raise ValueError(f"input id {input_id!r} is already used by an input tree")
@@ -488,8 +537,13 @@ class Session:
         # only if its file is really there AND holds the host's bytes; otherwise the host's
         # bytes win. Either way the record is re-derived from the file below.
         existing = self.store.inputs().get(input_id)
-        if (existing is not None and self._input_intact(existing, input_id)
-                and _same_content(self.root / existing.path, source)):
+        intact = (existing is not None and self._input_intact(existing, input_id)
+                  and _same_content(self.root / existing.path, source))
+        if label == UNTRUSTED:
+            self.mark.set()       # before anyone can read the file
+        if existing is not None and (label == UNTRUSTED or not intact):
+            self.store.distrust(existing.id)
+        if intact:
             target = self.root / existing.path       # idempotent: no copy
             filename = target.name
         else:
@@ -513,7 +567,7 @@ class Session:
             path=f"{_INPUTS}/{input_id}/{filename}",
             source=f"upload:{filename}", input_id=input_id,
             content_type=content_type or mimetypes.guess_type(filename)[0],
-            description=description, replace=existing is not None)
+            description=description, replace=existing is not None, trust=label)
 
     def _input_intact(self, handle: Handle, input_id: str) -> bool:
         """Whether a recorded input still points at its own regular file under inputs/<id>/.
@@ -535,12 +589,13 @@ class Session:
     @property
     def input_trees(self) -> dict[str, "_input_trees.InputTree"]:
         """Directory trees staged with ``add_input_tree``, keyed by ``input_id``."""
-        return _input_trees.load(self.root)
+        return _input_trees.load(self.root, believe_trust=self.store.believe_trust)
 
     def add_input_tree(self, source: Path | str, *, input_id: str,
                        description: str | None = None,
                        ignore: Callable[[str], bool] | None = None,
-                       replace: bool = False) -> "_input_trees.InputTree":
+                       replace: bool = False,
+                       trusted: bool | None = None) -> "_input_trees.InputTree":
         """Copy the directory ``source`` read-only to ``inputs/<input_id>/``.
 
         Only regular files are copied; symlinks, FIFOs, sockets and devices are skipped and
@@ -555,15 +610,20 @@ class Session:
         unless ``replace``. Holds the sandbox lock, so it raises ``SandboxQuarantinedError``
         while the sandbox is quarantined. Not safe during a turn: use
         ``Conversation.add_input_tree`` / ``aadd_input_tree``.
+
+        ``trusted`` is as for ``add_input``, with two differences. A repeat call that copies
+        nothing can make the tree untrusted but not trusted, as nobody compared the files. In
+        the ``local`` sandbox a tree is never trusted, since scripts can change it.
         """
+        label = self._input_label(trusted)
         with self.file_io():
             return self._add_input_tree(Path(source), input_id=input_id,
                                         description=description, ignore=ignore,
-                                        replace=replace)
+                                        replace=replace, label=label)
 
     def _add_input_tree(self, source: Path, *, input_id: str, description: str | None,
                         ignore: Callable[[str], bool] | None,
-                        replace: bool) -> "_input_trees.InputTree":
+                        replace: bool, label: str) -> "_input_trees.InputTree":
         validate_segment(input_id, what="input id")
         if not source.is_dir():
             raise ValueError(f"input tree source must be a directory: {str(source)!r}")
@@ -572,8 +632,15 @@ class Session:
             raise ValueError(f"input tree source {str(source)!r} contains the session root")
         if input_id in self.store.inputs():
             raise ValueError(f"input id {input_id!r} is already used by a single-file input")
-        trees = _input_trees.load(self.root)
-        if input_id in trees and not replace:
+        trees = self.input_trees
+        if label == UNTRUSTED:
+            self.mark.set()       # before anyone can read the files
+        old = trees.get(input_id)
+        if old is not None and old.trusted and (label == UNTRUSTED or replace):
+            # Before anything is copied: if that fails, the old label must not stay.
+            trees[input_id] = dataclasses.replace(old, trusted=False)
+            _input_trees.save(self.root, trees)
+        if old is not None and not replace:
             return trees[input_id]
         _ensure_real_dir(self.root / _INPUTS)
         files, total = _input_trees.stage(
@@ -582,7 +649,8 @@ class Session:
             max_bytes=self.config.max_input_tree_bytes)
         tree = _input_trees.InputTree(input_id=input_id, path=f"{_INPUTS}/{input_id}",
                                       files=files, bytes=total, source=str(source),
-                                      description=description)
+                                      description=description,
+                                      trusted=label == TRUSTED and self.store.believe_trust)
         trees[input_id] = tree
         _input_trees.save(self.root, trees)
         return tree

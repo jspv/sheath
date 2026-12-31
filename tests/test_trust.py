@@ -4,6 +4,7 @@ import os
 
 import pytest
 
+from sheath import trust
 from sheath.trust import (DERIVED, REPORTED, TRUSTED, UNTRUSTED, CallTrust, TrustMark,
                           bind_call, current_call, note_handle, note_label)
 from sheath.workspace import ensure_layout
@@ -40,6 +41,23 @@ def test_start_clean_then_set_is_kept_and_seen_by_another_session(root):
     b.set()
     assert a.marked is True and TrustMark(root).marked is True
     assert state_file(root).read_bytes() == b"marked"
+
+
+def test_a_mark_that_was_written_is_not_written_again(root, monkeypatch):
+    writes = []
+    real = trust.replace_file
+
+    def flaky(*args):
+        writes.append(args)
+        if len(writes) == 1:
+            raise OSError("disk full")
+        real(*args)
+
+    monkeypatch.setattr(trust, "replace_file", flaky)
+    m = TrustMark(root)
+    for _ in range(4):       # once for each untrusted handle, say
+        m.set()
+    assert len(writes) == 2 and state_file(root).read_bytes() == b"marked"
 
 
 def test_start_clean_never_clears_a_marked_root(root):

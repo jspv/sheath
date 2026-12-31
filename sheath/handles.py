@@ -17,7 +17,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from . import parquet_worker, workspace
@@ -37,6 +37,7 @@ from .runtime._normalize import (
     parquet_can_hold,
     parquet_fits,
 )
+from .trust import TRUSTED, UNTRUSTED, TrustMark, current_call
 
 _PREVIEW_CHARS = 800  # uploaded-input previews
 # json and text previews: whole up to this many characters, else the head and the tail.
@@ -136,6 +137,13 @@ def _joined(*notes: str | None) -> str | None:
     return "; ".join(note for note in notes if note) or None
 
 
+def _stored_label(record: Any) -> str:
+    """The trust label in a manifest record that only sheath can have written. One that is
+    missing (an older version's) or is anything else is untrusted."""
+    known = isinstance(record, dict) and record.get("trust") == TRUSTED
+    return TRUSTED if known else UNTRUSTED
+
+
 class HandleTamperedError(RuntimeError):
     """Raised when a handle's bytes changed after its metadata was derived.
 
@@ -221,16 +229,21 @@ class Handle:
     # The two ends of a json/text file too long to preview whole, kept so that a shorter
     # preview can still count the omitted bytes exactly. Never shown as a field.
     ends: tuple[str, str] | None = None
+    # ``trusted`` or ``untrusted`` (see ``sheath.trust``), set by the store when the handle is
+    # made. ``None``, on a Handle built by hand, counts as untrusted.
+    trust: str | None = None
 
     def record(self) -> dict[str, Any]:
-        """Every field worth persisting, untrimmed. None fields are dropped.
+        """Every field worth persisting, untrimmed. None fields are dropped, except that the
+        trust label is always there.
 
         The digest is dropped too: it is an internal integrity field, 64 hex characters of
         pure noise in model context, and it is re-derived from the file on rehydration
         rather than read back from the manifest.
         """
         return {k: v for k, v in asdict(self).items()
-                if v is not None and k not in ("digest", "ends")}
+                if v is not None and k not in ("digest", "ends")} | {
+                    "trust": self.trust or UNTRUSTED}
 
     def summary(self, max_chars: int = _SUMMARY_CHARS) -> dict[str, Any]:
         """Context-facing view, at most ``max_chars`` long as serialized by ``json.dumps``.
@@ -239,9 +252,10 @@ class Handle:
         ``note`` to 500 characters of JSON each; schema columns from the end, sparing those that fit in
         half the limit; the preview; then the remaining columns and any other long string.
         ``id``, ``kind``, ``n_rows`` and ``n_cols`` are always kept, so a limit smaller than
-        those need cannot be met.
+        those need cannot be met. The trust label is left out: it is not for the model.
         """
         out = self.record()
+        del out["trust"]
         columns = list((self.schema or {}).items())
         total = len(columns) if self.n_cols is None else self.n_cols
         if self.schema is not None and total > len(columns):
@@ -382,10 +396,14 @@ class HandleStore:
     _DESCRIBERS = {"dataframe": "_describe_dataframe", "json": "_describe_textual",
                    "text": "_describe_textual", "binary": "_describe_binary"}
 
-    def __init__(self, root: Path | str, *, allow_links: bool | None = None) -> None:
+    def __init__(self, root: Path | str, *, allow_links: bool | None = None,
+                 believe_trust: bool = False) -> None:
         """``allow_links`` is for a session that is opening, which then calls ``opened()``: with
         ``False``, ``UnsafeRootError`` if ``root`` holds a hard link to a file that the host runs.
-        Otherwise dataframes of scripts can't be read then."""
+        Otherwise dataframes of scripts can't be read then.
+
+        ``believe_trust`` says that scripts can't write in ``.sheath/``, so the trust labels
+        stored there are sheath's own. Otherwise all that was stored before is untrusted."""
         parquet_worker.load_packages()  # before there is a folder that scripts can write to
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
@@ -397,6 +415,8 @@ class HandleStore:
         workspace.ensure_layout(self.root)
         self.dir = self.root / "handles"
         self._state = workspace.state_dir(self.root)
+        self.believe_trust = believe_trust
+        self.mark = TrustMark(self.root)   # set when an untrusted handle is stored or restored
         self._handles: dict[str, Handle] = {}
         self._counter = 0
         self._unread: dict[str, Any] = {}  # manifest records that could not be looked at yet
@@ -449,6 +469,18 @@ class HandleStore:
                 except Exception:  # noqa: BLE001 - an observer must not fail the creation
                     _log.warning("on_create raised for handle %r", handle.id, exc_info=True)
 
+    def _label(self, trust: str | None = None) -> str:
+        """The label for a handle about to be stored: ``trust``, else that of the tool call that
+        is running, else untrusted. Call before its file is in place, since an untrusted one
+        marks the workspace here."""
+        if trust is None:
+            call = current_call()
+            trust = UNTRUSTED if call is None else call.effective()
+        label = self.mark.resolve(trust)
+        if label == UNTRUSTED:
+            self.mark.set()
+        return label
+
     def _new_id(self) -> str:
         self._counter += 1
         while f"h{self._counter}" in self._checking:
@@ -487,33 +519,35 @@ class HandleStore:
 
     def put(self, obj: Any, source: str, *, id: str | None = None,
             kind: str | None = None, ext: str | None = None,
-            note: str | None = None) -> Handle:
+            note: str | None = None, trust: str | None = None) -> Handle:
         """Store ``obj``. A frame that cannot be kept as Parquet is stored as JSON instead, with
         a note saying how to rebuild it. Raises ``HandleIdReuseError`` if ``id`` belongs to a
-        file that another thread is adopting."""
+        file that another thread is adopting. ``trust`` is its label (``sheath.trust``), by
+        default that of the running tool call; outside one it is untrusted."""
         import pandas as pd
 
+        label = self._label(trust)
         if isinstance(obj, pd.DataFrame) and kind in (None, "dataframe"):
-            return self._put_frame(obj, source, id=id, note=note)
-        return self._put(obj, source, id=id, kind=kind, ext=ext, note=note)
+            return self._put_frame(obj, source, label, id=id, note=note)
+        return self._put(obj, source, label, id=id, kind=kind, ext=ext, note=note)
 
-    def _put_frame(self, df: Any, source: str, *, id: str | None = None,
+    def _put_frame(self, df: Any, source: str, trust: str, *, id: str | None = None,
                    note: str | None = None, max_bytes: int | None = None) -> Handle:
         with self._creating():
             counter = self._counter
             try:
-                return self._put(df, source, id=id, kind="dataframe", note=note,
+                return self._put(df, source, trust, id=id, kind="dataframe", note=note,
                                  max_bytes=max_bytes)
             except (TooLarge, OSError, MemoryError, HandleIdReuseError):
                 raise
             except Exception:  # noqa: BLE001 - pandas and pyarrow raise many types
                 self._counter = counter  # nothing was stored under that id
             n = frame_as_json(df, max_bytes=max_bytes)
-            return self._put(n.value, source, id=id, kind=n.kind, note=_joined(n.note, note),
-                             max_bytes=max_bytes)
+            return self._put(n.value, source, trust, id=id, kind=n.kind,
+                             note=_joined(n.note, note), max_bytes=max_bytes)
 
-    def _put(self, obj: Any, source: str, *, id: str | None = None, kind: str | None = None,
-             ext: str | None = None, note: str | None = None,
+    def _put(self, obj: Any, source: str, trust: str, *, id: str | None = None,
+             kind: str | None = None, ext: str | None = None, note: str | None = None,
              max_bytes: int | None = None) -> Handle:
         kind = kind or self._detect_kind(obj)
         with self._creating():
@@ -538,7 +572,7 @@ class HandleStore:
                     handle = self._write_binary(hid, obj, source, ext, max_bytes)
                 else:
                     raise ValueError(f"unknown handle kind: {kind!r}")
-                handle.note = note
+                handle.note, handle.trust = note, trust
                 self._commit(handle, previous=previous,
                              created=Path(handle.path).name not in before)
             return handle
@@ -603,19 +637,20 @@ class HandleStore:
             self._created.append(handle)
 
     def put_normalized(self, n: Normalized, source: str, *, ext: str | None = None,
-                       max_bytes: int | None = None) -> Handle:
+                       max_bytes: int | None = None, trust: str | None = None) -> Handle:
         """Store ``normalize()`` output. A frame that cannot be written as Parquet is stored
-        as JSON instead, with a note saying how to rebuild it.
+        as JSON instead, with a note saying how to rebuild it. ``trust`` as for ``put``.
 
         Raises ``TooLarge`` if the stored file would exceed ``max_bytes``, and
         ``Unconvertible`` if the value cannot be written at all; neither leaves anything
         behind.
         """
+        label = self._label(trust)
         with self._creating():
             if n.kind == "dataframe":
-                return self._put_frame(n.value, source, note=n.note, max_bytes=max_bytes)
+                return self._put_frame(n.value, source, label, note=n.note, max_bytes=max_bytes)
             try:
-                return self._put(n.value, source, kind=n.kind, note=n.note, ext=ext,
+                return self._put(n.value, source, label, kind=n.kind, note=n.note, ext=ext,
                                  max_bytes=max_bytes)
             except UnicodeError:
                 raise Unconvertible("the text is not valid Unicode") from None
@@ -756,7 +791,7 @@ class HandleStore:
                 or safe_path(self.root, str(folder)) != self.root / folder):
             raise ValueError(f"a handle's file must be in handles/ or inputs/: {path!r}")
 
-    def _from_record(self, record: dict[str, Any]) -> Handle:
+    def _from_record(self, record: dict[str, Any], trust: str = UNTRUSTED) -> Handle:
         """The handle for a file that already exists (manifest rehydration, or ``register``).
 
         **The record is untrusted.** The manifest lives at ``<root>/.sheath/manifest.json``,
@@ -767,7 +802,8 @@ class HandleStore:
         ``schema``, ``n_rows``, ``n_cols``) is re-derived from the file by the same
         ``_describe`` that ``put`` and ``adopt`` use, so a forged manifest cannot make the
         model believe a false summary. The digest is re-derived too: the stored one offers
-        nothing, since whoever could forge the metadata could forge the digest beside it.
+        nothing, since whoever could forge the metadata could forge the digest beside it. For
+        the same reason the trust label is not read here: the caller gives ``trust``.
 
         ``path`` goes through ``safe_path``, and the target must be a regular file -- a
         record pointing outside the root, at a missing file, or at a directory/FIFO/device
@@ -804,9 +840,10 @@ class HandleStore:
         try:
             if input_id is not None:
                 handle = Handle(id=hid, kind="binary", path=path, source=source,
-                                input_id=input_id, **self._describe_input(resolved, None))
+                                input_id=input_id, trust=trust,
+                                **self._describe_input(resolved, None))
             else:
-                handle = Handle(id=hid, kind=kind, path=path, source=source,
+                handle = Handle(id=hid, kind=kind, path=path, source=source, trust=trust,
                                 **self._describe(kind, resolved))
         except TypeError as e:  # an unusable id/kind type
             raise ValueError(f"invalid handle record {record!r}: {e}") from e
@@ -818,6 +855,7 @@ class HandleStore:
             handle = self._from_record(record)
         except OSError as e:
             raise ValueError(f"invalid handle record {record!r}: {e}") from e
+        handle.trust = self._label()   # not the record's
         with self._lock:
             if handle.id.casefold() in self._checking:
                 raise HandleIdReuseError(handle.id)
@@ -867,10 +905,12 @@ class HandleStore:
                 # catch them.
                 if not resolved.is_file() or (self.root / path).is_symlink():
                     raise ValueError(f"handle record path is not a regular file: {path!r}")
+                trust = self._label()
                 self._checking[id.casefold()] = claim
             described = self._describe(kind, resolved)
             return self._commit_checked(
-                Handle(id=id, kind=kind, path=path, source=source, **described), created=False)
+                Handle(id=id, kind=kind, path=path, source=source, trust=trust, **described),
+                created=False)
         except BaseException:
             self._drop_claim(id, claim)
             raise
@@ -906,6 +946,7 @@ class HandleStore:
                     raise ValueError("handle payload is missing") from e
                 if not stat.S_ISREG(st.st_mode):
                     raise ValueError("handle payload is not a regular file")
+                trust = self._label()
                 self._checking[id.casefold()] = claim  # from here on, what is at dst is ours
                 os.rename(src, dst)
             try:
@@ -916,7 +957,7 @@ class HandleStore:
             except Exception as e:  # noqa: BLE001 - a describer may raise anything on hostile bytes
                 raise ValueError(f"unreadable {kind} handle payload: {e}") from e
             handle = Handle(id=id, kind=kind, path=rel,
-                            source=str(source)[:_MAX_SOURCE_CHARS], **described)
+                            source=str(source)[:_MAX_SOURCE_CHARS], trust=trust, **described)
             if isinstance(note, str) and note:  # sandbox-authored: a capped string or nothing
                 handle.note = note[:_MAX_NOTE_CHARS]
             return self._commit_checked(handle, created=True)
@@ -938,10 +979,11 @@ class HandleStore:
                     hid = self._new_id()
                 rel = f"handles/{hid}.txt"
                 dst = self.root / rel
+                trust = self._label()
                 os.rename(src, dst)
                 try:
                     os.chmod(dst, 0o644)
-                    handle = Handle(id=hid, kind="text", path=rel, source=source,
+                    handle = Handle(id=hid, kind="text", path=rel, source=source, trust=trust,
                                     **self._describe("text", dst))
                     if cut:
                         handle.note = f"only the first {handle.bytes} bytes of the output"
@@ -957,12 +999,13 @@ class HandleStore:
     def put_input(self, *, path: str, source: str, input_id: str,
                   size: int | None = None, preview: str | None = None,
                   content_type: str | None = None, description: str | None = None,
-                  replace: bool = False) -> Handle:
+                  replace: bool = False, trust: str | None = None) -> Handle:
         """Register a host-ingested upload whose file already exists under ``inputs/``.
 
         Parent-authored (the host wrote the bytes), so it does not go through the sandbox
         adoption path. Idempotent by ``input_id``: an existing input is returned unchanged,
         unless ``replace`` is set, which overwrites its record and keeps its handle id.
+        ``trust`` as for ``put``; the caller, who puts the file there, marks the workspace first.
 
         ``size`` and ``preview`` are accepted for call compatibility but **ignored**: like
         every other handle, an input's described fields are derived here from the bytes on
@@ -981,7 +1024,7 @@ class HandleStore:
             self._refuse_elsewhere(path)
             hid = existing.id if existing is not None else self._new_id()
             handle = Handle(id=hid, kind="binary", path=path, source=source, input_id=input_id,
-                            description=description,
+                            description=description, trust=self._label(trust),
                             **self._describe_input(resolved, content_type))
             self._commit(handle, previous=self._handles.get(hid))
             return handle
@@ -1055,7 +1098,8 @@ class HandleStore:
     def _load_manifest(self) -> None:
         """Restore handles + the id counter from a prior session on this root.
 
-        Nothing in a manifest is believed: each record is re-derived from its file.
+        Nothing in a manifest is believed: each record is re-derived from its file. The one
+        exception is the trust label, which no file can show (``_stored_label``).
         Tolerant by design -- a corrupt, forged, or orphaned record is skipped, never fatal.
         A manifest left at the pre-trust-zone location (``handles/_manifest.json``) is read
         once, rewritten at the new location and removed.
@@ -1068,6 +1112,11 @@ class HandleStore:
             migrating = records is not None
         if records is None:
             return
+        believed = self.believe_trust and not migrating   # scripts could write the old one
+        labels = {hid: _stored_label(record) if believed else UNTRUSTED
+                  for hid, record in records.items()}
+        if UNTRUSTED in labels.values():
+            self.mark.set()
         # The files of these may be fine, so their records are kept for the next time.
         later: dict[str, Any] = {}
         problem = None   # why no more dataframes are read
@@ -1083,7 +1132,7 @@ class HandleStore:
                 continue
             started = time.monotonic()
             try:
-                handle = self._from_record(record)
+                handle = self._from_record(record, labels[hid])
                 self._handles[handle.id] = handle
                 self._advance_counter(handle.id)
             except ParquetWorkerUnavailableError as e:
@@ -1097,8 +1146,8 @@ class HandleStore:
                 continue
             finally:
                 spent += time.monotonic() - started if is_frame else 0
-        if later:
-            self._unread = later
+        if later:   # with the label they have now: they are saved again
+            self._unread = {hid: record | {"trust": labels[hid]} for hid, record in later.items()}
             for hid in later:
                 self._advance_counter(hid)
             _log.warning("%d handle(s) are not available in this session (%s); they "
@@ -1185,6 +1234,29 @@ class HandleStore:
         """The handle with this id, or ``None``. Unlike ``manifest_handles``, it never waits for
         another thread that is storing something."""
         return self._handles.get(handle_id)
+
+    def handle_at(self, rel: str) -> Handle | None:
+        """The handle whose file is at ``rel``, a path relative to the root, or ``None``. Of two
+        with the same file, an untrusted one."""
+        path = str(PurePosixPath(rel))
+        with self._lock:
+            found = [h for h in self._handles.values() if h.path == path]
+        return next((h for h in found if h.trust != TRUSTED), found[0] if found else None)
+
+    def trust_of(self, handle_id: str) -> str:
+        """The handle's trust label. Without one, or without such a handle, untrusted."""
+        handle = self.find(handle_id)
+        return TRUSTED if handle is not None and handle.trust == TRUSTED else UNTRUSTED
+
+    def distrust(self, handle_id: str) -> None:
+        """Make a handle untrusted. To be called before the bytes under it are replaced: if that
+        then fails halfway, the old label must not stand beside the new bytes. Does not mark the
+        workspace, which is up to what the new bytes are."""
+        with self._lock:
+            handle = self._handles[handle_id]
+            if handle.trust != UNTRUSTED:
+                handle.trust = UNTRUSTED   # stays so even if it can't be saved
+                self._save_manifest()
 
     def summary(self, handle_id: str) -> dict[str, Any]:
         with self._lock:

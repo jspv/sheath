@@ -123,6 +123,7 @@ class TrustMark:
         self._root = Path(root).resolve()
         self._file = state_dir(self._root) / _STATE_FILE
         self._set = False   # holds for this object even if the file could not be written
+        self._saved = False
 
     def start(self, *, clean: bool) -> None:
         """Called as a session opens. ``clean`` is for a root sheath has just made, empty; it
@@ -142,10 +143,14 @@ class TrustMark:
             _log.warning("the workspace trust state could not be written (%s)", type(e).__name__)
 
     def set(self) -> None:
-        """Mark the workspace. There is no way back."""
+        """Mark the workspace. There is no way back. Cheap once the file says so: it is called
+        for every untrusted handle, and a write waits for the disk."""
         self._set = True
+        if self._saved:
+            return
         try:
             replace_file(self._root, self._file, _MARKED, None)
+            self._saved = True
         except (OSError, ValueError) as e:
             _log.warning("the workspace trust mark could not be written (%s)", type(e).__name__)
             # A "clean" left behind would tell other sessions otherwise; no file means marked.

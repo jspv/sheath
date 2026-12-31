@@ -333,7 +333,8 @@ class Conversation:
 
     def add_input(self, source: "Path | bytes", *, input_id: str, name: str,
                   content_type: str | None = None,
-                  description: str | None = None) -> "Handle":
+                  description: str | None = None,
+                  trusted: bool | None = None) -> "Handle":
         """Ingest a user upload between turns (see ``Session.add_input``).
 
         Raises ``RuntimeError`` while a turn is running; use ``aadd_input`` to wait instead.
@@ -343,11 +344,13 @@ class Conversation:
         if self._lock.locked():
             raise RuntimeError("cannot add an input while a turn is running; use aadd_input()")
         return self.session.add_input(source, input_id=input_id, name=name,
-                                      content_type=content_type, description=description)
+                                      content_type=content_type, description=description,
+                                      trusted=trusted)
 
     async def aadd_input(self, source: "Path | bytes", *, input_id: str, name: str,
                          content_type: str | None = None,
-                         description: str | None = None) -> "Handle":
+                         description: str | None = None,
+                         trusted: bool | None = None) -> "Handle":
         """Ingest a user upload, waiting for any running turn to finish first. The copy runs
         in a worker thread so a large upload does not stall the event loop."""
         async with self._lock:
@@ -355,7 +358,7 @@ class Conversation:
                 raise RuntimeError(_CLOSED)
             return await asyncio.to_thread(
                 self.session.add_input, source, input_id=input_id, name=name,
-                content_type=content_type, description=description)
+                content_type=content_type, description=description, trusted=trusted)
 
     @property
     def input_trees(self) -> dict[str, "InputTree"]:
@@ -365,7 +368,8 @@ class Conversation:
     def add_input_tree(self, source: "Path | str", *, input_id: str,
                        description: str | None = None,
                        ignore: "Callable[[str], bool] | None" = None,
-                       replace: bool = False) -> "InputTree":
+                       replace: bool = False,
+                       trusted: bool | None = None) -> "InputTree":
         """Stage a directory read-only between turns (see ``Session.add_input_tree``).
 
         Raises ``RuntimeError`` while a turn is running; use ``aadd_input_tree`` to wait.
@@ -376,12 +380,13 @@ class Conversation:
             raise RuntimeError("cannot add an input tree while a turn is running; "
                                "use aadd_input_tree()")
         return self.session.add_input_tree(source, input_id=input_id, description=description,
-                                           ignore=ignore, replace=replace)
+                                           ignore=ignore, replace=replace, trusted=trusted)
 
     async def aadd_input_tree(self, source: "Path | str", *, input_id: str,
                               description: str | None = None,
                               ignore: "Callable[[str], bool] | None" = None,
-                              replace: bool = False) -> "InputTree":
+                              replace: bool = False,
+                              trusted: bool | None = None) -> "InputTree":
         """Stage a directory read-only, waiting for any running turn to finish first. The copy
         runs in a worker thread so a large tree does not stall the event loop."""
         async with self._lock:
@@ -389,7 +394,7 @@ class Conversation:
                 raise RuntimeError(_CLOSED)
             return await asyncio.to_thread(
                 self.session.add_input_tree, source, input_id=input_id,
-                description=description, ignore=ignore, replace=replace)
+                description=description, ignore=ignore, replace=replace, trusted=trusted)
 
     async def aclose(self) -> None:
         """Tear down the workspace (MCP + bus), then reap the root unless retained. Idempotent.
