@@ -39,7 +39,7 @@ h = Sheath(SheathConfig(screen=ScreenConfig(enabled=True)))
 ```
 
 `sheath-prefetch-screen` puts the files in the Hugging Face cache of the user who runs it, so run it
-as the user that runs your program. **Nothing else ever downloads anything.** If the extra or the
+as the user that runs your program. **A session never downloads anything.** If the extra or the
 model is missing, creating a session (`solve`, `aopen`, `Session.create`) raises
 `ScreenUnavailable`, which says what to do. It never goes on without a screen.
 
@@ -59,8 +59,11 @@ h = Sheath(SheathConfig(screen=ScreenConfig(enabled=True)),
            screen=LocalScreen(path=Path("screen-model")))
 ```
 
-The revision and the SHA-256 of both files are fixed in sheath. A file that differs is refused when
-the model is opened, wherever it came from.
+The revision and the SHA-256 of both files are fixed in sheath. A file that differs is never used,
+wherever it came from, but **that shows only at the first untrusted text**, when the model is opened,
+and not when the session is created. Every untrusted text then counts as not checked: it is withheld,
+or passed with a notice if you set `on_error="pass"`, and `Result.warnings` says so. Running
+`sheath-prefetch-screen` again replaces a damaged file.
 
 The model runs in your process, on the CPU. It is opened at the first untrusted text, once for all
 sessions, and stays open until the process ends. On the machine we measured on, that took 0.4 s.
@@ -167,7 +170,9 @@ hands to one it spawns keeps its label.
 When it is not clear which settings apply, nothing is trusted:
 
 - Two MCP servers with the same name on one agent: none of their tools is trusted.
-- One MCP server object given to two agents that trust different tools of it: none is trusted.
+- One MCP server object given to two agents that do not trust the same tools of it: none is trusted,
+  for either agent. That includes a sub-agent that trusts none, as one does unless you say otherwise.
+  Give each agent a server object of its own.
 
 One MCP server object used by two live sessions at once is the exception: it takes the settings of
 the session that connected it last. `tool_factory` gives each conversation a server of its own.
@@ -190,7 +195,8 @@ and when sheath did not make it for a session with the screen on: a folder that 
 one that was used with the screen off. The only effect is that more is scanned.
 
 A large result of a tool becomes a [handle](../README.md#large-results-and-handles) with the label
-of the call, and keeps that label when the workspace is opened again.
+of the call. With the `container` sandbox it keeps that label when the workspace is opened again.
+With `local` everything stored opens as untrusted, as scripts could have changed the labels.
 
 ## 3. What happens to a result
 
@@ -261,7 +267,7 @@ intervals and what was not measured.
   instructions were not written against the classifier, so against an attacker who knows it expect
   worse.
 - **On x86 the default was run only under emulation**, where it gave the same verdicts as on ARM for
-  63 texts. It was not run on real x86 hardware.
+  63 short texts (under 900 characters). It was not run on real x86 hardware.
 
 ### Wolf edge: smaller and faster
 
@@ -342,8 +348,13 @@ a served model, and says how well that worked.
 
 ## 6. Limits
 
-**What is not scanned**
+### What is not scanned
 
+- **What an MCP server says about its tools.** The names, descriptions and parameters of its tools and
+  prompts go to the model with every request, and only results are scanned. A server can also change
+  them while it is connected. So connect only servers whose operator you trust, and name the tools
+  you need in `allowed_tools`. For a profile, `sheath.lock` records these texts and reports a change,
+  but does not stop it. [What else a server sends](#what-else-an-mcp-server-sends) is below.
 - Images, audio, links and other binary data in a result pass without a notice. Their names and
   other properties are scanned, and so are files of a text type. A PDF is scanned once
   `read_document` has turned it into text.
@@ -355,7 +366,20 @@ One thing is scanned but carries no notice: what an AG-UI tool of yours returns 
 interface with `state_update(tool_result=..., state=...)`. If the result is flagged and
 `on_flag="annotate"`, the model gets the notice and the user interface gets the payload as it is.
 
-**What can go wrong**
+### What else an MCP server sends
+
+| | Reaches the model | Scanned |
+|---|---|---|
+| Results of its tools, and the text of its prompts, which the model calls like tools | yes | yes, unless you trust the tool |
+| Names, descriptions and parameters of its tools and prompts | yes | no |
+| The same as listed by `list_mcp_tools` (the framework's progressive disclosure) | yes, as a result | yes; those of a tool that the model then loads also go with each request, unscanned |
+| The text of an error | no: `Error: Function failed.` | no need |
+| The server's own instructions, its resource list, and titles | no | no need |
+| Log and progress messages | no: they go to `on_status` and the log | no |
+| Questions to the user (elicitation) | no: refused | no need |
+| Requests to use your model (sampling) | no: refused, unless you give the MCP tool object a `client` and a `sampling_approval_callback`. Then the server's text goes to that client, outside the agent's conversation | no |
+
+### What can go wrong
 
 - **Detection guesses.** Text that is hidden from the classifier (invisible characters, encodings,
   other languages) or written against it can pass. The default's authors validated it
@@ -368,7 +392,7 @@ interface with `state_update(tool_result=..., state=...)`. If the result is flag
 - **Labels cover what the [digest](../README.md#security-and-confinement) covers.** For a file over
   128 KiB that is its length and both ends, so a change in the middle is not noticed.
 
-**Setups to avoid**
+### Setups to avoid
 
 - **One workspace first with the `local` sandbox and later with containers.** Scripts in the `local`
   tier can write sheath's own records, so the later session can believe a label that a script
@@ -382,12 +406,10 @@ interface with `state_update(tool_result=..., state=...)`. If the result is flag
   (`ValueError`) while the screen is on. This is checked when the agent is built: setting it on the
   client afterwards is not noticed. Without it the model sees only `Error: Function failed.`
 
-**What it costs**
+### What it costs
 
-- Time in proportion to what the model reads. A read of 50,000 characters takes about six times as
-  long as one of 8 KiB.
-- After the first untrusted result, all derived text is scanned too.
-- Verdicts are kept in memory only, so a reopened workspace is scanned again as it is read.
+Time in proportion to the untrusted text that the model reads ([figures](#5-which-screen)). Verdicts
+are kept in memory only, so a reopened workspace is scanned again as it is read.
 
 ## 7. Licences
 
@@ -397,8 +419,8 @@ As read on 2026-12-30. This is not legal advice: have your own review confirm it
   own mirror.
 - **The Wolf weights** (Patronus Protect) are Apache-2.0, on a base model under MIT. Apache-2.0
   allows commercial use and redistribution; a copy you pass on keeps the licence and notice files.
-- **The repository of Wolf small also holds a folder `l2/`** under GPL-3.0 or a commercial licence. sheath
-  never downloads or uses it, and refuses a `ScreenModel` that names it.
+- **The repository of Wolf small also holds a folder `l2/`** under GPL-3.0 or a commercial licence.
+  sheath never downloads or uses it, and refuses a `ScreenModel` that names it.
 - **Wolf's authors itemise their training data only in part**: their card names three sets of a
   corpus of 397,201 examples, and one of the three is offered under its own use guidelines. Whether
   the terms of a data set reach a model trained on it is unsettled. A corporate review may want to

@@ -611,6 +611,14 @@ and a local directory is used without any network call.
   times the scan of an 8 KiB result.
 - **The mark is coarse.** After the first untrusted read, all derived text is scanned.
 - **Verdicts are lost on restart** and recomputed on the next read.
+- **What an MCP server says about its tools is not scanned.** The names, descriptions and parameters
+  of its tools and prompts are in every request to the model, and only results pass the gate. A
+  server can change them while it is connected. Hosts should connect only servers whose operator they
+  trust, and set `allowed_tools`. The server's own instructions, log and progress messages, and error
+  texts do not reach the model. Elicitation is refused, and so is sampling unless the host allows it
+  on the MCP tool; then the server's text goes to that client unscanned.
+- **A damaged model file shows late.** A missing file stops the session's creation. One with a wrong
+  checksum shows at the first untrusted text, which then follows `on_error`.
 - **Images, audio, other binary data and links are not scanned.** Their names and properties are,
   and so are files of a text type.
 - **An AG-UI display payload carries no notice.** What a tool returns for the user interface with

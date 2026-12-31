@@ -491,19 +491,12 @@ An agent that reads mail, web pages or documents reads text that anyone may have
 
 ```bash
 pip install "sheath[screen]"
-sheath-prefetch-screen          # once: downloads the classifier, about 142 MB; nothing else ever downloads
+sheath-prefetch-screen          # once: downloads the classifier, about 142 MB; a session never downloads anything
 ```
 
 ```python
-import re
 from agent_framework import MCPStreamableHTTPTool
 from sheath import ScreenConfig, Sheath, SheathConfig, tool_factory
-
-FILES = re.compile(r"/sites/YOUR-SITE-ID/drive/(root|items/[\w!-]+)(/(children|content))?", re.ASCII)
-
-def files_of_our_site(arguments: dict) -> bool:
-    """Only the files of one site. A call with any other path or argument is not trusted."""
-    return set(arguments) == {"path"} and FILES.fullmatch(str(arguments["path"])) is not None
 
 h = Sheath(
     SheathConfig(screen=ScreenConfig(
@@ -512,14 +505,14 @@ h = Sheath(
         trusted_mcp_tools={"graph": ("sharepoint_get_file",)})),   # MCP tools: server, then the server's names
     tools=[query_sales,
            tool_factory(lambda: MCPStreamableHTTPTool(name="graph", url="https://mcp.example.com"))],
-    trust_rules={("graph", "graph_request"): files_of_our_site})   # decides for each call
+    trust_rules={("graph", "graph_request"): files_of_our_site})   # a function of yours, asked for each call
 ```
 
-**A tool that nobody marked is untrusted**, so the mail tools of this Microsoft Graph server need no line: mail and attachments are scanned. `sharepoint_get_file` is trusted, and never scanned. `graph_request` can read both, so a rule looks at the arguments of each call: only `True` means trusted. (The tool names are invented; use those of your server.) A name that no tool has gives a warning, not an error. Trust is what you declare, and sheath does not check it, so name narrow sources whose content only people you trust can write.
+**A tool that nobody marked is untrusted**, so the mail tools of this Microsoft Graph server need no line: mail and attachments are scanned. `sharepoint_get_file` is trusted, and never scanned. `graph_request` can read both, so a rule, a function of yours, looks at the arguments of each call: only `True` means trusted. [Copy the one in the details page](docs/content-screen.md#2-say-what-you-trust), since a wrong rule lets text through unscanned. (The tool names are invented; use those of your server.) A name that no tool has gives a warning, not an error. Trust is what you declare, and sheath does not check it, so name narrow sources whose content only people you trust can write.
 
 Uploads are untrusted unless you pass `trusted=True` to `add_input` or `add_input_tree`, and fetched pages unless their host is in `FetchConfig.trusted_hosts`. What a script prints counts as untrusted once anything untrusted is in the workspace. Sub-agents are covered too.
 
-**What happens on a hit.** By default the model gets the text with a notice in front that says to treat it as data. `on_flag="withhold"` holds the text back and keeps it in a handle. Text that could not be checked is withheld (`on_error="pass"` lets it through with a notice). You see each case through `on_status` and in the [transcript](#session-transcript), and a missing model is an error when a session is created, never a silent pass.
+**What happens on a hit.** By default the model gets the text with a notice in front that says to treat it as data. `on_flag="withhold"` holds the text back and keeps it in a handle. Text that could not be checked is withheld (`on_error="pass"` lets it through with a notice). You see each case through `on_status` and in the [transcript](#session-transcript), and a missing model is an error when a session is created. A model file with a wrong checksum shows only at the first untrusted text, which then counts as not checked.
 
 **Which screen.** Measured on 2026-12-31 on 314 planted instructions and 400 harmless texts, on one Apple M5 Max:
 
@@ -531,7 +524,7 @@ Uploads are untrusted unless you pass `trusted=True` to `add_input` or `add_inpu
 
 The default is provisional, and misses our target of 0.3 s. It was not run on real x86 hardware, only under emulation. A screen of your own is any object with a `name` and a `screen(texts)` method.
 
-**What it does not do.** Images, audio, other binary files and links are not scanned. Nor are user messages, messages between agents, and results of AG-UI frontend tools. Text hidden from the classifier or written against it can pass, and so can an instruction split over several reads.
+**What it does not do.** Images, audio, other binary files and links are not scanned. Nor are user messages, messages between agents, and results of AG-UI frontend tools. **Nor are the names, descriptions and parameters of tools that an MCP server sends**, which reach the model with every request: connect only servers whose operator you trust. Text hidden from the classifier or written against it can pass, and so can an instruction split over several reads.
 
 More: [`docs/content-screen.md`](docs/content-screen.md) has every setting, how rules and labels work, a copy of the model for offline machines, the full list of limits, and the licences (the weights are Apache-2.0, and sheath does not bundle them). For a profile, see [the profile guide](docs/customizing.md#13-the-content-screen).
 

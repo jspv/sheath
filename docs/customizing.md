@@ -1212,21 +1212,13 @@ tools among them, and so is a tool the server adds later. Trust only sources who
 outside your organization can write.
 
 A rule is a function that gets the call's arguments as a `dict`. The call is trusted only if it
-returns `True`:
+returns `True`. Put it in `tools/trust.py`:
+[copy `files_of_our_site` and its pattern](content-screen.md#2-say-what-you-trust) and change the
+site. A wrong rule lets text through unscanned, so read [Rules](content-screen.md#rules) before you
+write one of your own.
 
-```python
-# tools/trust.py
-import re
-
-FILES = re.compile(r"/sites/YOUR-SITE-ID/drive/(root|items/[\w!-]+)(/(children|content))?", re.ASCII)
-
-def files_of_our_site(arguments: dict) -> bool:
-    """Only the files of one site. A call with any other path or argument is not trusted."""
-    return set(arguments) == {"path"} and FILES.fullmatch(str(arguments["path"])) is not None
-```
-
-A wrong rule lets text through unscanned, so read [Rules](content-screen.md#rules) before you write
-one. In particular, an argument that the model left out is not in the `dict`.
+**What a server says about its tools is not scanned**: names, descriptions and parameters go to the
+model as they are. Declare only servers whose operator you trust.
 
 - **MCP names are the server's own**, without your `tool_name_prefix`. With `allowed_tools`, a
   trusted name must be in that list.
@@ -1254,7 +1246,8 @@ one. In particular, an argument that the model left out is not in the `dict`.
   that `allowed_tools` leaves out. It prints a notice for some likely mistakes, such as a name with
   the server's prefix. It imports no code and connects to no server, so it can't tell whether a tool
   with that name exists, or whether the classifier is installed.
-- `sheath run` ends with an `error:` line if the extra, the model or a reference is missing.
+- `sheath run` ends with an `error:` line if the extra, the model or a reference is missing. A model
+  file with a wrong checksum shows only at the first untrusted text, which is then not checked.
 - **A name that no tool has is not an error.** `sheath lock` and `sheath lock --check` print a
   notice for it, and a run gives a warning in the log and through `on_status`.
 
@@ -1268,4 +1261,6 @@ and the classifier are recorded by reference, and the files in `tools/` by diges
 **From Python**, `Sheath.from_profile(profile, tools=...)` replaces the profile's tools and drops its
 marks and rules, so mark your own tools again with `config=` and `trust_rules=`. Tools you give for
 one call (`solve(task, tools=[...])`) join the profile's and go by name: one that has a trusted name
-is trusted. A `config=` you pass also decides whether the screen is on.
+is trusted. A `config=` you pass replaces all of the profile's settings: whether the screen is on, the
+names in `trusted` and `trusted_tools`, and `trusted_hosts`. The profile's `trust_rules`, its roles'
+own marks and its `judge_model` or `classifier` stay.

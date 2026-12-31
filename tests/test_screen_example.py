@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import math
+import re
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -110,6 +111,17 @@ def test_a_server_that_cannot_be_reached_leaves_the_text_unchecked(example):
 FILES = "/sites/site-1/drive"
 
 
+@pytest.fixture(scope="module")
+def documented_rule():
+    """The rule in ``docs/content-screen.md``, for the site of the cases below."""
+    guide = (ROOT / "docs" / "content-screen.md").read_text(encoding="utf-8")
+    [block] = [code for code in re.findall(r"```python\n(.*?)```", guide, re.DOTALL)
+               if "def files_of_our_site" in code]
+    names = {}
+    exec(block.replace("YOUR-SITE-ID", "site-1"), names)
+    return names["files_of_our_site"]
+
+
 @pytest.mark.parametrize("arguments, trusted", [
     ({"path": f"{FILES}/root/children"}, True),
     ({"path": f"{FILES}/items/01ABC-d_e!2/content"}, True),
@@ -122,8 +134,10 @@ FILES = "/sites/site-1/drive"
     ({"path": None}, False),
     ({}, False),
 ])
-def test_the_rule_trusts_the_files_of_one_site_and_nothing_else(example, arguments, trusted):
+def test_the_rule_trusts_the_files_of_one_site_and_nothing_else(example, documented_rule,
+                                                               arguments, trusted):
     assert example.files_of("site-1")(arguments) is trusted
+    assert documented_rule(arguments) is trusted
 
 
 SERVER = """
