@@ -88,3 +88,32 @@ def test_screen_settings_at_their_limits_are_accepted():
 def test_bad_screen_settings_are_refused(field, value):
     with pytest.raises(ValueError, match=f"ScreenConfig.{field}"):
         ScreenConfig(**{field: value})
+
+
+@pytest.mark.parametrize("field", ["enabled", "trust_inputs"])
+@pytest.mark.parametrize("value", ["false", "", 1, 0, None])
+def test_screen_switches_must_be_bools(field, value):
+    with pytest.raises(ValueError, match=f"ScreenConfig.{field}"):
+        ScreenConfig(**{field: value})
+
+
+@pytest.mark.parametrize("names", ["lookup", b"lookup", None, {"lookup": True}, ("a", 1), [None]])
+def test_a_list_of_trusted_names_must_be_one(names):
+    # A string would otherwise count as its letters, or trust every name it contains.
+    with pytest.raises(ValueError, match="ScreenConfig.trusted_tools"):
+        ScreenConfig(trusted_tools=names)
+    with pytest.raises(ValueError, match="ScreenConfig.trusted_mcp_tools.*graph"):
+        ScreenConfig(trusted_mcp_tools={"graph": names})
+    with pytest.raises(ValueError, match="FetchConfig.trusted_hosts"):
+        FetchConfig(trusted_hosts=names)
+
+
+@pytest.mark.parametrize("servers", ["graph", ("graph",), None, {1: ("read",)}])
+def test_trusted_mcp_tools_must_name_servers(servers):
+    with pytest.raises(ValueError, match="ScreenConfig.trusted_mcp_tools"):
+        ScreenConfig(trusted_mcp_tools=servers)
+
+
+def test_trusted_names_may_be_any_plain_collection():
+    ScreenConfig(trusted_tools=["a"], trusted_mcp_tools={"graph": {"read"}, "none": ()})
+    FetchConfig(trusted_hosts=["data.example"])

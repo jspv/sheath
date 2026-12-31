@@ -17,6 +17,14 @@ def check_transcript_mode(mode: object) -> None:
                          f"{', '.join(map(repr, TRANSCRIPT_MODES))}, got {mode!r}")
 
 
+def _check_names(setting: str, names: object) -> None:
+    """Refuse anything but a plain collection of strings. What these lists name is trusted, and a
+    test for a name in a bare string would match any part of it."""
+    if not (isinstance(names, (tuple, list, set, frozenset))
+            and all(isinstance(name, str) for name in names)):
+        raise ValueError(f"{setting} must be a tuple of strings, got {names!r}")
+
+
 def _default_sandbox_backend() -> str:
     """Shipped default: the container tier, i.e. real isolation.
 
@@ -87,6 +95,9 @@ class FetchConfig:
     # a host may be reached, not that what it serves is to be trusted.
     trusted_hosts: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        _check_names("FetchConfig.trusted_hosts", self.trusted_hosts)
+
 
 @dataclass
 class SearchConfig:
@@ -133,6 +144,17 @@ class ScreenConfig:
         if not 0 <= self.scan_whole_bytes <= _MAX_SCAN_WHOLE_BYTES:
             raise ValueError(f"ScreenConfig.scan_whole_bytes must be from 0 to "
                              f"{_MAX_SCAN_WHOLE_BYTES}, got {self.scan_whole_bytes!r}")
+        for name in ("enabled", "trust_inputs"):    # "false" would count as true
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"ScreenConfig.{name} must be True or False, "
+                                 f"got {getattr(self, name)!r}")
+        _check_names("ScreenConfig.trusted_tools", self.trusted_tools)
+        servers = self.trusted_mcp_tools
+        if not isinstance(servers, dict) or not all(isinstance(name, str) for name in servers):
+            raise ValueError(f"ScreenConfig.trusted_mcp_tools must be a dict of server name to "
+                             f"tool names, got {servers!r}")
+        for server, names in servers.items():
+            _check_names(f"ScreenConfig.trusted_mcp_tools[{server!r}]", names)
 
 
 @dataclass
