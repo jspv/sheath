@@ -37,7 +37,7 @@ from .runtime._normalize import (
     parquet_can_hold,
     parquet_fits,
 )
-from .trust import (TRUSTED, UNTRUSTED, CallTrust, TrustMark, claim_only_handles, current_call,
+from .trust import (TRUSTED, UNTRUSTED, TrustMark, claim_only_handles, current_call,
                     note_handle)
 
 _PREVIEW_CHARS = 800  # uploaded-input previews
@@ -263,13 +263,17 @@ class Handle:
         ``trust`` and, once the handle has been screened, ``screen``.
         """
         call = current_call()
-        if call is not None:
-            note_handle(self.id, self._label)
-        return self.view(max_chars, call)
+        if call is None:
+            return self.view(max_chars)
+        label = TRUSTED if self.trust == TRUSTED else UNTRUSTED
+        note_handle(self.id, label)
+        verdict = call.verdict_of(self.id)
+        return self.view(max_chars, {"trust": label}
+                         | ({} if verdict is None else {"screen": verdict}))
 
     def as_result(self, max_chars: int = _SUMMARY_CHARS) -> dict[str, Any]:
         """``summary()``, for a tool whose whole result it is. The handle's id must be one that
-        sheath chose or the model gave."""
+        sheath chose."""
         claim_only_handles(self.shows_only_itself)
         return self.summary(max_chars)
 
@@ -286,21 +290,14 @@ class Handle:
         """Whether sheath may have chosen the id. One that a script chose can say something."""
         return _AUTO_ID_RE.fullmatch(self.id) is not None
 
-    @property
-    def _label(self) -> str:
-        return TRUSTED if self.trust == TRUSTED else UNTRUSTED
-
     def view(self, max_chars: int = _SUMMARY_CHARS,
-             call: CallTrust | None = None) -> dict[str, Any]:
-        """What ``summary()`` returns during ``call``, for a caller that does not put it in the
-        call's result: nothing is noted."""
+             labels: dict[str, str] | None = None) -> dict[str, Any]:
+        """What ``summary()`` returns, for a caller that does not put it in a tool's result:
+        nothing is noted. ``labels`` are the fields that a call adds; without them it is the
+        same whether one is bound or not."""
         out = self.record()
         del out["trust"]
-        if call is not None:
-            out["trust"] = self._label
-            verdict = call.verdict_of(self.id)
-            if verdict is not None:
-                out["screen"] = verdict
+        out |= labels or {}
         columns = list((self.schema or {}).items())
         total = len(columns) if self.n_cols is None else self.n_cols
         if self.schema is not None and total > len(columns):
@@ -1310,12 +1307,15 @@ class HandleStore:
                 self._save_manifest()
 
     def summary(self, handle_id: str) -> dict[str, Any]:
+        """A handle's summary for the host: it has no trust label, and a running tool call does
+        not take it for part of its result."""
         with self._lock:
-            return self._handles[handle_id].summary()
+            return self._handles[handle_id].view()
 
     def manifest(self) -> dict[str, Any]:
+        """``summary()`` of every handle, by id."""
         with self._lock:
-            return {hid: h.summary() for hid, h in self._handles.items()}
+            return {hid: h.view() for hid, h in self._handles.items()}
 
     def manifest_handles(self) -> dict[str, Handle]:
         with self._lock:

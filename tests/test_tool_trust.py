@@ -5,6 +5,7 @@ import importlib
 import json
 import os
 import shutil
+import threading
 
 import httpx
 import pandas as pd
@@ -14,8 +15,9 @@ from agent_framework import Content
 from sheath import Session, SheathConfig
 from sheath.config import FetchConfig, SearchConfig
 from sheath.egress import BlockedAddressError, guarded_fetch
-from sheath.handles import _SUMMARY_CHARS, Handle
+from sheath.handles import _SUMMARY_CHARS, Handle, HandleTamperedError
 from sheath.prompts import PromptOverrides
+from sheath.sandbox import SandboxQuarantinedError
 from sheath.spill import make_spill_parser, spill_text
 from sheath.subagents import SubagentSpec
 from sheath.testing import StubChatClient, text, tool_call
@@ -157,6 +159,14 @@ def test_a_handle_that_is_made_but_not_shown_is_not_noted(sess, call):
     """The transcript, on by default, describes each new handle for its own use."""
     assert sess.transcript is not None
     put(sess, "x", UNTRUSTED)
+    assert call.handles == {}
+
+
+def test_what_a_host_asks_the_store_for_is_not_noted(sess, call):
+    h = put(sess, "x", UNTRUSTED)
+    call.verdict_of = lambda hid: "clean"
+    for summary in (sess.handles[h.id], sess.store.manifest()[h.id], sess.store.summary(h.id)):
+        assert summary == h.view() and not {"trust", "screen"} & summary.keys()
     assert call.handles == {}
 
 
@@ -444,6 +454,73 @@ def test_inspect_handle(sess, call, label, id):
     assert call.only_handles is True
 
 
+def _busy(sess):
+    """Whether a script could not start now: they run in another thread, under this lock."""
+    got = []
+
+    def attempt():
+        got.append(sess.io_lock.acquire(blocking=False))
+        if got[0]:
+            sess.io_lock.release()
+
+    thread = threading.Thread(target=attempt)
+    thread.start()
+    thread.join()
+    return got == [False]
+
+
+@pytest.mark.parametrize("in_place", [True, False])
+@pytest.mark.parametrize("value", ["fine", {"a": "fine"}])
+def test_inspect_does_not_show_what_replaced_a_checked_file(sess, call, monkeypatch, value,
+                                                            in_place):
+    h = put(sess, value, TRUSTED)
+    real = sess.store.verify
+
+    def verify(handle_id):
+        path = real(handle_id)
+        planted = path if in_place else sess.root / "planted"
+        planted.write_text("PLANTED")
+        os.replace(planted, path)
+        return path
+
+    monkeypatch.setattr(sess.store, "verify", verify)
+    with pytest.raises(HandleTamperedError):
+        inspect_handle(sess, h.id)
+    assert call.only_handles is False
+
+
+@pytest.mark.parametrize(("value", "steps"), [
+    ("text", ["trust_of", "verify", "verify_file"]),
+    ({"a": 1}, ["trust_of", "verify", "verify_file"]),
+    (pd.DataFrame({"a": [1]}), ["trust_of", "verify", "inspect_dataframe"]),
+    (b"\0", ["trust_of", "verify"])], ids=["text", "json", "frame", "binary"])
+def test_no_script_runs_while_a_handle_is_inspected(sess, monkeypatch, value, steps):
+    h = put(sess, value, TRUSTED)
+    busy = []
+    for name in steps:
+        def spy(*args, _real=getattr(sess.store, name), **kw):
+            busy.append(_busy(sess))
+            return _real(*args, **kw)
+        monkeypatch.setattr(sess.store, name, spy)
+    with bind_call(CallTrust(REPORTED)):
+        inspect_handle(sess, h.id)
+    assert len(busy) >= len(steps) and all(busy)
+    busy.clear()
+    inspect_handle(sess, h.id)
+    assert busy and not any(busy)       # as ever without a call, so also during a quarantine
+
+
+def test_inspect_works_during_a_quarantine_only_without_a_call(sess, monkeypatch):
+    def quarantined():
+        raise SandboxQuarantinedError("quarantined")
+
+    h = put(sess, "text", TRUSTED)
+    monkeypatch.setattr(sess.sandbox, "check_quarantine", quarantined, raising=False)
+    assert inspect_handle(sess, h.id)["preview"] == "text"
+    with bind_call(CallTrust(REPORTED)), pytest.raises(SandboxQuarantinedError):
+        inspect_handle(sess, h.id)
+
+
 def test_a_view_of_a_frame_or_an_upload_has_text_of_its_own(sess, call):
     """Column names, and a file name."""
     frame = put(sess, pd.DataFrame({"say this": [1]}), UNTRUSTED)
@@ -524,6 +601,25 @@ def test_a_tool_that_returns_the_summary_of_a_handle(small, bound):
         [content] = make_spill_parser(small, "mail")(summary)
         assert json.loads(content.text) == h.summary()
     assert call.handles == {h.id: UNTRUSTED} and call.only_handles is True
+
+
+@pytest.mark.parametrize("value", ["x", "\u00e9" * 1900], ids=["short", "cut to fit"])
+@pytest.mark.parametrize(("before", "after"), [(None, "clean"), ("clean", None)])
+def test_a_summary_is_known_even_if_the_handle_is_screened_meanwhile(small, value, before, after):
+    h = put(small, value, UNTRUSTED)
+    with bind_call(CallTrust(UNTRUSTED, verdict_of=lambda hid: before)) as call:
+        summary = h.summary()
+        call.verdict_of = lambda hid: after
+        [content] = make_spill_parser(small, "mail")(summary)
+        assert json.loads(content.text) == h.summary()
+    assert call.handles == {h.id: UNTRUSTED} and call.only_handles is True
+
+
+def test_the_label_in_a_returned_summary_is_not_believed(small):
+    h = put(small, "x", UNTRUSTED)
+    with bind_call(CallTrust(UNTRUSTED)):
+        [content] = make_spill_parser(small, "mail")(h.view() | {"trust": TRUSTED})
+    assert json.loads(content.text) == h.view() | {"trust": UNTRUSTED}
 
 
 def test_an_id_that_a_script_chose_is_text_of_its_own(small):
@@ -609,7 +705,9 @@ def test_without_a_call_nothing_changes(tmp_path):
             tools["read_file"]("a.txt"), tools["read_file"]("handles/h1.txt"),
             tools["read_file"]("a.txt", start_line=0),
             tools["edit_file"]("a.txt", "one", "two"),
-            tools["search"]("needle", context=1), tools["search"]("absent"),
+            # ripgrep has no fixed order of files
+            sorted(tools["search"]("needle", context=1), key=lambda hit: hit["file"]),
+            tools["search"]("absent"),
             tools["list_files"]("handles"),
             tools["inspect_handle"]("h1"), tools["inspect_handle"]("h2", stats=True),
             tools["run_python"](code="print(1); save('mine', 'x')"),

@@ -38,6 +38,8 @@ from .trust import claim_only_handles, current_call
 
 _log = logging.getLogger(__name__)
 
+_MAX_LABEL_CHARS = 20  # of a trust label or a verdict
+
 
 def _is_text(item: Any) -> bool:
     return isinstance(item, Content) and isinstance(item.text, str)
@@ -166,18 +168,21 @@ class _Spiller:
         return self.value(_payload(text), raw=text)
 
     def described_handle(self, obj: Any) -> Handle | None:
-        """The handle of this session whose summary ``obj`` is, exactly: with the trust label if
-        it was made during this call, without if before. The model gets the handle's own, never
-        ``obj``: a lookalike must not carry anything into context."""
+        """The handle of this session whose summary ``obj`` is, exactly. During a call that has a
+        ``CallTrust`` it may have any ``trust`` and ``screen``, or none: the handle can have been
+        screened since. The model gets the handle's own summary, never ``obj``: a lookalike must
+        not carry anything into context."""
         if type(obj) is not dict or not isinstance(obj.get("id"), str):
             return None
         handle = self.session.store.find(obj["id"])
         if handle is None:
             return None
-        call = current_call()
+        labels = {}
+        if current_call() is not None:   # a long summary was cut to leave room for just these
+            labels = {key: obj[key] for key in ("trust", "screen")
+                      if isinstance(obj.get(key), str) and len(obj[key]) <= _MAX_LABEL_CHARS}
         try:
-            same = obj == handle.view() or (call is not None and obj == handle.view(call=call))
-            return handle if same else None
+            return handle if obj == handle.view(labels=labels) else None
         except Exception:  # noqa: BLE001 - values that cannot be compared
             return None
 
