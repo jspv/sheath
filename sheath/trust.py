@@ -109,15 +109,21 @@ def _own_label(fn: Any) -> str | None:
 
 # --- the host's tools -------------------------------------------------------------------------
 
-# Given a call's arguments, whether what this call returns is trusted. Only True counts. An
-# argument the model left out is not in the dict.
+# Given a call's arguments, whether what this call returns is trusted. Only True counts.
 TrustRule = Callable[[dict[str, Any]], bool]
 
 
 @dataclass(frozen=True)
 class ToolTrust:
     """Which of an agent's tools the host trusts. All names are exact; one that no tool has does
-    nothing. A tool with a rule is judged by the rule alone."""
+    nothing. A tool with a rule is judged by the rule alone.
+
+    A rule gets the arguments the model gave. One that it left out is absent from the dict, though
+    the tool may have a default for it: test for the value you want, never for the absence of a
+    bad one. A rule for an MCP tool is asked only if the server gets every argument, so not about
+    a call with one that the tool's schema does not name, even if the host allowed it with
+    ``additional_tool_argument_names``, or with a name the framework keeps for itself (``session``,
+    ``options``, ``conversation_id``, ...). Such a call is untrusted."""
 
     tools: tuple[str, ...] = ()                                          # the host's tools
     mcp_tools: Mapping[str, tuple[str, ...]] = field(default_factory=dict)   # by server name
@@ -177,11 +183,14 @@ def call_label(function: FunctionTool, arguments: Any) -> str:
     if not isinstance(properties, Mapping):
         properties = {}
     key: str | tuple[str, str]
-    if _is_mcp(function, properties):
+    mcp = _is_mcp(function, properties)
+    if mcp:
         server = getattr(function, "sheath_mcp_server", None)
-        # MAF's private name for the tool's name before tool_name_prefix. Read only here.
-        name = properties.get("_mcp_remote_name")
-        if not (isinstance(server, str) and server and isinstance(name, str) and name):
+        # MAF's private names for the tool's name before tool_name_prefix, and for the mark that
+        # it is a tool and not one of the server's prompts. Read only here.
+        name, is_tool = properties.get("_mcp_remote_name"), properties.get("_mcp_is_tool")
+        if not (isinstance(server, str) and server and isinstance(name, str) and name
+                and is_tool is True):
             return UNTRUSTED
         key, listed = (server, name), name in trust.mcp_tools.get(server, ())
     else:
@@ -191,7 +200,7 @@ def call_label(function: FunctionTool, arguments: Any) -> str:
         listed = key in trust.tools or properties.get("source_integrity") == TRUSTED
     rule = trust.rules.get(key)
     if rule is not None:
-        listed = _passes(rule, key, arguments)
+        listed = _passes(rule, key, arguments, function if mcp else None)
     return TRUSTED if listed else UNTRUSTED
 
 
@@ -201,8 +210,24 @@ def _is_mcp(function: FunctionTool, properties: Mapping[str, Any]) -> bool:
             or any(isinstance(key, str) and key.startswith("_mcp") for key in properties))
 
 
-def _passes(rule: TrustRule, key: str | tuple[str, str], arguments: Any) -> bool:
-    """Whether ``rule`` returns True, and nothing else, for a copy of ``arguments``."""
+def _sends_all(function: FunctionTool, arguments: Mapping[str, Any]) -> bool:
+    """Whether the server gets every one of ``arguments`` in a call to the MCP tool ``function``.
+    MAF drops some without a word, so the model could show a rule one thing and the server
+    another. What is inside an argument is sent as it is. Raises if MAF's list is gone."""
+    from agent_framework import _mcp  # local: heavy; loaded by now, as there is an MCP tool
+
+    properties = function.parameters().get("properties")
+    declared = set(properties) if isinstance(properties, Mapping) else set()
+    # A parameter of the function itself takes the argument of that name, or replaces it: ``ctx``.
+    own = {p.name for p in inspect.signature(function.func).parameters.values()
+           if p.kind is not p.VAR_KEYWORD}
+    return set(arguments) <= declared - _mcp._MCP_FRAMEWORK_DENYLIST - own
+
+
+def _passes(rule: TrustRule, key: str | tuple[str, str], arguments: Any,
+            mcp_function: FunctionTool | None) -> bool:
+    """Whether ``rule`` returns True, and nothing else, for a copy of ``arguments``.
+    ``mcp_function`` is the tool if it is an MCP server's."""
     try:
         if arguments is None:
             arguments = {}
@@ -210,6 +235,10 @@ def _passes(rule: TrustRule, key: str | tuple[str, str], arguments: Any) -> bool
             arguments = arguments.model_dump(exclude_unset=True)   # what the function is given
         if not isinstance(arguments, Mapping):
             raise TypeError("arguments that are not a mapping")
+        if mcp_function is not None and not _sends_all(mcp_function, arguments):
+            _log.warning("the trust rule for %s was not asked, as the server would not get every "
+                         "argument: the call is untrusted", key)
+            return False
         result: Any = rule(copy.deepcopy(dict(arguments)))
         if inspect.iscoroutine(result):
             result.close()

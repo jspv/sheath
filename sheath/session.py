@@ -209,7 +209,9 @@ class Session:
 
         ``trust_rules`` decide per call whether one of the top agent's tools is trusted: a
         function of the call's arguments, by a host tool's name or by ``(server, tool)`` for an
-        MCP tool. They go before the lists in ``config.screen`` (``sheath.trust.ToolTrust``)."""
+        MCP tool. They go before the lists in ``config.screen``. An argument the model left out
+        is absent from the dict: test for the value you want, never for the absence of a bad one.
+        See ``sheath.trust.ToolTrust``."""
         tool_trust = ToolTrust(tools=config.screen.trusted_tools,
                                mcp_tools=config.screen.trusted_mcp_tools,
                                rules={} if trust_rules is None else trust_rules)
@@ -868,10 +870,16 @@ class Session:
             providers.append(MessagingProvider(self.delegation, message_node, **msg_kw))
         builtin = self.tools(*bundles, overrides=prompt_overrides)
         trust = _trust or (ToolTrust() if _agent_path else self.tool_trust)
+        ambiguous = _ambiguous_servers([t for t in tools or [] if looks_like_mcp(t)])
+        if ambiguous:
+            _log.warning("more than one MCP server is named %s: none of their tools is trusted",
+                         " or ".join(sorted(ambiguous)))
         external: list = []
         for tool in tools or []:
             if looks_like_mcp(tool):
-                external.extend(await self._attach_mcp(tool, agent=_mcp_agent, trust=trust))
+                external.extend(await self._attach_mcp(
+                    tool, agent=_mcp_agent,
+                    trust=None if _server_name(tool) in ambiguous else trust))
             else:
                 external.append(spill_tool(self, tool, trust))
         external.extend(_prebuilt_tools or [])
@@ -1048,7 +1056,8 @@ class Session:
         """Connect an MCP server, attach the spill parser, capture its status, own its lifecycle.
 
         ``agent`` tags the server's status events with the sub-agent that owns it. ``trust`` is
-        what that agent trusts. Its settings go by the server's name, so without one nothing is.
+        what that agent trusts; ``None``: nothing. Its settings go by the server's name, so
+        nothing is trusted of one that has none.
         """
         from .mcp_status import inject_progress_tokens, install_status_wrappers
         from .spill import make_spill_parser
@@ -1063,8 +1072,7 @@ class Session:
             raise RuntimeError(f"failed to connect MCP server {server!r}: {e}") from e
         # Register before the parser loop so aclose() still closes this server if the loop raises.
         self._mcp_connected.append(tool)
-        name = getattr(tool, "name", None)
-        name = name if isinstance(name, str) else ""
+        name = _server_name(tool)
         trust = (trust or ToolTrust()).for_server(name)
         if self._mcp_trust.setdefault(id(tool), trust) != trust:
             # The agents share its function objects, so one's settings would be the other's too.
@@ -1141,6 +1149,21 @@ def _quiet_mcp_omission_warnings() -> None:
     mcp_logger = logging.getLogger("agent_framework._mcp")
     if not any(isinstance(f, _MinLimitOmissionToDebug) for f in mcp_logger.filters):
         mcp_logger.addFilter(_MinLimitOmissionToDebug())
+
+
+def _server_name(tool: Any) -> str:
+    """The name that trust settings know the MCP server ``tool`` by; "" if it has none."""
+    name = getattr(tool, "name", None)
+    return name if isinstance(name, str) else ""
+
+
+def _ambiguous_servers(servers: list) -> set[str]:
+    """The names that several of these MCP servers have. A trust setting for such a name does not
+    say which of them is meant, and one could pass for another."""
+    by_name: dict[str, set[int]] = {}
+    for server in servers:
+        by_name.setdefault(_server_name(server), set()).add(id(server))
+    return {name for name, objects in by_name.items() if name and len(objects) > 1}
 
 
 def _every_mcp_function(tool: Any, visible: list) -> list:

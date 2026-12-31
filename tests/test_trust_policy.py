@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import functools
+import json
 import logging
 import sys
 from pathlib import Path
@@ -24,7 +25,7 @@ from sheath.testing import RecordingChatClient, StubChatClient, text, tool_call
 from sheath.tools.registry import build_tools
 from sheath.trust import DERIVED, REPORTED, TRUSTED, UNTRUSTED, ToolTrust, call_label
 
-_FIXTURE = str(Path(__file__).parent / "fixtures" / "mcp_deferred_server.py")
+_FIXTURES = Path(__file__).parent / "fixtures"
 
 
 def session(tmp_path, *, rules=None, mcp=None, tools=(), **kw):
@@ -39,6 +40,18 @@ def host_tool(name="query", **properties):
     return FunctionTool(func=fn, name=name, additional_properties=properties)
 
 
+_SCHEMA = {"type": "object", "properties": {"q": {}, "path": {}}}
+
+
+def mcp_function(remote, *, name=None, schema=None, **properties):
+    """A tool as MAF makes it for one that a server calls ``remote``."""
+    async def call(**arguments) -> str:
+        return "answer"
+    return FunctionTool(func=call, name=name or remote, input_model=schema or _SCHEMA,
+                        additional_properties={"_mcp_remote_name": remote, "_mcp_is_tool": True,
+                                               **properties})
+
+
 def labelled(tmp_path, fn, arguments=None, **trust):
     """The label of a call to ``fn`` once a session with these settings has wrapped it."""
     return call_label(spill_tool(session(tmp_path), fn, ToolTrust(**trust)), arguments)
@@ -47,9 +60,9 @@ def labelled(tmp_path, fn, arguments=None, **trust):
 class FakeMCP:
     """MAF's MCP tool as sheath sees it. ``offered``: the names the server gives its tools."""
 
-    def __init__(self, name, *offered, prefix="", properties=None):
+    def __init__(self, name, *offered, prefix="", schema=None, properties=None):
         self.name, self.offered, self.prefix = name, list(offered), prefix
-        self.properties = properties or {}
+        self.schema, self.properties = schema, properties or {}
         self.functions: list[FunctionTool] = []
 
     async def connect(self):
@@ -59,8 +72,8 @@ class FakeMCP:
         have = {ft.name for ft in self.functions}
         for remote in self.offered:
             if self.prefix + remote not in have:
-                self.functions.append(host_tool(self.prefix + remote,
-                                                _mcp_remote_name=remote, **self.properties))
+                self.functions.append(mcp_function(remote, name=self.prefix + remote,
+                                                   schema=self.schema, **self.properties))
 
     async def close(self):
         pass
@@ -382,7 +395,7 @@ def test_an_mcp_tool_cannot_declare_itself_trusted(tmp_path):
 
     on_agent(tmp_path, body, tools=[FakeMCP("graph", "a", properties=properties)])
     # Nor one that sheath did not connect, or that a host passes on its own.
-    loose = host_tool("a", _mcp_remote_name="a", **properties)
+    loose = mcp_function("a", **properties)
     assert call_label(loose, {}) == UNTRUSTED
     assert labelled(tmp_path / "2", loose, {}, tools=("a",),
                     rules={"a": lambda args: True}) == UNTRUSTED
@@ -393,12 +406,135 @@ def test_an_mcp_tool_cannot_declare_itself_trusted(tmp_path):
 def test_an_mcp_tool_without_the_servers_name_for_it_is_untrusted(tmp_path, remote):
     async def body(sess, functions):
         functions["a"].additional_properties = (
-            remote if remote is None else {**remote, "source_integrity": "trusted"})
+            remote if remote is None else {"_mcp_is_tool": True, **remote,
+                                           "source_integrity": "trusted"})
         assert labels(functions, "a") == [UNTRUSTED]
 
     on_agent(tmp_path, body, tools=[FakeMCP("graph", "a")],
              settings={"tools": ("a",), "mcp": {"graph": ("a", "")},
                        "rules": {"a": lambda args: True}})
+
+
+@pytest.mark.parametrize("is_tool", [None, False, 1, "yes"])
+def test_a_prompt_is_not_the_listed_tool_of_the_same_name(tmp_path, is_tool):
+    """MAF makes a function of a server's prompt too, without the mark that it is a tool."""
+    async def body(sess, functions):
+        for name in ("a", "b"):
+            if is_tool is None:
+                del functions[name].additional_properties["_mcp_is_tool"]
+            else:
+                functions[name].additional_properties["_mcp_is_tool"] = is_tool
+        assert labels(functions, "a", "b") == [UNTRUSTED] * 2
+
+    on_agent(tmp_path, body, tools=[FakeMCP("graph", "a", "b")],
+             settings={"mcp": {"graph": ("a",)}, "rules": {("graph", "b"): lambda args: True}})
+
+
+def test_servers_with_the_same_name_have_no_trusted_tools(tmp_path, caplog):
+    """A setting for ``graph`` does not say which of them is meant."""
+    twins = [FakeMCP("graph", "a", "b", prefix=prefix) for prefix in ("g_", "m_")]
+    other = FakeMCP("mail", "a")
+
+    async def body(sess, functions):
+        assert labels(functions, "g_a", "m_a", "g_b", "m_b") == [UNTRUSTED] * 4
+        assert labels(functions, "a") == [TRUSTED]
+        await twins[0].load_tools()
+        assert labels(functions, "g_a", "g_b") == [UNTRUSTED] * 2
+
+    on_agent(tmp_path, body, tools=[*twins, other],
+             settings={"mcp": {"graph": ("a",), "mail": ("a",)},
+                       "rules": {("graph", "b"): lambda args: True}})
+    [warning] = [r for r in caplog.records if r.name.startswith("sheath")]
+    assert "graph" in warning.getMessage() and "mail" not in warning.getMessage()
+
+
+def test_servers_of_two_agents_can_have_the_same_name(tmp_path, caplog):
+    client = RecordingChatClient([text("done")])
+    spec = SubagentSpec(description="d", client=client, tools=(FakeMCP("graph", "a", "b"),),
+                        trust=ToolTrust(mcp_tools={"graph": ("b",)}))
+
+    async def body(sess, functions):
+        await sess.delegation.node("helper").agent.run("go")
+        assert labels(functions, "a", "b") == [TRUSTED, UNTRUSTED]
+        assert labels(sent(client), "a", "b") == [UNTRUSTED, TRUSTED]
+
+    on_agent(tmp_path, body, subagents={"helper": spec}, tools=[FakeMCP("graph", "a", "b")],
+             settings={"mcp": {"graph": ("a",)}})
+    assert "graph" not in caplog.text
+
+
+@pytest.mark.parametrize("arguments, label", [
+    ({"site_id": "hr"}, TRUSTED),
+    ({"where": {"site": "hr"}}, TRUSTED),                    # nested: sent as it is
+    ({}, TRUSTED),
+    ({"site": "hr", "site_id": "evil"}, UNTRUSTED),          # not a parameter
+    ({"conversation_id": "hr", "site_id": "evil"}, UNTRUSTED),   # one, but MAF keeps the name
+    ({"session": "hr"}, UNTRUSTED),
+    ({"ctx": "hr", "site_id": "evil"}, UNTRUSTED),           # replaced by the call's context
+    ({"_meta": {"site": "hr"}}, UNTRUSTED),
+])
+def test_a_rule_judges_only_what_a_real_server_gets(tmp_path, caplog, arguments, label):
+    """The model could show the rule one site and the server another."""
+    seen, asked = [], []
+
+    @function_middleware
+    async def middleware(context, call_next):
+        seen.append(call_label(context.function, context.arguments))
+        await call_next()
+        seen.append(json.loads(json.loads(context.result[0].text)["result"]))
+
+    def rule(args):
+        asked.append(args)
+        return True
+
+    async def body(sess, functions):
+        pass
+
+    server = MCPStdioTool(name="echo", command=sys.executable,
+                          args=[str(_FIXTURES / "mcp_echo_server.py")])
+    on_agent(tmp_path, body, tools=[server], middleware=[middleware],
+             script=[tool_call("ask", arguments, "c1")],
+             settings={"rules": {("echo", "ask"): rule}})
+    assert seen[0] == label
+    assert asked == ([arguments] if label == TRUSTED else [])
+    # Untrusted here is no more than was needed: the server did not get all of it.
+    assert (seen[1] == arguments) is (label == TRUSTED)
+    assert ("evil" in caplog.text, "'hr'" in caplog.text) == (False, False)
+    assert ("trust rule" in caplog.text) is (label == UNTRUSTED)
+
+
+@pytest.mark.parametrize("schema", [
+    {"type": "object"}, {"type": "object", "properties": {}}, {"properties": None},
+    {"properties": ["path"]}, {"type": "object", "additionalProperties": True},
+    {"allOf": [{"properties": {"path": {}}}]}, {"patternProperties": {"pa.*": {}}}])
+def test_a_rule_is_not_asked_when_the_schema_has_no_such_property(tmp_path, schema):
+    """MAF sends only what ``properties`` names, whatever else the schema allows."""
+    async def body(sess, functions):
+        assert labels(functions, "a", arguments={"path": "/hr"}) == [UNTRUSTED]
+        assert labels(functions, "a", arguments={}) == [TRUSTED]
+
+    on_agent(tmp_path, body, tools=[FakeMCP("graph", "a", schema=schema)],
+             settings={"rules": {("graph", "a"): lambda args: True}})
+
+
+def test_a_listed_tool_is_trusted_whatever_its_arguments(tmp_path):
+    async def body(sess, functions):
+        assert labels(functions, "a", arguments={"other": 1}) == [TRUSTED]
+
+    on_agent(tmp_path, body, tools=[FakeMCP("graph", "a")], settings={"mcp": {"graph": ("a",)}})
+
+
+@pytest.mark.parametrize("names", [None, ["session"]])
+def test_without_the_frameworks_list_of_kept_names_a_rule_trusts_nothing(tmp_path, monkeypatch,
+                                                                       names):
+    if names is None:
+        monkeypatch.delattr("agent_framework._mcp._MCP_FRAMEWORK_DENYLIST")
+    else:
+        monkeypatch.setattr("agent_framework._mcp._MCP_FRAMEWORK_DENYLIST", names)
+    ft = mcp_function("a")
+    ft.sheath_mcp_server = "graph"
+    ft.sheath_trust = ToolTrust(rules={("graph", "a"): lambda args: True})
+    assert call_label(ft, {"path": "/hr"}) == UNTRUSTED
 
 
 @pytest.mark.parametrize("name", [None, "", 7])
@@ -416,7 +552,7 @@ def test_a_server_without_a_usable_name_is_untrusted(tmp_path, name):
 
 
 def test_a_real_server_with_a_name_prefix_and_a_tool_added_later(tmp_path):
-    server = MCPStdioTool(name="deferred", command=sys.executable, args=[_FIXTURE],
+    server = MCPStdioTool(name="deferred", command=sys.executable, args=[str(_FIXTURES / "mcp_deferred_server.py")],
                           tool_name_prefix="d")
 
     def by_remote_name():
