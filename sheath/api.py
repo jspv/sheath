@@ -18,6 +18,7 @@ from .status import StatusEvent
 from .behaviors import Behaviors
 from .prompts import PromptOverrides
 from .screen import ContentScreen, check_screen
+from .screen_judge import JudgeScreen
 from .session import check_behavior_types
 from .subagents import SpawnPolicy, SubagentSpec
 from .trust import ToolTrust, TrustRule
@@ -120,7 +121,8 @@ class Sheath:
         """``transcript_redact`` is applied to every string the session transcript records,
         after sheath's own redaction (``SheathConfig.transcript``). ``trust_rules`` decide per
         call whether a tool's result is trusted, and ``screen`` scans what is not
-        (``SheathConfig.screen``): see ``Session.create``."""
+        (``SheathConfig.screen``): see ``Session.create``. A ``JudgeScreen`` without a client gets
+        one from ``client_factory``, or the built-in OpenAI client if ``client`` is not given."""
         check_behavior_types(behaviors, prompt_overrides)
         if transcript_redact is not None and not callable(transcript_redact):
             raise TypeError("transcript_redact must be a function that takes and returns a string")
@@ -157,6 +159,8 @@ class Sheath:
         self._transcript_redact = transcript_redact
         self._trust_rules = trust_rules
         self._screen = screen
+        # The judge with a client made here, and the event loop it is for.
+        self._judge: tuple[asyncio.AbstractEventLoop, JudgeScreen] | None = None
         # The secrets a profile declares, read anew for each conversation: kept out of transcripts.
         self._secrets: Callable[[], Iterable[str]] = tuple
 
@@ -173,6 +177,31 @@ class Sheath:
             return None
 
         return _default_openai_client
+
+    def _session_screen(self) -> ContentScreen | None:
+        """The screen for a new session. A judge without a client gets one, made once for each
+        event loop: the client's open connections cannot be used in another. ``ValueError`` if it
+        cannot have one."""
+        judge = self._screen
+        if not isinstance(judge, JudgeScreen) or not self.config.screen.enabled:
+            return judge
+        if judge.client is None:
+            loop = asyncio.get_running_loop()
+            if self._judge is None or self._judge[0] is not loop:
+                factory = self._subagent_client_factory()
+                if judge.model is None:
+                    raise ValueError("the JudgeScreen has no model: name a small one, "
+                                     "JudgeScreen(model=...)")
+                if factory is None:
+                    raise ValueError(
+                        "the JudgeScreen has no client, and a Sheath with a client of yours cannot "
+                        "make one: pass client_factory=..., or JudgeScreen(client, model)")
+                self._judge = loop, judge.with_client(factory(judge.model))
+            judge = self._judge[1]
+        if judge.client is self._client:
+            raise ValueError("the JudgeScreen has the agent's own client: give it another one, "
+                             "or have client_factory return a new client for each call")
+        return judge
 
     def _merged_agent_kwargs(self, override: dict[str, Any] | None) -> dict[str, Any]:
         """Per-call ``agent_kwargs`` win key by key; ``default_options`` merge one level down."""
@@ -371,7 +400,7 @@ class Sheath:
             client_factory=self._subagent_client_factory(),
             subagent_middleware=self._subagent_middleware,
             secrets=self._secrets(), transcript_redact=self._transcript_redact,
-            trust_rules=self._trust_rules, screen=self._screen)
+            trust_rules=self._trust_rules, screen=self._session_screen())
 
     async def agui_stream(self, input_data: dict, *, tools: list | None = None,
                           **agui_kwargs: Any) -> AsyncIterator[Any]:

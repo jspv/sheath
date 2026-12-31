@@ -15,6 +15,7 @@ from .sandbox import (ExecResult, LocalSubprocessSandbox, NoSandboxIsolationWarn
                       SandboxRuntimeUnavailable)
 from .sandbox_container import ContainerSandbox
 from .screen import ContentScreen, ScreenUnavailable, Verdict
+from .screen_judge import JudgeScreen
 from .session import Session
 from .conversation import Conversation
 from .manager import SessionManager
@@ -32,7 +33,7 @@ __version__ = "0.6.1"
 __all__ = [
     "Sheath", "Result", "solve", "ToolFactory", "tool_factory",
     "FetchConfig", "SheathConfig", "SandboxConfig", "ScreenConfig",
-    "ContentScreen", "ScreenUnavailable", "ToolTrust", "Verdict",
+    "ContentScreen", "JudgeScreen", "ScreenUnavailable", "ToolTrust", "Verdict",
     "Handle", "HandleStore", "InputTree",
     "PathEscapesRootError", "safe_path",
     "OnPublish", "PublishedFile", "PublishError",
