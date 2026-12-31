@@ -37,6 +37,10 @@ verify = true
 # [documents]
 # ocr = true   # for scanned documents read with read_document
 
+# [screen]   # scan text from untrusted tools for planted instructions; needs sheath[screen]
+# enabled = true
+# on_flag = "withhold"
+
 # [tools]
 # python = ["tools.my_tools:lookup"]   # needs tools/__init__.py and tools/my_tools.py here
 

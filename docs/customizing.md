@@ -24,6 +24,7 @@ Contents:
 10. [Moving a workload from a coding-agent session](#10-moving-a-workload-from-a-coding-agent-session)
 11. [Pinning a profile: sheath.lock](#11-pinning-a-profile-sheathlock)
 12. [Testing a profile: sheath test](#12-testing-a-profile-sheath-test)
+13. [The content screen](#13-the-content-screen)
 
 ## 1. Start a profile
 
@@ -259,6 +260,9 @@ The model, and any content it reads, decides when to call it and with what argum
 profiles whose code you would run yourself, and write each tool as if its caller were an
 adversary (section 9).
 
+`[tools] trusted` and `[tools.trust_rules]` say which of these tools the content screen need not
+scan (section 13).
+
 ### Your own `tools/` package
 
 ```
@@ -337,6 +341,9 @@ description = "Read-only sales data."
   filter, and a stdio server's `command` runs as a program on the host, outside the sandbox.
   Declare only servers you trust, and set `allowed_tools` to what the agent needs.
 
+`trusted_tools` and `[mcp.<name>.trust_rules]` say what the content screen need not scan
+(section 13).
+
 For anything the table cannot express (a `header_provider`, progressive disclosure), build the
 tool in Python and reference it: put `github = tool_factory(lambda: MCPStdioTool(...))` in
 `tools/servers.py` and list `"tools.servers:github"`. Always wrap a server in `tool_factory`.
@@ -403,7 +410,8 @@ A role may also declare `[mcp.<name>]` servers. **A role inherits nothing** from
 no behaviors, overrides, tools or MCP servers unless its own file declares them, and the
 `instructions/` folder applies to the top agent only. `agents/` may hold only `<name>.toml`
 files and their `<name>.md` prompts. `description` is what the top agent reads when choosing a
-role, so make each one distinct.
+role, so make each one distinct. With the content screen on, a role's tools are scanned too, and it
+says in its own file which of them it trusts (section 13).
 
 A role writes only in its own folder `agents/<name>/` and its `write_to` paths; it reads the
 whole workspace. The `local` sandbox does not hold `run_python` to that (section 9).
@@ -449,12 +457,16 @@ pip_packages = ["scipy"]
 timeout_s = 20
 max_bytes = 10000000
 # allow_private_hosts = ["data.internal"]   # exempt internal hosts: prints a notice
+# trusted_hosts = ["wiki.example.com"]      # pages the content screen need not scan (section 13)
 
 [search]          # web_search / web_extract; the key comes from TAVILY_API_KEY only
 max_results = 5
 
 [documents]       # read_document
 ocr = false
+
+[screen]          # the content screen (section 13); needs the screen extra
+enabled = true
 ```
 
 `[limits]` takes every `SheathConfig` field except `model` (set in `[model]`), `root_dir` (set
@@ -546,7 +558,7 @@ warnings](../README.md#incomplete-runs-and-warnings).
 
 `load_profile` returns a frozen `Profile` (`root`, the resolved folder; `name`, `description`, `model`, `bundles`,
 `behaviors`, `config`, `agent_instructions`, `prompt_overrides`, `tools`, `mcp`, `subagents`,
-`spawn`, `notices`). Inspect it, or adjust it with `dataclasses.replace`, before building.
+`spawn`, `judge_model`, `classifier`, `trusted`, `trust_rules`, `notices`). Inspect it, or adjust it with `dataclasses.replace`, before building.
 It is shallowly frozen: `profile.config` is a mutable `SheathConfig` shared by every `Sheath`
 built from that `Profile`, so never set an attribute on it; vary it with
 `dataclasses.replace(profile, config=dataclasses.replace(profile.config, ...))`.
@@ -564,13 +576,16 @@ value is used. What only Python can supply:
 - `client=`: a ready chat client (the profile's client is then not built); `client_factory=`
   replaces only the factory used for sub-agents.
 - `subagent_middleware=`: per-sub-agent middleware, for a host's policy or audit layer.
+- `screen=` and `trust_rules=`: a [content screen](content-screen.md) of your own and the rules for
+  it, in place of the profile's (section 13).
 - `transcript_redact=`: a function applied to every string the
   [transcript](../README.md#session-transcript) records, to remove what sheath cannot know is
   sensitive.
 - `agent_kwargs=`: extra options for the agent (`middleware`, `context_providers`,
   `loop_max_iterations`, `default_options`). This one **merges** over the profile's, key by key.
 
-Note that `tools=` replaces the profile's tools **and** its MCP servers. To add tools to the
+Note that `tools=` replaces the profile's tools **and** its MCP servers, and drops the profile's
+trust marks and rules with them. To add tools to the
 profile's, pass them per call (`agent.solve(task, tools=[...])`, `agent.aopen(id, tools=[...])`).
 Likewise `subagents=` replaces the profile's roles and `spawn=` its `[spawn]`.
 
@@ -613,7 +628,8 @@ Each of these is true today, whatever the profile says. Each comes with what to 
 4. **MCP servers make their own network calls, which the egress guard does not filter**, and a
    stdio server is a program running on the host, outside the sandbox. Declare only servers you
    trust, limit them with `allowed_tools`, and give them credentials
-   scoped to what the agent needs.
+   scoped to what the agent needs. What they return, such as a mail, can hold instructions meant
+   for the agent; section 13 has a filter for that.
 5. **`read_document` parses files with Docling in the host process.** When isolation matters,
    read untrusted uploads inside `run_python` instead, and leave the `web` bundle (which holds
    `read_document`) out of agents that handle them.
@@ -711,6 +727,8 @@ changed. It records:
   a server, and the package behind each installed-package tool;
 - **the effective configuration**, defaults included, as dotted keys (`sandbox.backend`,
   `limits.max_output_tokens`, `fetch.allowed_schemes`, ...), and each agent's model;
+- **the content screen's settings**, but only those that differ from the default: `screen.*`,
+  `fetch.trusted_hosts`, and what each agent trusts (section 13);
 - **each agent** (the top agent and every role in `agents/`): its own instructions as the
   profile gives them, each fragment, the instructions it is sent, its tools (name, source,
   description, schema) and its `write_to`;
@@ -781,8 +799,9 @@ To accept these changes: sheath lock my-agent
   `behaviors.todos` turned on, a changed or added file under `tools/`, `spawn` enabled or
   widened, a role added, a role's `can_spawn` turned on, its `write_to` or `message_to`
   widened or its time limit made longer, any change to an MCP
-  declaration, and any override of a protective fragment. Never accept a `!` line you have not
-  read.
+  declaration, any change to the content screen or to what it trusts (except its `timeout_s` and
+  `scan_whole_bytes`), and any override of a protective fragment. Never accept a `!` line you have
+  not read.
 - **Then the other changes**, marked `~` (changed), `+` (added) or `-` (removed), by kind:
   config, prompt, tool, mcp, code, model. A prompt line points at `--diff` for the text.
 - **Each line names its source where it can be told**: the file the change came from
@@ -1151,3 +1170,102 @@ keep, and the kept workspaces show what each case did.
 ```bash
 sheath test my-agent --json > sheath-test.json
 ```
+
+## 13. The content screen
+
+The content screen scans text from sources you don't trust, such as mail and web pages, before the
+model reads it, and tells the model when it finds what looks like planted instructions. It is off by
+default. It is a filter that guesses, not a security boundary.
+[The content screen](content-screen.md) says how it works, how well, and what it does not do. This
+section shows how to set it up in a profile.
+
+```bash
+pip install "sheath[screen]"
+sheath-prefetch-screen        # once on each machine: downloads the classifier, about 142 MB
+```
+
+```toml
+# sheath.toml
+[screen]
+enabled = true
+# on_flag = "withhold"        # default "annotate": the model gets the text with a notice
+# on_error = "pass"           # default "withhold": text that could not be checked is held back
+# trust_inputs = true         # default false: uploads are scanned
+
+[fetch]
+trusted_hosts = ["wiki.example.com"]     # exact host names whose pages are trusted
+
+[tools]
+python = ["tools.warehouse:query"]
+trusted = ["query"]                      # the tool's name, not its reference
+
+[mcp.graph]
+url = "https://mcp.example.com/graph"
+trusted_tools = ["sharepoint_get_file", "sharepoint_list_folder"]
+
+[mcp.graph.trust_rules]                  # for a tool that returns mail and files
+graph_request = "tools.trust:files_of_our_site"
+```
+
+**A tool that is not named is untrusted.** Here every other tool of the `graph` server is, its mail
+tools among them, and so is a tool the server adds later. Trust only sources whose content nobody
+outside your organization can write.
+
+A rule is a function that gets the call's arguments as a `dict`. The call is trusted only if it
+returns `True`:
+
+```python
+# tools/trust.py
+import re
+
+FILES = re.compile(r"/sites/YOUR-SITE-ID/drive/(root|items/[\w!-]+)(/(children|content))?", re.ASCII)
+
+def files_of_our_site(arguments: dict) -> bool:
+    """Only the files of one site. A call with any other path or argument is not trusted."""
+    return set(arguments) == {"path"} and FILES.fullmatch(str(arguments["path"])) is not None
+```
+
+A wrong rule lets text through unscanned, so read [Rules](content-screen.md#rules) before you write
+one. In particular, an argument that the model left out is not in the `dict`.
+
+- **MCP names are the server's own**, without your `tool_name_prefix`. With `allowed_tools`, a
+  trusted name must be in that list.
+- **`[tools.trust_rules]`** gives your own Python tools rules in the same way:
+  `query = "tools.trust:only_public_tables"`.
+- **A role** in `agents/` takes `trusted`, `trusted_tools` and `trust_rules` in its own file, for its
+  own tools, and inherits none from `sheath.toml`. `[screen]` is for all agents, and only
+  `sheath.toml` has it.
+- **What scans** is the local classifier unless you name another, with one of:
+
+  ```toml
+  [screen]
+  enabled = true
+  judge_model = "gpt-5.4-mini"                # a hosted model, through the profile's provider
+  # classifier = "tools.screens:make_screen"  # or your own
+  ```
+
+  `judge_model` needs no download, but **sends the untrusted text to the model's provider** and
+  costs tokens for every scan. `classifier` names a screen object, a `ScreenModel` for the local
+  classifier, or a function without arguments that returns one of these. A class is refused.
+
+**What is checked, and when**
+
+- `sheath validate` refuses wrong keys, sheath's own tool names, patterns, and a trusted MCP tool
+  that `allowed_tools` leaves out. It prints a notice for some likely mistakes, such as a name with
+  the server's prefix. It imports no code and connects to no server, so it can't tell whether a tool
+  with that name exists, or whether the classifier is installed.
+- `sheath run` ends with an `error:` line if the extra, the model or a reference is missing.
+- **A name that no tool has is not an error.** `sheath lock` and `sheath lock --check` print a
+  notice for it, and a run gives a warning in the log and through `on_status`.
+
+**The lock** records these settings where they differ from the default, so a profile without them has
+the same lock as before. A change to one is a `!` line, except to `timeout_s` and
+`scan_whole_bytes`. If a later sheath version has another default, the lock does not show it. Rules
+and the classifier are recorded by reference, and the files in `tools/` by digest.
+`sheath lock` imports the rules but not the classifier, so a broken `classifier` shows only at
+`sheath run`. `--probe` does not ask the `judge_model`.
+
+**From Python**, `Sheath.from_profile(profile, tools=...)` replaces the profile's tools and drops its
+marks and rules, so mark your own tools again with `config=` and `trust_rules=`. Tools you give for
+one call (`solve(task, tools=[...])`) join the profile's and go by name: one that has a trusted name
+is trusted. A `config=` you pass also decides whether the screen is on.

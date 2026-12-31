@@ -4,9 +4,27 @@ Status of work beyond the shipped v0.6.1 surface. The README documents what exis
 this file tracks what doesn't yet. Per-item design specs and phased plans live in
 `docs/superpowers/specs/` and `docs/superpowers/plans/`.
 
-Last reviewed: 2026-12-29 (against agent-framework-core 1.29.0).
+Last reviewed: 2026-12-31 (against agent-framework-core 1.29.0).
 
 ## Delivered
+
+### Content screen (unreleased)
+Design: [`2026-12-30-content-screen-design.md`](superpowers/specs/2026-12-30-content-screen-design.md).
+Plan: [`2026-12-30-content-screen.md`](superpowers/plans/2026-12-30-content-screen.md).
+Trust labels for tool results, and an opt-in scan of untrusted text before the model reads it, by a
+local classifier or a hosted model. It is a filter, not a boundary. [`content-screen.md`](content-screen.md)
+describes it and lists its limits; [`evals/README-screen.md`](../evals/README-screen.md) has the
+measurement. Still open:
+- The default classifier is provisional until the project's owner confirms it. It misses the target
+  of 300 ms at the 95th percentile for 8 KiB (364 ms).
+- A run on real x86 hardware, for example in CI, for scores and speed. So far there is one short run
+  under emulation.
+- Llama Prompt Guard 2 was not measured: it needs an account and a licence acceptance.
+- Attacks written against the classifier, hidden text, and languages other than English were not
+  measured.
+- `JudgeScreen` was tried with an OpenAI model only.
+- Not scanned: images and other binary data, messages between agents, and results of AG-UI frontend
+  tools.
 
 ### Core integrations, tested before every release (0.6.1)
 Design: [`2026-12-28-core-integrations-design.md`](superpowers/specs/2026-12-28-core-integrations-design.md).
@@ -90,6 +108,28 @@ On each later framework upgrade:
   `_legacy_tool_message_approval_resume` take for an answer. The tests are in
   `tests/test_agui_approvals.py`. See whether `test_two_approvals_at_once` passes without
   `_ungroup_approvals`, which works around a framework bug.
+- Check what the content screen and its trust labels rely on (`sheath/trust.py`, `sheath/screen.py`
+  and `sheath/session.py`). A change here can let text through unscanned without an error:
+  - `_mcp_remote_name` and `_mcp_is_tool` in a tool's `additional_properties`, which tell an MCP
+    tool and the server's own name for it
+    (`test_an_mcp_tool_is_listed_by_server_and_by_the_servers_name_for_it`,
+    `test_a_prompt_is_not_the_listed_tool_of_the_same_name`).
+  - `_MCP_FRAMEWORK_DENYLIST`, the arguments the framework drops before it calls a server
+    (`test_without_the_frameworks_list_of_kept_names_a_rule_trusts_nothing`). Look for other places
+    that drop or change arguments (`test_a_rule_judges_only_what_a_real_server_gets`).
+  - The module `agent_framework._harness._todo`, by which sheath knows the todo tools
+    (`test_todo_tools_are_trusted`).
+  - Where function middleware and the middleware of context providers run around
+    `FunctionTool.invoke`: the gate must be the innermost, and get the result after parsing
+    (`test_all_other_middleware_sees_the_result_after_the_gate`,
+    `test_a_tool_that_a_provider_adds_is_gated`, `test_a_tool_the_user_approved_is_gated`). Look for
+    new ways to run a tool that skip function middleware, and for text that is put into a result
+    after it, as `include_detailed_errors` does
+    (`test_a_client_that_shows_the_text_of_errors_is_refused`).
+  - How the MCP SDK writes numbers in JSON. It sends infinity and NaN as `null`, so a rule is not
+    asked about them (`test_a_rule_is_not_asked_about_text_that_cannot_be_sent`).
+
+  These tests are in `tests/test_trust_policy.py` and `tests/test_screen_wiring.py`.
 
 ### Sub-agents, runtime spawn and messaging (0.4.0, 0.4.1)
 Designs in `docs/superpowers/specs/2026-11-04-subagents-design.md` and

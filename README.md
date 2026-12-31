@@ -20,6 +20,7 @@ This is **v1: the general substrate**. Specific problems plug in later as user-s
 - **An audit log by default.** Each workspace gets a [session transcript](#session-transcript): every model reply, tool call and handle, so an answer can be followed back to its source.
 - **AG-UI / CopilotKit.** Stream answer text, tool-call visibility, and status as AG-UI events; frontend tools (human-in-the-loop ones included), shared state, and multi-turn history all work.
 - **Confined by construction.** One session root holds everything; every model-supplied path passes through a single `safe_path` chokepoint, and the container sandbox tier (real isolation) is the default, and parent-side fetches are filtered against internal address space.
+- **A filter for planted instructions (opt-in).** The [content screen](#content-screen) scans text from sources you don't trust, such as mail and web pages, before the model reads it. Text from sources you trust is not scanned.
 - **Profiles, pinned and tested.** A profile folder (`sheath.toml` plus Markdown) defines one agent without code, `sheath lock` pins what it turns into, so every run reports any drift, and `sheath test` runs the test cases kept in the folder. The guide is [`docs/customizing.md`](docs/customizing.md).
 
 ## Table of contents
@@ -38,6 +39,7 @@ This is **v1: the general substrate**. Specific problems plug in later as user-s
   - [Sessions: one-shot vs continuous](#sessions-one-shot-vs-continuous)
   - [Exchanging files with the user](#exchanging-files-with-the-user)
   - [MCP servers](#mcp-servers)
+  - [Content screen](#content-screen)
   - [Large results and handles](#large-results-and-handles)
   - [Incomplete runs and warnings](#incomplete-runs-and-warnings)
   - [Session transcript](#session-transcript)
@@ -80,6 +82,7 @@ Requires **Python 3.12**. Install from PyPI:
 pip install sheath                # or: uv add sheath
 pip install "sheath[agui]"        # + AG-UI / CopilotKit streaming
 pip install "sheath[docling]"     # + document ingestion (read_document)
+pip install "sheath[screen]"      # + the content screen's local classifier
 ```
 
 To work on sheath itself, clone the repository and use [`uv`](https://docs.astral.sh/uv/):
@@ -95,6 +98,7 @@ In a checkout, the optional extras are:
 ```bash
 uv sync --extra docling   # document ingestion (read_document)
 uv sync --extra agui      # AG-UI / CopilotKit streaming
+uv sync --extra screen    # the content screen's local classifier
 ```
 
 `uv sync` makes the environment match exactly what you ask for, so it **uninstalls an extra you leave off**. Name every extra you want each time, e.g. `uv sync --extra agui --extra docling`.
@@ -178,13 +182,14 @@ Your tools are wrapped as MAF agent tools automatically, and their returns pass 
 
 ## Examples and samples
 
-The quickstarts above and the guides below are each worked examples. Three runnable samples ship in the repo:
+The quickstarts above and the guides below are each worked examples. Four runnable samples ship in the repo:
 
 | Sample | Shows |
 |---|---|
 | [`examples/copilotkit/`](https://github.com/jspv/sheath/tree/main/examples/copilotkit) | **Full end-to-end app:** a CopilotKit chat UI + a FastAPI AG-UI backend with an **MCP server** wired in — ask a data question and watch the agent call the MCP tool, spill the result to a handle, and run sandboxed Python to answer |
 | [`examples/agui_server.py`](https://github.com/jspv/sheath/blob/main/examples/agui_server.py) | The minimal AG-UI backend: a FastAPI endpoint that streams a sheath run as SSE |
 | [`examples/profiles/csv-analyst/`](https://github.com/jspv/sheath/tree/main/examples/profiles/csv-analyst) | A working profile: an analyst for CSV files the user supplies, with plan/todos/verify on, one local tool, a tool-description override, its `sheath.lock` and two test cases on a fixture CSV |
+| [`examples/content_screen.py`](https://github.com/jspv/sheath/blob/main/examples/content_screen.py) | The [content screen](#content-screen) for a Microsoft Graph MCP server: mail is scanned, the files of one site are trusted by a rule. Also a smaller classifier, and a screen of your own that asks a served model |
 | [Use it as a MAF agent](#use-it-as-a-maf-agent) | Building and driving the agent with the ordinary MAF agent surface (`run` / streaming / threads / workflows) |
 | [Bring your own model client](#bring-your-own-model-client) | Injecting an Azure / Foundry / custom-auth chat client |
 | [Sessions: one-shot vs continuous](#sessions-one-shot-vs-continuous) | Persistent multi-turn conversations with a shared workspace |
@@ -281,7 +286,7 @@ asyncio.run(main())
 
 Because the returned object is a standard MAF `Agent`, it composes anywhere a MAF agent is expected — as a workflow node, a sub-agent, or behind the AG-UI wrapper (`agui_stream` does exactly this with `conv.agent`). Construction goes through MAF's own `create_harness_agent(client, …)` factory, so apart from the workspace two-step and the spill-wrapping of your tools, you are building and running an ordinary MAF agent.
 
-**Tool errors the model sees.** When a tool raises, MAF tells the model only `Error: Function failed.`, hiding the exception text. sheath's own tools (`read_file`, `write_file`, `edit_file`, `list_files`, `search`, `run_python`, `read_document`) instead return their refusals as `Error: <message>`: the messages are written for the model and name only what it passed in, so it can correct course. Other exceptions stay opaque. MAF's `include_detailed_errors` on your client's `function_invocation_configuration` would show every exception's text, from your tools and MCP servers too, which can carry host paths or URLs with credentials; prefer returning an error string from your own tools.
+**Tool errors the model sees.** When a tool raises, MAF tells the model only `Error: Function failed.`, hiding the exception text. sheath's own tools (`read_file`, `write_file`, `edit_file`, `list_files`, `search`, `run_python`, `read_document`) instead return their refusals as `Error: <message>`: the messages are written for the model and name only what it passed in, so it can correct course. Other exceptions stay opaque. MAF's `include_detailed_errors` on your client's `function_invocation_configuration` would show every exception's text, from your tools and MCP servers too, which can carry host paths or URLs with credentials; prefer returning an error string from your own tools. It is refused while the [content screen](#content-screen) is on, as nothing would scan that text.
 
 **Defaults `create_agent` sets.** Sheath turns off the framework's built-in mode, file-memory and web-search providers (the agent's tools come from the bundles you select, not from MAF), and the framework's tool-approval middleware (it would raise unless every `run()` is given an `AgentSession`; sheath handles approvals only [over AG-UI](#ag-ui-and-copilotkit), so the returned agent can be `run()` bare). Todos are off unless you ask for them with `behaviors=Behaviors(todos=True)` (see [Planning, todos and verification](#planning-todos-and-verification)), which gives the agent the framework's `todos_*` tools, with sheath's wording, over a store on the sheath workspace session. It also sends `store=False` with every request — see [Model-provider storage](#security-and-confinement). You can override `default_options` (your other options are kept; `{"store": True}` opts back in), `disable_tool_auto_approval`, and the token budgets `max_context_window_tokens` / `max_output_tokens` by passing them to `create_agent`. Unless you pass your own `before_compaction_strategy` / `after_compaction_strategy` (or `disable_compaction=True`), sheath builds MAF's context-window compaction with `preserve_first_user_group=True`, so truncation never drops the original request, and `keep_last_tool_call_groups` from `SheathConfig`; the provider switches (`disable_todo`, `disable_mode`, `disable_file_memory`, `disable_web_search`) are fixed, and passing one raises `TypeError`, as does `todo_provider` (before, it was silently ignored). `shell_executor`, `file_access_store` and `background_agents` are refused with `TypeError` too: each would give the model a shell, files or other agents outside the sandbox, `safe_path` and egress checks. Other framework options (for example `skills_provider`) pass through. On the one-shot and conversation paths, pass the same options as `agent_kwargs`: on `Sheath(...)` as the default, or per conversation on `aopen(...)` / per call on `solve`/`asolve`, which win key by key (`default_options` merge one level down). `agui_stream` uses the `Sheath` default.
 
@@ -392,7 +397,8 @@ and becomes a `binary` handle — `load(id)` in `run_python` returns its path. I
 `input_id`, survives a restart on the same root, is capped by `max_input_bytes`, and is
 **never parsed in the host process** (the preview is name/size/type plus raw first lines for
 text files). `conv.inputs` lists them. Note: `read_document` on an input parses it with Docling
-**in the host process**; prefer reading uploads inside `run_python` when isolation matters.
+**in the host process**; prefer reading uploads inside `run_python` when isolation matters. With
+the [content screen](#content-screen) on, an upload is untrusted unless you pass `trusted=True`.
 
 **Receiving a directory.** To give the agent a whole tree (a project checkout, an export
 folder), stage it read-only:
@@ -476,6 +482,58 @@ h = Sheath(tools=[tool_factory(lambda: MCPStdioTool(name="msgraph", command="uv"
 `tool_factory` takes a zero-argument callable; it is called once per conversation. Only MCP-shaped objects are cleaned up on teardown: a session recognizes them by duck-typing on `connect`, `close`, and `.functions`, and closes the ones it connected. If your factory returns some other stateful object (a database client, say), the sheath will not close it — manage its lifecycle yourself.
 
 **On result size.** Spilling is lossless — a large page is preserved whole as a handle, so an MCP server's pagination cursor survives and the agent can fetch the next page. A result over `max_spill_bytes` is refused instead of stored, and the model is told to ask for a smaller page; see [Large results and handles](#large-results-and-handles).
+
+### Content screen
+
+An agent that reads mail, web pages or documents reads text that anyone may have written, and some of it can hold instructions meant for the agent. The content screen scans such text before the model gets it, with a small classifier that runs on your machine. It is off by default.
+
+**It is a filter, not a security boundary.** It guesses: in our measurement it missed about one planted instruction in seven, and nobody there wrote instructions to get past it. Keep the sandbox, give the agent only the tools it needs, and treat the screen as one more layer.
+
+```bash
+pip install "sheath[screen]"
+sheath-prefetch-screen          # once: downloads the classifier, about 142 MB; nothing else ever downloads
+```
+
+```python
+import re
+from agent_framework import MCPStreamableHTTPTool
+from sheath import ScreenConfig, Sheath, SheathConfig, tool_factory
+
+FILES = re.compile(r"/sites/YOUR-SITE-ID/drive/(root|items/[\w!-]+)(/(children|content))?", re.ASCII)
+
+def files_of_our_site(arguments: dict) -> bool:
+    """Only the files of one site. A call with any other path or argument is not trusted."""
+    return set(arguments) == {"path"} and FILES.fullmatch(str(arguments["path"])) is not None
+
+h = Sheath(
+    SheathConfig(screen=ScreenConfig(
+        enabled=True,
+        trusted_tools=("query_sales",),                            # your own functions, by name
+        trusted_mcp_tools={"graph": ("sharepoint_get_file",)})),   # MCP tools: server, then the server's names
+    tools=[query_sales,
+           tool_factory(lambda: MCPStreamableHTTPTool(name="graph", url="https://mcp.example.com"))],
+    trust_rules={("graph", "graph_request"): files_of_our_site})   # decides for each call
+```
+
+**A tool that nobody marked is untrusted**, so the mail tools of this Microsoft Graph server need no line: mail and attachments are scanned. `sharepoint_get_file` is trusted, and never scanned. `graph_request` can read both, so a rule looks at the arguments of each call: only `True` means trusted. (The tool names are invented; use those of your server.) A name that no tool has gives a warning, not an error. Trust is what you declare, and sheath does not check it, so name narrow sources whose content only people you trust can write.
+
+Uploads are untrusted unless you pass `trusted=True` to `add_input` or `add_input_tree`, and fetched pages unless their host is in `FetchConfig.trusted_hosts`. What a script prints counts as untrusted once anything untrusted is in the workspace. Sub-agents are covered too.
+
+**What happens on a hit.** By default the model gets the text with a notice in front that says to treat it as data. `on_flag="withhold"` holds the text back and keeps it in a handle. Text that could not be checked is withheld (`on_error="pass"` lets it through with a notice). You see each case through `on_status` and in the [transcript](#session-transcript), and a missing model is an error when a session is created, never a silent pass.
+
+**Which screen.** Measured on 2026-12-31 on 314 planted instructions and 400 harmless texts, on one Apple M5 Max:
+
+| Screen | Found | False alarms | Time | Memory, download |
+|---|---|---|---|---|
+| The default, Wolf small | 86% | 1.5% | 0.27 s for 8 KiB (95th percentile 0.36 s) | 1.1 GB, 142 MB |
+| [Wolf edge with a threshold of 0.1](docs/content-screen.md#wolf-edge-smaller-and-faster) | 84% | 3.0% | 0.21 s for 8 KiB (0.27 s) | 0.8 GB, 79 MB |
+| [`JudgeScreen`](docs/content-screen.md#the-model-judge-nothing-to-download) with `gpt-5.4-mini`, on 178 of the texts | 90% | 5% | 0.75 s and about $0.0014 for a text | none; **sends the text to the model's provider** |
+
+The default is provisional, and misses our target of 0.3 s. It was not run on real x86 hardware, only under emulation. A screen of your own is any object with a `name` and a `screen(texts)` method.
+
+**What it does not do.** Images, audio, other binary files and links are not scanned. Nor are user messages, messages between agents, and results of AG-UI frontend tools. Text hidden from the classifier or written against it can pass, and so can an instruction split over several reads.
+
+More: [`docs/content-screen.md`](docs/content-screen.md) has every setting, how rules and labels work, a copy of the model for offline machines, the full list of limits, and the licences (the weights are Apache-2.0, and sheath does not bundle them). For a profile, see [the profile guide](docs/customizing.md#13-the-content-screen).
 
 ### Large results and handles
 
@@ -868,6 +926,7 @@ Every session has one **root directory**; everything — handles, agent-written 
   - **The override.** To accept the risk set `allow_importable_root=True`: the session opens, and dataframes from scripts are not kept.
   - **Not detected.** **Hard links to Python's standard library and to the host's other libraries are not looked for**, so keep virtual environments out of the workspace, or install them with copies. A search that fails does not keep a session from opening. **A hard link inside a folder that sheath can't open is therefore not reported:** the session opens, without dataframes from scripts, and the log warning says that the folder may hide one. Also not noticed: a change that a script made in an earlier run of the program, through another workspace, or in such a session; a hard link that a script of another session on the root moves about during the search; and, if the host itself runs in a container, one made there to a file that comes from the container's image: the file system may show the two as different files.
 - **Residual risks.** The Parquet reader process contains crashes and memory use but is not a sandbox: it runs as the host user, so a file that exploits a bug in the library to run code would have that user's access; and `store.get()` loads the file in the host itself after the trial load. Container-tier disk use is unbounded (`max_file_size_mb` applies to the `local` tier only). DNS rebinding between validation and connect is not closed, and the fetch deadline does not cover DNS resolution (see Layer 3). The `local` tier provides none of the guarantees in this section.
+- **The content screen** ([opt-in](#content-screen)) scans untrusted tool results for planted instructions. It is a filter that guesses, not a security boundary, and none of the guarantees in this section rests on it.
 - **The transcript** records content by default and redacts secrets on a best-effort basis only; see [Session transcript](#session-transcript).
 - **Model-provider storage.** The built-in OpenAI client stores conversations at OpenAI by default. Because this agent sends fetched web pages, documents and workspace data to the model, `create_agent` sends `store=False`, so conversation history is kept in-process and OpenAI is asked not to retain it for later retrieval. That is a request to the provider, not a guarantee of zero retention: the provider's own logging and your account's data controls still apply, and the content is still sent to the model. Opt back in per agent with `default_options={"store": True}`. Connectors without the option are not sent it: clients from `agent_framework_anthropic` (including your subclasses of them) are exempt automatically, because that connector forwards every option to its SDK, which rejects `store`. For any other connector that lacks it, pass `default_options={"store": None}`, which removes the key; it survives the merge across `Sheath(...)`, `aopen(...)` and `solve`/`asolve`.
 - **Sub-agents.** A sub-agent can do nothing the parent could not: it gets a workspace-confined session of the parent's (same root, `safe_path`, sandbox tier, egress guard and spill), a bundle selection limited to the parent's, and the tools its spec names, and it cannot start tasks of its own unless the host's `SpawnPolicy` is on and the creator handed it `spawn_subagent` (see [Runtime sub-agents](#runtime-sub-agents-and-messaging-experimental)); then it may spawn only within the policy's models, depth and count limits, with bundles and tools no wider than its creator's. Agents share the workspace, so treat messages and files from other agents as data. Residual risk: a sub-agent's report is model text that the parent reads, so it is treated as data, like fetched content; it can be wrong or carry injected instructions.
@@ -946,6 +1005,7 @@ Notes: on macOS the runtime runs in a Linux VM, so the session root must sit und
 | `fetch.total_timeout_s` | `120` | Wall-clock bound on one fetch, all redirect hops included |
 | `fetch.max_bytes_ceiling` | `100 MB` | Upper bound on the per-call `max_bytes` the model may pass to `fetch_url` |
 | `fetch.allow_private_hosts` | `()` | Hostnames or CIDRs exempted from the internal-address denylist, for internal data sources. Cloud metadata endpoints cannot be allowlisted |
+| `fetch.trusted_hosts` | `()` | Exact hostnames whose pages the [content screen](#content-screen) does not scan. Not the same as `allow_private_hosts`: it does not let a fetch reach a host |
 | `fetch.max_redirects` | `5` | Redirect hops followed (each re-validated); more raises an error |
 | `max_emit_bytes` | `1 MiB` | Cap on a sandbox emit payload, checked before parsing |
 | `max_control_bytes` | `8 MiB` | Read cap on the sandbox's new-handles control file |
@@ -956,6 +1016,8 @@ Notes: on macOS the runtime runs in a Linux VM, so the session root must sit und
 | `prompt_overrides=` (not a config field) | `None` | `PromptOverrides(fragments=..., tool_descriptions=...)`; same places. See [Customizing sheath's instructions](#customizing-sheaths-instructions) |
 | `spawn=` (not a config field) | `None` | `SpawnPolicy(models, default_model, max_subagents=8, max_depth=3, max_messages=200, max_message_chars=4000)`; none means no spawn or messaging tools |
 | `transcript_redact=` (not a config field) | `None` | A function applied to every string the transcript records; on `Sheath(...)`, `Sheath.from_profile` and `Session.create`. See [Session transcript](#session-transcript) |
+| `screen` | `ScreenConfig()` | The [content screen](#content-screen), off by default: `enabled`, `on_flag` (`"annotate"` or `"withhold"`), `on_error` (`"withhold"` or `"pass"`), `scan_whole_bytes` (`32768`), `timeout_s` (`5.0`), `trusted_tools`, `trusted_mcp_tools`, `trust_inputs`. See [the settings](docs/content-screen.md#4-settings) |
+| `trust_rules=`, `screen=` (not config fields) | `None` | Functions that decide per call whether a tool's result is trusted, and what scans the rest (`None`: the local classifier); on `Sheath(...)`, `sheath.solve` and `Session.create`. See [Content screen](#content-screen) |
 | `search` | `SearchConfig()` | Tavily provider, key, `max_results` |
 | `documents` | `DocumentConfig()` | Docling ingestion: `ocr` (off by default) |
 
@@ -964,12 +1026,12 @@ Notes: on macOS the runtime runs in a Linux VM, so the session root must sit und
 ## Development
 
 ```bash
-uv sync --extra agui --extra docling   # the extras the full suite exercises
+uv sync --extra agui --extra docling --extra screen   # the extras the full suite exercises
 uv run pytest                          # full suite — no network or API keys required
 uv run ruff check .
 ```
 
-With every extra installed, a few tests still skip: the three `search` tests that exercise ripgrep skip when `rg` is not on `PATH`, and the container-tier tests skip when no container runtime is usable. Without the `agui` extra the AG-UI tests skip too.
+With every extra installed, a few tests still skip: the three `search` tests that exercise ripgrep skip when `rg` is not on `PATH`, and the container-tier tests skip when no container runtime is usable. Without the `agui` extra the AG-UI tests skip too, and without `screen` some tests of the content screen.
 
 CI (`.github/workflows/tests.yml`) runs lint and the suite, split into four parallel parts, on every push and pull request. It also runs the checks below that need no API key (the newest packages, the MCP test server, `run.sh` and `browser.sh scripted`) and the container-tier tests with Docker; the suite's own jobs run those with Podman. Publishing requires all of it. [`docs/RELEASING.md`](docs/RELEASING.md) lists what CI can't cover and has to be run by hand before a release.
 
@@ -1009,9 +1071,10 @@ Testing is a first-class principle: **tests are written before implementation fo
 | `SHEATH_LIVE=1` | `OPENAI_API_KEY` (and `TAVILY_API_KEY` for the web test) in `.env` | paid model calls |
 | `SHEATH_LIVE_AGUI=1` | the `agui` extra and `OPENAI_API_KEY` | paid model calls |
 | `SHEATH_LIVE_DOCLING=1` | the `docling` extra (models download on first use) | local, no API cost |
+| `SHEATH_LIVE_SCREEN=1` | the `screen` extra and `sheath-prefetch-screen` | local, no API cost |
 
 ```bash
-SHEATH_LIVE=1 SHEATH_LIVE_AGUI=1 SHEATH_LIVE_DOCLING=1 uv run pytest
+SHEATH_LIVE=1 SHEATH_LIVE_AGUI=1 SHEATH_LIVE_DOCLING=1 SHEATH_LIVE_SCREEN=1 uv run pytest
 ```
 
 Live tests that run code (`run_python`) use the default container sandbox, so they also need a usable container runtime.
@@ -1028,7 +1091,7 @@ Design specs and phased implementation plans for each feature live under [`docs/
 
 ```
 sheath/
-  config.py      SheathConfig / SandboxConfig / FetchConfig / SearchConfig / DocumentConfig
+  config.py      SheathConfig / SandboxConfig / FetchConfig / SearchConfig / DocumentConfig / ScreenConfig
   paths.py       safe_path() — the single security chokepoint
   workspace.py   trust zones: protected dirs, per-run exchange dir, bounded no-follow reads
   procio.py      child-process runner with bounded output capture
@@ -1049,6 +1112,9 @@ sheath/
   agui.py        AG-UI event stream (status overlay over agent-framework-ag-ui)
   bundles.py     capability bundles (code / files / web) + their instructions
   egress.py      egress policy: internal-address denylist + redirect re-validation
+  trust.py       trust labels: which tool results are trusted, and the workspace's mark
+  screen.py      the content screen: scans untrusted results, adds the notice or withholds
+  screen_local.py, screen_judge.py  what scans: the local classifier, a hosted model
   testing.py     StubChatClient: a deterministic chat client for tests (no API)
   tools/         the agent's tools (files, search, fetch, code, inspect, web, documents, deliver);
                  registry.py wraps the Session-bound implementations as agent-ready callables
@@ -1063,15 +1129,16 @@ sheath/
   api.py         Sheath / solve() / Result / Sheath.from_profile
   cli.py         thin streaming CLI, plus init / validate / run / test / lock / schema
 docs/customizing.md  the customization guide (profiles)
+docs/content-screen.md  the content screen in full
 docs/superpowers/  design specs + phased implementation plans
-examples/          runnable samples (minimal AG-UI server; full CopilotKit + MCP app; profiles/)
-evals/             10-task eval harness for comparing models (see Development)
+examples/          runnable samples (minimal AG-UI server; full CopilotKit + MCP app; content screen; profiles/)
+evals/             10-task eval harness for comparing models (see Development); the content screen's measurement
 tests/             mirror of the package (unit + integration + security tests)
 ```
 
 ## Roadmap
 
-**Implemented:** foundation (handles, sandbox, path-jail); the agent loop + tool surface; the `Sheath`/`solve()` API + CLI; web research (Tavily search/extract, Markdown fetch); **document ingestion** (`read_document` via Docling — PDF/spreadsheet → Markdown with tables); **live status updates** (built-in, developer, and MCP tools → an `on_status` feed / `--verbose`); an **AG-UI / CopilotKit** integration (`Sheath.agui_stream`); a **container sandbox tier** (hardened Podman/Docker isolation behind `SandboxExecutor`); a **session lifecycle** model (ephemeral one-shot `solve`; persistent continuous `aopen`/`aask`/`aclose` with optional idle TTL); **handles for every result type**, incomplete-run detection and the **session transcript**; and **agent profiles** (named instruction fragments with overrides, opt-in plan/todos/verify, a version-controlled profile folder with `sheath init` / `validate` / `run` / `schema` and `Sheath.from_profile`, the **profile lock**: `sheath lock` and a drift check on every run, and **profile tests**: `sheath test`).
+**Implemented:** foundation (handles, sandbox, path-jail); the agent loop + tool surface; the `Sheath`/`solve()` API + CLI; web research (Tavily search/extract, Markdown fetch); **document ingestion** (`read_document` via Docling — PDF/spreadsheet → Markdown with tables); **live status updates** (built-in, developer, and MCP tools → an `on_status` feed / `--verbose`); an **AG-UI / CopilotKit** integration (`Sheath.agui_stream`); a **container sandbox tier** (hardened Podman/Docker isolation behind `SandboxExecutor`); a **session lifecycle** model (ephemeral one-shot `solve`; persistent continuous `aopen`/`aask`/`aclose` with optional idle TTL); **handles for every result type**, incomplete-run detection and the **session transcript**; the opt-in **content screen**; and **agent profiles** (named instruction fragments with overrides, opt-in plan/todos/verify, a version-controlled profile folder with `sheath init` / `validate` / `run` / `schema` and `Sheath.from_profile`, the **profile lock**: `sheath lock` and a drift check on every run, and **profile tests**: `sheath test`).
 
 The **security-hardening phase** (zero-trust handle metadata, container-by-default, egress guard, per-conversation tools) and the **workspace trust zones** work (read-only harness state in the sandbox, per-run exchange directory, bounded tool results and reads) are delivered; see [`docs/ROADMAP.md`](https://github.com/jspv/sheath/blob/main/docs/ROADMAP.md) for residuals.
 

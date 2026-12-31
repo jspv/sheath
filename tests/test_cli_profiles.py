@@ -207,10 +207,10 @@ def test_template_has_every_example_block():
     lines = _template_lines()
     blocks = _template_blocks()
     heads = {lines[a][2:].split()[0] for a, _ in blocks if lines[a].startswith("# [")}
-    assert {"[limits]", "[sandbox]", "[fetch]", "[search]", "[documents]", "[tools]",
-            "[mcp.example]", "[spawn]", "[instructions.override]", "[tool_descriptions]"} <= heads
-    # The ten tables plus the [model] endpoint example: a new block must update this.
-    assert len(blocks) == 11
+    assert {"[limits]", "[sandbox]", "[fetch]", "[search]", "[documents]", "[screen]",
+            "[tools]", "[mcp.example]", "[spawn]", "[instructions.override]", "[tool_descriptions]"} <= heads
+    # The eleven tables plus the [model] endpoint example: a new block must update this.
+    assert len(blocks) == 12
 
 
 def _load_with(tmp_path, blocks):

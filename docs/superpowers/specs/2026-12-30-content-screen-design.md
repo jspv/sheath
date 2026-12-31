@@ -1,7 +1,8 @@
 # Content screen: trust labels and a scan of untrusted tool results — design
 
 Date: 2026-12-30
-Status: proposed (being built; the classifiers were measured on 2026-12-31, see 4.6)
+Status: built on `feature/content-screen` (not released). The classifiers were measured on
+2026-12-31, and the default is provisional until the project's owner confirms it (see 4.6)
 
 ## 1. Why
 
@@ -112,12 +113,24 @@ Decided before the tool runs. First match wins:
    means untrusted (the exception type is logged, not its message).
 2. **The tool is listed as trusted**, by exact name. No patterns.
 3. **A host tool that declares** `additional_properties["source_integrity"] == "trusted"` (MAF's
-   own key). sheath reads this key and does not write it.
-4. **The built-in table** below.
-5. **Otherwise untrusted.**
+   own key). sheath reads this key and does not write it. An MCP tool's is not read.
+4. **Otherwise untrusted.**
+
+sheath's own tools are decided before all this, by the table below. Their names cannot be listed or
+given a rule.
+
+A rule does not see an argument that the model left out, nor the framework's own invocation
+arguments. For an MCP tool it is not asked, and the call is untrusted, if an argument would not
+reach the server as it is: one that is not in the tool's schema, one that MAF drops
+(`_MCP_FRAMEWORK_DENYLIST`), or a number that JSON cannot carry.
+
+Settings go by name. A name no tool has gives a warning, as does an MCP server the agent does not
+have. Two servers of one name on one agent get no trust. Neither does a server object shared by
+agents that trust different tools of it. One server object in two live sessions takes the later
+session's settings.
 
 For an MCP tool the name is the one the server gives it, before `tool_name_prefix`. MAF keeps it
-in `additional_properties["_mcp_remote_name"]`, a private name, so it goes on the MAF upgrade
+in `additional_properties["_mcp_remote_name"]`, a private name, so it is on the MAF upgrade
 checklist in `docs/ROADMAP.md`. Labels are resolved per call, so tools an MCP server loads later
 (`load_tool`, reloads) need no extra step: an unlisted one is untrusted.
 
@@ -130,8 +143,9 @@ Built-in tools:
 | `inspect_handle`, `read_file` / `edit_file` / `search` / `read_document(path)` on a handle's file | that handle's label |
 | the same tools on an upload or a staged input tree | the label given when it was added |
 | the same tools on any other workspace file | derived |
-| `list_files`, `run_python`, sub-agent reports and the delegation tools that return them | derived |
-| `write_file`, `publish_file`, `publish_handle`, todos | trusted (sheath's own text, the host's reply, or text this agent wrote) |
+| `list_files`, `run_python`, sub-agent reports and the delegation and messaging tools | derived |
+| `publish_handle` | derived (its errors can quote the data it converts) |
+| `write_file`, `publish_file`, todos | trusted (sheath's own text, the host's reply, or text this agent wrote) |
 
 A built-in tool that reads files reports the labels of what it read to the gate through a
 context variable, in the way `status.note_refusal` reports refusals today. A result drawn from
@@ -182,10 +196,11 @@ gate is on, so a host that leaves the gate off sees no change in what the model 
 
 ### 4.5 The gate
 
-One function middleware per agent, installed by sheath: in `Session.create_agent` for the top
-agent and beside `_ToolActivity` for every declared or spawned sub-agent. It is the function
-middleware closest to the tool, so host middleware and the transcript see the result after the
-gate. The screen, the verdict cache and the mark belong to the session and are shared.
+One function middleware per agent, installed by sheath for the top agent and for every declared or
+spawned sub-agent. A context provider that runs last puts it on, so that it is the function
+middleware closest to the tool, also when other providers add some. Host middleware and the
+transcript therefore see the result after the gate. The screen, the verdict cache and the mark
+belong to the session and are shared.
 
 For each tool call:
 
@@ -316,8 +331,11 @@ most 5% false alarms.
   download and less than half of the memory. The plain compressed file found 7 fewer (p = 0.04). It
   can also return scores near random on x86 processors without VNNI, by its authors' own account,
   and its score for a text can change with the other texts of the same batch.
-- **The default was never run on x86**, only on one ARM machine. That it gives the same scores there
-  is its authors' word, from what they call a small pilot.
+- **The default was run on x86 only under emulation** (2026-12-31, linux/amd64 container on the same
+  Mac, AVX2 without AVX-512 or VNNI, sheath's own adapter). Of 63 texts under 900 characters no
+  verdict changed, and the largest difference in score was 3.4e-6. The plain compressed file changed
+  9 verdicts of 57, by up to 0.93, and flagged all 57. That is not real x86 hardware and says
+  nothing about speed.
 - **The target for time is missed**: 364 ms against 300 ms at the 95th percentile for 8 KiB, and
   448 ms with 4 threads.
 - **Wolf edge, compressed for any processor, with a threshold of 0.1 is a real alternative for a
@@ -384,8 +402,9 @@ or a finalist with a target relaxed. The gate and the extra are built either way
 rates are stated in the README.
 
 **Using another screen.** The README gets a section and `examples/` a file showing three cases:
-the same adapter with another model id (Prompt Guard 2), a short class that calls a served model
-(Shieldstral behind vLLM, with its policy question), and the profile key below.
+the same adapter with another model (Wolf edge with a threshold of 0.1, as Prompt Guard 2 is gated
+and was not measured), a short class that calls a served model (in Shieldstral's format, with its
+policy question), and the trust settings of 4.10 in Python. The guide shows the profile keys below.
 
 ### 4.7 The model judge
 
@@ -435,8 +454,13 @@ the price on the provider's page that day. No other provider's model was measure
 The screen object and the trust rules are code, so they are host keywords like `on_status` and
 `tool_factory`: a screen, and rules keyed by host tool name or by server and tool name.
 
-With `enabled=True`, no screen supplied and the extra missing, creating the session raises an
-error that names the extra. It never runs unscreened silently.
+With `enabled=True`, no screen supplied and the extra or the model missing, creating the session
+raises an error that names the extra or the download command. From a profile the same error comes
+when the agent is built, so at `sheath run` and not at `sheath validate`. It never runs unscreened
+silently.
+
+A chat client with `include_detailed_errors` is refused while the gate is on, since MAF writes a
+tool's exception into the result after the gate. This is checked when an agent is built.
 
 Profiles:
 
@@ -461,8 +485,18 @@ trusted_tools = ["sharepoint_get_file", "sharepoint_list_folder"]
 graph_request = "tools.trust:policy_site_only"
 ```
 
-A role file (`agents/<name>.toml`) takes the same keys for its own tools and servers.
-`sheath.lock` records all of them, so a change to what is trusted shows as drift.
+A role file (`agents/<name>.toml`) takes the same `trusted`, `trusted_tools` and `trust_rules` keys
+for its own tools and servers.
+
+`classifier` names a screen object, a `ScreenModel`, or a function without arguments that returns
+one of these; a class is refused. The marks go with the profile's own tools: tools that the host passes
+to `from_profile(tools=...)` replace them, and take no mark.
+
+`sheath.lock` records each setting where it differs from the default, so a change to what is trusted
+shows as drift. A default that moves in a new sheath version does not show. Rules and the classifier
+are recorded by reference, with the digests of the files in `tools/`. `sheath lock` imports the
+rules but not the classifier, so a broken classifier reference shows at `sheath run`. Names that no
+tool has are listed as notices and do not change the exit code.
 
 ### 4.9 Licences
 
@@ -577,6 +611,14 @@ and a local directory is used without any network call.
   times the scan of an 8 KiB result.
 - **The mark is coarse.** After the first untrusted read, all derived text is scanned.
 - **Verdicts are lost on restart** and recomputed on the next read.
+- **Images, audio, other binary data and links are not scanned.** Their names and properties are,
+  and so are files of a text type.
+- **An AG-UI display payload carries no notice.** What a tool returns for the user interface with
+  `state_update` is scanned, but on a flag with `annotate` only the model's text gets the notice.
+- **Labels can be forged across tiers.** Scripts in the `local` tier can write sheath's records. A
+  root used with `local` first and with containers later can hold a label a script forged.
+- **Two sessions on one root** that label the same bytes differently: the trusted label can win. A
+  copied workspace opens its input trees as untrusted.
 - **Language coverage depends on the classifier.** Wolf small is validated for English and
   German only; Horizon small reports 30 languages, with weaker results outside English.
 - **Hidden text.** Text obscured from the classifier (escape sequences, invisible characters,

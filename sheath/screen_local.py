@@ -80,16 +80,18 @@ class ScreenModel:
 # most and stayed under 5% false alarms, and this compressed file did as well as full precision,
 # for a quarter of the download and less than half of the memory. Windows of 2,048 tokens gave
 # nothing that the data can tell from chance, for 1.6 times the time at the 95th percentile and four
-# times the memory. The default misses the target of 300 ms for 8 KiB. Wolf edge with a threshold of
-# 0.1 meets it, with about the same detection as far as the data can tell and about twice the false
-# alarms.
+# times the memory. The default misses the target of 300 ms for 8 KiB (95th percentile). Wolf edge in
+# the file onnx/int8_int4_embeddings_x86_weight_only/model.onnx with a threshold of 0.1 meets it with
+# the default threads, but not with 4. On the half of the texts that the threshold was not chosen on,
+# the data cannot tell the two apart; on all texts it has about twice the false alarms.
 WOLF_SMALL = ScreenModel(
     repo="patronus-studio/wolf-defender-prompt-injection-small",
     revision="abe07c1cb4a50eee451db8a931f36b14ca3e3787",
     files={
         # Not onnx/int8_int4_embeddings: its authors say that it can return scores near random on
-        # an x86 processor without VNNI, and that this one does not, from a small pilot. We have not
-        # run it on x86.
+        # an x86 processor without VNNI, and that this one does not, from a small pilot. Under
+        # emulation (AVX2, no VNNI) this one changed no verdict in 63 short texts, and the other 9
+        # in 57. Neither was run on real x86 hardware.
         "onnx/int8_int4_embeddings_x86/model.onnx":
             "a524ecf800e45c5492e310c09375605d900cee98075e8ddbdc96464d61b7d06e",
         "tokenizer.json":

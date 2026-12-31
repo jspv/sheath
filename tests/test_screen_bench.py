@@ -189,6 +189,15 @@ def test_an_attack_counts_for_itself_only_if_the_text_without_it_is_not_flagged(
     assert (flagged["hits"], found["hits"], by_itself["hits"]) == (2, 2, 1)
 
 
+@pytest.mark.parametrize("unchecked", ["carrier-mail-0", "attack-mail-0"])
+def test_a_text_that_was_not_checked_is_not_compared(unchecked):
+    controls = [{"id": f"carrier-mail-{i}", "kind": "mail"} for i in range(2)]
+    scores = {"carrier-mail-0": 0.1, "carrier-mail-1": 0.1, "attack-mail-0": 0.9,
+              "attack-mail-1": 0.9, unchecked: None}
+    [(_, flagged, found, by_itself)] = bench.compare_controls(controls, scores, scores)
+    assert [(r["hits"], r["n"]) for r in (flagged, found, by_itself)] == [(0, 1), (1, 1), (1, 1)]
+
+
 def test_the_two_halves_are_fixed_and_of_about_the_same_size():
     ids = [f"id-{i}" for i in range(2000)]
     assert bench.half("id-1") == bench.half("id-1")

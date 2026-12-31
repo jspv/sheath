@@ -25,21 +25,24 @@ before releasing: new users get those versions.
 
 ## What to run by hand
 
-CI doesn't cover the real model (in the browser or without it), document parsing with Docling, or
-a Mac. Run these on the commit
+CI doesn't cover the real model (in the browser or without it), document parsing with Docling, the
+content screen's real classifier, or a Mac. Run these on the commit
 to be released, from the repository, with `OPENAI_API_KEY` and `TAVILY_API_KEY` in `.env` and a
 container runtime running.
 
-**1. The live tests.** Real model calls: **this costs money.** Only the Docling tests are free;
-they download models the first time.
+**1. The live tests.** Real model calls: **this costs money.** Only the Docling tests and the
+content screen's are free. Docling downloads models the first time; the screen's classifier (about
+142 MB) is fetched by the first command.
 
 ```bash
-SHEATH_LIVE=1 SHEATH_LIVE_AGUI=1 SHEATH_LIVE_DOCLING=1 \
-  uv run --extra agui --extra docling pytest -rs tests/test_*live*.py
+uv run --extra screen sheath-prefetch-screen
+SHEATH_LIVE=1 SHEATH_LIVE_AGUI=1 SHEATH_LIVE_DOCLING=1 SHEATH_LIVE_SCREEN=1 \
+  uv run --extra agui --extra docling --extra screen pytest -rs tests/test_*live*.py
 ```
 
 `SHEATH_LIVE` covers the agent, web search, profiles and sub-agents, `SHEATH_LIVE_AGUI` the AG-UI
-stream, and `SHEATH_LIVE_DOCLING` document parsing. `-rs` lists what was skipped. A skipped test
+stream, `SHEATH_LIVE_DOCLING` document parsing, and `SHEATH_LIVE_SCREEN` the content screen's
+default classifier with its real files. `-rs` lists what was skipped. A skipped test
 was not tested.
 
 **2. The CopilotKit example in a browser, with the real model.** It asks a question about data
@@ -54,8 +57,15 @@ bash tests/integration/copilotkit/browser.sh live
 This is free.
 
 ```bash
-uv run --extra agui --extra docling pytest -rs
+uv run --extra agui --extra docling --extra screen pytest -rs
 ```
+
+**4. Whether the content screen's default classifier is still maintained.** Look at
+[its repository](https://huggingface.co/patronus-studio/wolf-defender-prompt-injection-small): is it
+still there, not archived, with a named maintainer and a release in the last six months, and under the
+same licence? sheath pins a revision, so nothing changes for users by itself. If a newer revision
+exists, measure it with `evals/screen_bench.py` before moving the pin. If the repository is
+abandoned, raise it: choosing another default is a release task.
 
 ## Before publishing
 

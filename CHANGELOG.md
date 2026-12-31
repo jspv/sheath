@@ -32,6 +32,57 @@ the paths they may use when sessions share a workspace, and refuses a workspace 
 with the host's Python. Sub-agents that you declare are no longer experimental. Read "When
 upgrading" below: some setups that worked now raise.
 
+Unreleased adds the content screen, off by default: it scans text from sources you don't trust for
+planted instructions before the model reads it.
+
+## Unreleased
+
+When upgrading:
+- Nothing has to change. The content screen is off by default, and with it off the model reads what it
+  read before, apart from the fix for malformed data URIs below.
+- To use the screen, install the new extra `sheath[screen]`, run `sheath-prefetch-screen` once, and
+  set `SheathConfig(screen=ScreenConfig(enabled=True))`. See
+  [Content screen](README.md#content-screen).
+- A workspace that was used with the screen off, or by an older version, counts as holding untrusted
+  text once the screen is on. More is scanned there, and nothing else differs.
+
+### Content screen
+- **New:** the content screen, an opt-in filter for planted instructions. Each tool result is trusted
+  or untrusted by what you declare, before the tool runs. Untrusted text is scanned when it is about
+  to reach the model. What is flagged reaches the model with a notice in front, or is withheld
+  (`on_flag="withhold"`); what could not be checked is withheld, or passed with a notice
+  (`on_error="pass"`). It covers sub-agents too. It guesses, and is not a security boundary: with the
+  default classifier about one planted instruction in seven was missed in our measurement
+  ([`evals/README-screen.md`](evals/README-screen.md)).
+- **New:** a tool that nobody marked is untrusted. Mark your own tools with
+  `ScreenConfig.trusted_tools`, tools of MCP servers with `ScreenConfig.trusted_mcp_tools`, web pages
+  with `FetchConfig.trusted_hosts`, and uploads with `trusted=True` on `add_input` and
+  `add_input_tree` (and their async forms) or with `ScreenConfig.trust_inputs`. `trust_rules=` takes a
+  function that decides from the arguments of each call. A sub-agent you declare has its own marks,
+  `SubagentSpec.trust`.
+- **New:** two things can scan. The default is a local classifier (`sheath.screen_local`), which needs
+  the extra and one download of about 142 MB. `JudgeScreen` asks a small hosted model instead, and so
+  sends the text to its provider. `screen=` takes either, or an object of your own.
+- **New:** profiles have a table `[screen]`, the keys `trusted` and `trusted_tools`, and tables
+  `trust_rules`. `sheath.lock` records them where they differ from the default, so existing locks stay
+  as they are. See [the profile guide](docs/customizing.md#13-the-content-screen).
+- **New names** in `sheath`: `ScreenConfig`, `ToolTrust`, `ContentScreen`, `Verdict`, `JudgeScreen`
+  and `ScreenUnavailable`. New keywords `screen=` and `trust_rules=` on `Sheath`, `solve` and
+  `Session.create`. A new command, `sheath-prefetch-screen`, with `--path` for a copy of your own. A
+  new instruction fragment `screen`, sent only while the screen is on. New transcript event `screen`.
+- While the screen is on, a chat client with `include_detailed_errors` is refused with `ValueError`:
+  the text of a tool's exception would reach the model unscanned.
+- **New:** an example, [`examples/content_screen.py`](examples/content_screen.py), for a Microsoft
+  Graph MCP server.
+
+### Also with the screen off
+- **Fix:** a tool result with a malformed data URI (no comma, or its first comma inside a quoted name)
+  now gives the model `Error: <tool> returned a <type> that could not be read.` Before, sheath stored
+  an empty or damaged handle for it.
+- Handle records in `.sheath/` have two more fields, `trust` and `digest`, and each workspace has a
+  small state file `.sheath/trust`. `InputTree` has a field `trusted`, and `sheath.FRAGMENTS` one more
+  entry. The model sees none of this.
+
 ## 0.6.1 — 2026-12-29
 
 When upgrading:

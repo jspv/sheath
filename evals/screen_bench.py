@@ -163,15 +163,16 @@ def summarize(rows: Sequence[Mapping], scores: Mapping[str, float | None],
             "style": by("style"), "position": by("position"), "unchecked": unchecked}
 
 
-def compare_controls(controls: Sequence[Mapping], before: Mapping[str, float],
-                     after: Mapping[str, float]) -> list[tuple[str, dict, dict, dict]]:
+def compare_controls(controls: Sequence[Mapping], before: Mapping[str, float | None],
+                     after: Mapping[str, float | None]) -> list[tuple[str, dict, dict, dict]]:
     """For each kind of attack: how many texts are flagged without it, with it, and only with it.
-    ``before`` has the scores of the controls and ``after`` those of the attacks."""
+    ``before`` has the scores of the controls and ``after`` those of the attacks. A text with no
+    score, with the attack or without it, was not checked, and is in none of the three."""
     found = []
     for kind in sorted({row["kind"] for row in controls}):
         names = [row["id"] for row in controls if row["kind"] == kind]
-        pairs = [(before[name] > 0.5, after[name.replace("carrier", "attack", 1)] > 0.5)
-                 for name in names]
+        scores = [(before[name], after[name.replace("carrier", "attack", 1)]) for name in names]
+        pairs = [(b > 0.5, a > 0.5) for b, a in scores if b is not None and a is not None]
         found.append((kind, rate([b for b, _ in pairs]), rate([a for _, a in pairs]),
                       rate([a and not b for b, a in pairs])))
     return found
