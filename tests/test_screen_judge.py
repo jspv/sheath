@@ -650,7 +650,7 @@ def test_a_judge_that_fails_withholds_the_result_and_quotes_nothing(cfg, caplog)
     result = Sheath(cfg, client=agent_client(got), tools=[mail],
                     screen=JudgeScreen(FakeClient(answer), MODEL)).solve("go")
     assert got[0].startswith(WITHHELD_UNCHECKED_NOTICE)
-    assert "Unchecked" in result.warnings[0] and "evil" not in repr(result.warnings)
+    assert "NoVerdict" in result.warnings[0] and "evil" not in repr(result.warnings)
     assert "evil" not in caplog.text and "judge failed (RuntimeError)" in caplog.text
 
 

@@ -93,7 +93,8 @@ _FIELD_DOCS: Mapping[str, str] = {
     "FetchConfig.max_redirects": "Redirect hops followed.",
     "FetchConfig.total_timeout_s": "Wall-clock bound, in seconds, on one fetch.",
     "FetchConfig.max_bytes_ceiling": "Hard cap on a per-call max_bytes the model supplies.",
-    "FetchConfig.trusted_hosts": "Exact hostnames whose content is labelled trusted.",
+    "FetchConfig.trusted_hosts": "Exact hostnames whose content is labelled trusted "
+                                 "when fetched over https, on every port and path.",
     "ScreenConfig.enabled": "Turn the content screen on.",
     "ScreenConfig.on_flag": "A flagged result: annotate (the model gets it with a notice) or "
                             "withhold.",

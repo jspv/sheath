@@ -19,7 +19,7 @@ from ..config import FetchConfig
 from ..egress import BlockedAddressError, guarded_fetch
 from ..session import Session
 from ..status import report_progress
-from ..trust import hosts_label, note_label
+from ..trust import urls_label, note_label
 
 _USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -72,8 +72,8 @@ def fetch_url(session: Session, url: str, max_bytes: int | None = None,
     Returns the handle summary on success, or ``{"error", "status", "url"}`` on an HTTP
     error / network failure. Follows redirects, re-validating each hop against egress
     policy, and sends a browser User-Agent. Enforces the session's allowed schemes and
-    byte cap. ``client`` is injectable for testing. The handle is trusted only if every host
-    on the way is in ``FetchConfig.trusted_hosts``.
+    byte cap. ``client`` is injectable for testing. The handle is trusted only if every URL
+    on the way is ``https`` on a host in ``FetchConfig.trusted_hosts``.
     """
     cfg = session.config.fetch
     # The per-call limit is model-supplied; the ceiling is the host's.
@@ -86,7 +86,7 @@ def fetch_url(session: Session, url: str, max_bytes: int | None = None,
         # Structured, like every other failure here and like read_document's handling of
         # exactly this case. Raising made one of this tool's failure modes arrive as a
         # "function failed" the model could not read or adapt to.
-        note_label(hosts_label(hops, cfg.trusted_hosts))
+        note_label(urls_label(hops, cfg.trusted_hosts))
         return {"error": f"scheme {scheme!r} not allowed (allowed: {cfg.allowed_schemes})",
                 "status": None, "url": url}
 
@@ -104,7 +104,7 @@ def fetch_url(session: Session, url: str, max_bytes: int | None = None,
     finally:
         if owns_client:
             client.close()
-        label = hosts_label(hops, cfg.trusted_hosts)
+        label = urls_label(hops, cfg.trusted_hosts)
         note_label(label)      # whatever happens next: an error quotes the server too
 
     if got.is_error:  # 4xx/5xx -> structured error the model can adapt to

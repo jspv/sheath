@@ -31,7 +31,7 @@ from ..paths import PathEscapesRootError, safe_path
 from ..sandbox import SandboxQuarantinedError
 from ..session import Session
 from ..status import report_progress
-from ..trust import DERIVED, hosts_label, note_label
+from ..trust import DERIVED, urls_label, note_label
 from .files import _refusing_altered, _StateGuard
 
 _USER_AGENT = (
@@ -84,7 +84,7 @@ def _scratch_file(session: Session, suffix: str) -> Path:
 
 def _download(session: Session, url: str) -> tuple[Path, str]:
     """Fetch ``url`` through the egress guard into private scratch; return the local path and
-    the trust label of the hosts it came by, which is noted even if this raises.
+    the trust label of the URLs it came by, which is noted even if this raises.
 
     The filename keeps the URL's extension so Docling can infer the format. A download
     that hits the byte cap is refused: converting a partial document yields garbage.
@@ -97,7 +97,7 @@ def _download(session: Session, url: str) -> tuple[Path, str]:
         got = guarded_fetch(url, cfg, client=client, max_bytes=cfg.max_bytes, hops=hops)
     finally:
         client.close()
-        label = hosts_label(hops, cfg.trusted_hosts)
+        label = urls_label(hops, cfg.trusted_hosts)
         note_label(label)
     if got.is_error:  # 4xx/5xx -> reported as a download failure by the caller
         raise httpx.HTTPError(f"HTTP {got.status_code}")
@@ -186,7 +186,7 @@ def read_document(session: Session, source: str,
             note_label(DERIVED)
             return {"error": f"could not read {source!r}: {e}", "source": source}
     else:
-        note_label(hosts_label([], cfg.trusted_hosts))
+        note_label(urls_label([], cfg.trusted_hosts))
         return {"error": f"unsupported source scheme {scheme!r}; pass a workspace path or a "
                          f"URL with one of {cfg.allowed_schemes}", "source": source}
     target = str(scratch)

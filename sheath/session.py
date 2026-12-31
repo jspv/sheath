@@ -435,11 +435,15 @@ class Session:
         for event in held:
             self.status_bus.emit(event)
         self.result_warnings.clear()
+        if self.screen_state is not None:
+            self.screen_state.start_turn()
         if self._transcript_failure is not None:
             self.result_warnings.append(f"transcript: {self._transcript_failure}")
 
     def finish_turn(self, error: str | None) -> list[str]:
         """Record the turn's outcome for the host, and return its warnings."""
+        if self.screen_state is not None and (screened := self.screen_state.turn_warning()):
+            self.result_warnings.append(screened)
         if self.transcript is not None:
             self.transcript.write("result", ok=error is None, error=error,
                                   warnings=list(self.result_warnings))

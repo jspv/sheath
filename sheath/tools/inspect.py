@@ -6,8 +6,11 @@ statistics. Handle bytes may have been written by sandboxed code, so a dataframe
 a separate process (``parquet_worker``).
 
 With the content screen on, one ``file_io`` section covers the label, the check and the read, so
-the label is that of the bytes shown. Without it no lock is taken: a handle can be inspected
-while a script runs, or while the sandbox is quarantined.
+no script of this session comes between them. Text and JSON are checked again on the open file. A
+dataframe is not: the reader opens it by its path, so a script of another session on the same root
+could swap the file in between, and the label would be that of the bytes checked. Without the screen
+no lock is taken: a handle can be inspected while a script runs, or while the sandbox is
+quarantined.
 """
 
 from __future__ import annotations

@@ -576,6 +576,7 @@ EXTERNAL = tensor(external=True)
 NODE = {"tensor": field(5, EXTERNAL), "tensors": field(10, EXTERNAL),
         "graph": field(6, field(5, EXTERNAL)), "graphs": field(11, field(5, EXTERNAL)),
         "sparse": field(22, field(1, EXTERNAL)), "sparses": field(23, field(2, EXTERNAL))}
+TOO_LONG = "a tag that is too long"
 PLACES = {
     "initializer": field(7, field(5, EXTERNAL)),
     "sparse initializer": field(7, field(15, field(1, EXTERNAL))),
@@ -587,14 +588,16 @@ PLACES = {
     "only the location": field(7, field(5, field(14, 1))),
     "only the file name": field(7, field(5, field(13, field(1, "location")))),
     # Readers keep 32 bits of a tag, and so see field 13 here.
-    "a tag that is too long": field(7, field(5, field(13 | 1 << 29, field(1, "location")))),
+    TOO_LONG: field(7, field(5, field(13 | 1 << 29, field(1, "location")))),
 }
 
 
-@pytest.mark.parametrize("weights", PLACES.values(), ids=PLACES)
-def test_a_model_with_weights_in_other_files_is_refused(packages, tmp_path, weights):
+@pytest.mark.parametrize("place", PLACES)
+def test_a_model_with_weights_in_other_files_is_refused(packages, tmp_path, place):
+    weights = PLACES[place]
     folder = make_folder(tmp_path / "model", weights)
-    with pytest.raises(ScreenUnavailable, match="other files|not an ONNX model"):
+    message = "not an ONNX model" if place == TOO_LONG else "weights in other files"
+    with pytest.raises(ScreenUnavailable, match=message):
         LocalScreen(make_model(weights), path=folder).load()
     assert packages.sessions == []
 

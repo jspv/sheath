@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import FunctionType, MappingProxyType
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 from weakref import WeakKeyDictionary
 
 from .config import _check_names
@@ -54,11 +55,17 @@ def _least(labels: list[str]) -> str:
     return min(map(_known, labels), key=_ORDER.index, default=UNTRUSTED)
 
 
-def hosts_label(hosts: Sequence[str], trusted: Sequence[str]) -> str:
-    """The label of what was fetched by way of ``hosts``: trusted only if there is one and each is
-    named in ``trusted``, whole. Letter case and a final dot make no difference."""
+def urls_label(urls: Sequence[str], trusted: Sequence[str]) -> str:
+    """The label of what was fetched by way of ``urls``: trusted only if there is one and each is
+    ``https`` on a host named in ``trusted``, whole. Letter case and a final dot make no
+    difference. Not ``http``: anyone on the way can change that, and the model picks the URL."""
     names = {_host(name) for name in trusted} - {""}
-    return TRUSTED if hosts and all(_host(host) in names for host in hosts) else UNTRUSTED
+    try:
+        parts = [urlparse(url) for url in urls]
+        vouched = [p.scheme == "https" and _host(p.hostname or "") in names for p in parts]
+    except ValueError:     # not a URL
+        return UNTRUSTED
+    return TRUSTED if vouched and all(vouched) else UNTRUSTED
 
 
 def _host(name: str) -> str:
@@ -123,7 +130,7 @@ TrustRule = Callable[[dict[str, Any]], bool]
 @dataclass(frozen=True)
 class ToolTrust:
     """Which of an agent's tools the host trusts. All names are exact; one that no tool has does
-    nothing. A tool with a rule is judged by the rule alone.
+    nothing until there is such a tool. A tool with a rule is judged by the rule alone.
 
     A rule gets the arguments the model gave. One that it left out is absent from the dict, though
     the tool may have a default for it: test for the value you want, never for the absence of a
@@ -322,6 +329,13 @@ class CallTrust:
     def effective(self) -> str:
         """``label``; for a REPORTED call, the least trusted of what was noted."""
         return _least(self.labels) if self.label == REPORTED else self.label
+
+    def raised(self) -> None:
+        """The tool raised, so the model gets the framework's fixed text and nothing of what was
+        read. A REPORTED tool that had noted nothing, such as one given a wrong file name, then
+        counts as derived. Only once the call is over: until then nothing noted is untrusted."""
+        if self.label == REPORTED and not self.labels and not self.handles:
+            self.note(DERIVED)
 
 
 # A mutable object, not values: sync tools run in a worker thread on a copy of the context,

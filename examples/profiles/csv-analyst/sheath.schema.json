@@ -381,7 +381,7 @@
             "type": "string"
           },
           "default": [],
-          "description": "Exact hostnames whose content is labelled trusted."
+          "description": "Exact hostnames whose content is labelled trusted when fetched over https, on every port and path."
         }
       },
       "additionalProperties": false,

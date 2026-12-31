@@ -15,6 +15,7 @@ import sheath as package
 from profile_helpers import write_profile
 from sheath import (Conversation, Session, Sheath, SheathConfig, SpawnPolicy, SubagentSpec,
                     solve)
+from sheath.behaviors import Behaviors
 from sheath.config import SandboxConfig, ScreenConfig
 from sheath.profiles import ProfileError, load_profile
 from sheath.prompts import FRAGMENTS, Override, PromptOverrides
@@ -304,6 +305,111 @@ def test_closing_the_session_closes_the_state(tmp_path, fake):
         by_hand.screen_state._threads.submit(print)
 
 
+# --- longer runs ------------------------------------------------------------------------------
+
+def given(client, call_id):
+    """What each request of ``client`` said that the call returned, in order."""
+    return [[str(c.result) for m in r.messages for c in m.contents
+             if c.type == "function_result" and c.call_id == call_id] for r in client.requests]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_run_that_a_loop_repeats_has_one_scan_and_one_notice(tmp_path, fake, stream):
+    """With todos and verify on, the agent is run again until its todos are closed."""
+    client = RecordingChatClient([
+        tool_call("todos_add", {"todos": [{"title": "a"}]}, "t1"), tool_call("mail", call_id="m1"),
+        text("early"), tool_call("mail", call_id="m2"), text("early again"),
+        tool_call("todos_complete", {"items": [{"id": 1, "reason": "read"}]}, "t2"),
+        text("final")])
+
+    async def main():
+        async with Session.create(config(tmp_path), screen=fake) as sess:
+            agent = await sess.create_agent(client, bundles=("files",), tools=[mail],
+                                            behaviors=Behaviors(todos=True, verify=True))
+            if stream:
+                updates = [u async for u in agent.run("go", session=agent.create_session(),
+                                                      stream=True)]
+                return sess, "".join(u.text for u in updates)
+            return sess, (await agent.run("go", session=agent.create_session())).text
+
+    sess, answer = asyncio.run(asyncio.wait_for(main(), 20))
+    assert answer.endswith("final") and len(client.requests) == 7      # it was repeated
+    for call_id, after in (("m1", 2), ("m2", 4)):
+        assert given(client, call_id) == [[]] * after + [[FLAGGED_NOTICE + BAD]] * (7 - after)
+    assert fake.batches == [[BAD]]
+    assert [x["action"] for x in lines(sess, "screen")] == ["scanned", "flagged", "flagged"]
+
+
+def test_a_second_turn_reads_the_history_without_another_scan_or_notice(tmp_path, fake):
+    client = RecordingChatClient([
+        tool_call("mail", call_id="m1"), text("one"), text("two"),
+        tool_call("mail", call_id="m3"), text("three")])
+
+    async def main():
+        async with Session.create(config(tmp_path), screen=fake) as sess:
+            agent = await sess.create_agent(client, bundles=("files",), tools=[mail])
+            talk = agent.create_session()
+            return [(await agent.run("go", session=talk)).text for _ in range(3)]
+
+    assert asyncio.run(main()) == ["one", "two", "three"]
+    assert given(client, "m1") == [[]] + [[FLAGGED_NOTICE + BAD]] * 4
+    assert given(client, "m3") == [[]] * 4 + [[FLAGGED_NOTICE + BAD]]
+    assert fake.batches == [[BAD]]
+
+
+@pytest.mark.parametrize("reads", [False, True])
+def test_a_reopened_conversation_keeps_its_labels_and_scans_again(tmp_path, reads):
+    """``reads``: whether the mail was read before. If not, the workspace is still clean."""
+    def turn(script):
+        fake, got = Fake(), {}
+        client = StubChatClient([*script, record(got)])
+
+        async def main():
+            h = Sheath(config(tmp_path, trusted_tools=("report",)), client=client, screen=fake,
+                       tools=[mail, report])
+            conv = await h.aopen("c", keep=True)
+            result = await conv.aask("go")
+            await h.aclose_sessions()
+            return result, conv.session.mark.marked
+
+        result, marked = asyncio.run(main())
+        assert result.error is None and marked is reads
+        return got, fake.batches
+
+    def report() -> str:
+        """A long report of the host's own."""
+        return "PLANTED, but trusted. " * 1000
+
+    first = [tool_call("report", call_id="r"),
+             tool_call("write_file", {"path": "notes.txt", "content": BAD}, "w")]
+    got, batches = turn([*first, *([tool_call("mail", call_id="m")] if reads else [])])
+    handle = json.loads(got["r"])
+    assert handle["trust"] == "trusted" and batches == ([[BAD]] if reads else [])
+    got, batches = turn([tool_call("inspect_handle", {"handle_id": handle["id"]}, "h"),
+                         tool_call("read_file", {"path": "notes.txt"}, "n")])
+    assert json.loads(got["h"])["trust"] == "trusted"
+    assert got["n"] == (FLAGGED_NOTICE + BAD if reads else BAD)
+    assert batches == ([[BAD]] if reads else [])       # verdicts are not kept
+
+
+def test_opening_a_conversation_without_the_extra_leaves_nothing(tmp_path, monkeypatch, fake):
+    h = Sheath(config(tmp_path), client=StubChatClient([text("ok")]))
+
+    async def main():
+        with monkeypatch.context() as without:
+            without.setitem(sys.modules, "sheath.screen_local", None)     # importing it fails
+            for _ in range(2):
+                with pytest.raises(ScreenUnavailable, match=r"sheath\[screen\]"):
+                    await h.aopen("c")
+        assert h._manager.get("c") is None
+        assert not (tmp_path / "r" / ".sheath" / "sessions" / "c").exists()
+        h._screen = fake
+        assert (await (await h.aopen("c")).aask("go")).error is None      # nothing is stuck
+        await h.aclose_sessions()
+
+    asyncio.run(main())
+
+
 # --- the settings get there -------------------------------------------------------------------
 
 def host(seen, tmp_path, fake):
@@ -366,6 +472,39 @@ def test_a_client_that_shows_the_text_of_errors_is_refused(tmp_path, fake):
                     spawn=SpawnPolicy(models=("m",)), client_factory=lambda model: detailed())
     assert got["sp1"] == "Error: could not build sub-agent 's' (ValueError)."
     run(config(tmp_path / "d", enabled=False), [], client=detailed())     # as before
+
+
+MISSES = [tool_call("inspect_handle", {"handle_id": "h99"}, "i"),
+          tool_call("read_file", {"path": "no-such-file.txt"}, "r"),
+          tool_call("edit_file", {"path": "agents/a/no.txt", "old": "a", "new": "b"}, "e"),
+          tool_call("search", {"pattern": "x", "path": "no-such-folder"}, "s")]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_read_that_fails_tells_the_model_nothing_and_leaves_the_root_clean(
+        tmp_path, fake, stream):
+    """The model gets the framework's fixed text, so there is nothing to scan or to mark for.
+    That holds for one that a sub-agent makes, and when the workspace is opened again."""
+    got, inner = {}, {}
+    client = StubChatClient([MISSES, start("a", 1), wait([1], 1), record(got)])
+    sub = SubagentSpec(description="d", client=StubChatClient([MISSES, record(inner)]))
+
+    async def main():
+        async with Session.create(config(tmp_path), screen=fake) as sess:
+            agent = await sess.create_agent(client, bundles=("files", "code"),
+                                            subagents={"a": sub})
+            if stream:
+                async for _ in agent.run("go", session=agent.create_session(), stream=True):
+                    pass
+            else:
+                await agent.run("go", session=agent.create_session())
+            return sess
+
+    sess = asyncio.run(asyncio.wait_for(main(), 20))
+    for seen in (got, inner):
+        assert {seen[c.call_id] for c in MISSES} == {"Error: Function failed."}
+    assert not sess.mark.marked and fake.batches == []
+    assert not Session.create(config(tmp_path), screen=fake).mark.marked
 
 
 # --- what is recorded -------------------------------------------------------------------------
@@ -464,7 +603,7 @@ def test_status_of_a_subagents_call_names_it(tmp_path, fake):
     assert [e.agent for e in events if e.message.startswith("content screen: ")] == ["a"]
 
 
-def test_a_kind_of_failure_is_in_the_warnings_once(tmp_path, fake, caplog):
+def test_a_kind_of_failure_is_in_the_warnings_of_a_turn_once(tmp_path, fake, caplog):
     def other() -> str:
         """Another."""
         return "x"
@@ -490,12 +629,66 @@ def test_a_kind_of_failure_is_in_the_warnings_once(tmp_path, fake, caplog):
         return found
 
     first, second = asyncio.run(main())
-    assert [w.split(",")[0] for w in first] == [
+    assert [w.split(",")[0] for w in first[:-1]] == [
         "mail: content screen: result not checked (ConnectionError)",
         "other: content screen: result not checked (KeyError)"]
-    assert second == []
+    assert first[-1] == "content screen: 3 results withheld; tools: mail, other"
+    [again, count] = second       # a turn forgets what the one before it listed
+    assert again.startswith("mail: content screen: result not checked (ConnectionError)")
+    assert count == "content screen: 1 result withheld; tools: mail"
     assert len([e for e in events if "content screen: " in e.message]) == 4
     assert "PLANTED" not in caplog.text + repr(events) + repr(first)
+
+
+@pytest.mark.parametrize(("screen", "expected"), [
+    ({}, "content screen: 3 results flagged; tools: mail, attachment"),
+    ({"on_flag": "withhold"},
+     "content screen: 3 results flagged, 3 results withheld; tools: mail, attachment")])
+def test_a_turn_says_how_many_results_were_flagged_and_withheld(
+        tmp_path, fake, caplog, screen, expected):
+    """Also those of sub-agents, once for each turn. Nothing of the text is in it."""
+    def fine() -> str:
+        """Nothing planted."""
+        return "hello"
+
+    def attachment() -> str:
+        """Read an attachment."""
+        return BAD + " attached"
+
+    sub = SubagentSpec(description="d", tools=[attachment],
+                       client=StubChatClient([tool_call("attachment", call_id="x"), text("ok")]))
+    client = StubChatClient([
+        [tool_call("mail", call_id="1"), tool_call("fine", call_id="2")],
+        tool_call("mail", call_id="3"), start("a", 1), wait([1], 1), results(1, 1),
+        text("done"),
+        tool_call("fine", call_id="4"), text("done"),
+        tool_call("mail", call_id="5"), text("done")])
+
+    async def main():
+        h = Sheath(config(tmp_path, **screen), client=client, tools=[mail, fine], screen=fake,
+                   subagents={"a": sub})
+        conv = await h.aopen("c")
+        found = [(await conv.aask("go")).warnings for _ in range(3)]
+        recorded = [x["warnings"] for x in lines(conv.session, "result")]
+        await h.aclose_sessions()
+        return found, recorded
+
+    found, recorded = asyncio.run(main())
+    first, second, third = found
+    assert first == [expected] and second == []
+    one = expected.replace("3 results", "1 result").replace(", attachment", "")
+    assert third == [one]
+    assert recorded == found
+    assert "PLANTED" not in repr(first) + caplog.text
+
+
+def test_text_passed_unchecked_is_counted_as_neither(tmp_path, fake):
+    fake.do = raises
+    result = Sheath(config(tmp_path, on_error="pass"), tools=[mail], screen=fake,
+                    client=StubChatClient([tool_call("mail", call_id="1"), text("done")])
+                    ).solve("go")
+    [warning] = result.warnings
+    assert warning.startswith("mail: content screen: result not checked (ConnectionError)")
 
 
 @pytest.mark.parametrize("score", [BAD, True, float("nan"), [BAD]])

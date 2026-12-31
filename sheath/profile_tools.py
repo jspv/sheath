@@ -429,10 +429,10 @@ def _check_trust(table: Mapping[str, Any], trusted_key: str, *, root: Path, file
     return names, problems, notices
 
 
-def added_later(key: str) -> str:
+def added_later(key: str, by: str = "the host") -> str:
     """What the trust at ``key`` still does if no tool of the profile has the name: a tool given
-    for one call joins the profile's, and is known by its name."""
-    return "a tool the host adds under it would be " + (
+    for one call joins the profile's, a server can add one, and both are known by their name."""
+    return f"a tool {by} adds under it would be " + (
         "judged by this rule." if "trust_rules" in key else "trusted.")
 
 

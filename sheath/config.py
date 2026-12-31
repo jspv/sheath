@@ -91,8 +91,9 @@ class FetchConfig:
     max_redirects: int = 5
     total_timeout_s: float = 120.0        # wall-clock bound on one fetch, all hops included
     max_bytes_ceiling: int = 100_000_000  # hard cap on a per-call max_bytes the model supplies
-    # Exact hostnames whose content is labelled trusted. Not ``allow_private_hosts``: that says
-    # a host may be reached, not that what it serves is to be trusted.
+    # Exact hostnames whose content is labelled trusted, on every port and path, but only over
+    # https, redirects included. Not ``allow_private_hosts``: that says a host may be reached, not
+    # that what it serves is to be trusted.
     trusted_hosts: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:

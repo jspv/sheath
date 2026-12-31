@@ -690,6 +690,11 @@ def test_the_full_lock_reports_names_the_server_does_not_have(tmp_path, capsys, 
                 ("agents/r.toml", "mcp.graph.trusted_tools[1]")]
     lock = lock_profile(path)
     assert sorted((n.file, n.key) for n in lock.notices) == sorted(expected)
+    for notice in lock.notices:      # a server can add a tool at any time
+        rule = "trust_rules" in notice.key
+        assert ("a tool the server adds under it would be "
+                + ("judged by this rule." if rule else "trusted.")) in notice.message
+        assert "does nothing" not in notice.message
     report = check_profile(path)
     assert not report.has_drift and report.notices == lock.notices
     assert check_profile(path, static=True).notices == ()        # no server was asked

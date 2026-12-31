@@ -726,7 +726,7 @@ def _unknown_trust(profile: Profile, found: Iterable[tuple[str | None, str | Non
             trusted, rules = ((spec.mcp[server].trusted_tools, spec.mcp[server].trust_rules)
                               if server in spec.mcp else
                               (profile.config.screen.trusted_mcp_tools.get(server, ()), {}))
-            message = "the server has no tool of this name, so this does nothing."
+            message = "the server has no tool of this name; "
             fix = "write the server's own name of the tool, without tool_name_prefix, or remove it."
         if not names and server is not None and server not in spec.mcp:
             yield Problem(file, _join(base, key), f"no MCP server of the profile is named "
@@ -737,7 +737,7 @@ def _unknown_trust(profile: Profile, found: Iterable[tuple[str | None, str | Non
             if name in rules:
                 at.append(_join(_join(base, "trust_rules"), name))
             for where in at or [_join(base, key)]:
-                says = message + (added_later(where) if server is None else "")
+                says = message + added_later(where, "the host" if server is None else "the server")
                 yield Problem(file, where, f"{json.dumps(name)}: {says}", fix)
 
 

@@ -54,11 +54,11 @@ _log = logging.getLogger("sheath.screen")
 CLEAN = "clean"
 FLAGGED = "flagged"
 ERROR = "error"
-UNCHECKED = "Unchecked"
+UNCHECKED = "NoVerdict"       # recorded where a failure has the name of an exception type
 
 _TIMEOUT_UNIT_BYTES = 8192    # ``timeout_s`` is for this much text, or for one text
 _MAX_SCANS = 4                # of a blocking screen at once
-_LOAD_TIMEOUT_S = 300         # for ``load()``, which may have to download a model
+_LOAD_TIMEOUT_S = 300         # for ``load()`` of any screen; that of the default never downloads
 
 # Fixed text: nothing of the content, the tool's name or its arguments may be put in here.
 FLAGGED_NOTICE = (
@@ -190,6 +190,7 @@ class _Threads:
     def submit(self, call: Callable[[], Any]) -> Future[_Outcome]:
         """Run ``call`` when there is a thread for it. It can be cancelled until then."""
         job = (Future(), call)
+        job[0].add_done_callback(self._drop)
         with self._lock:
             if self._closed:
                 raise RuntimeError("the content screen is closed")
@@ -204,6 +205,13 @@ class _Threads:
                     self._jobs.remove(job)
                     raise
         return job[0]
+
+    def _drop(self, future: Future[_Outcome]) -> None:
+        """Do not keep the text of a job that was cancelled: with all threads stuck, none would
+        take it off the queue."""
+        if future.cancelled():
+            with self._lock:
+                self._jobs = deque(job for job in self._jobs if job[0] is not future)
 
     def _work(self) -> None:
         while True:
@@ -269,7 +277,21 @@ class ScreenState:
         # Of whole handles, by id. With the handle, as an id can be given to a new one. Its bytes
         # are checked at each read, so a verdict holds for as long as the handle can be read.
         self._handles: dict[str, tuple[Handle, Verdict]] = {}
+        self.start_turn()
+
+    def start_turn(self) -> None:
+        """Forget what the last turn's warnings said."""
         self._warned: set[str] = set()     # the kinds of failure the host was warned of
+        self._flagged = self._withheld = 0
+        self._tools: dict[str, None] = {}     # that returned these
+
+    def turn_warning(self) -> str | None:
+        """How many results of this turn were flagged and withheld, and of which tools, for the
+        host. ``None`` if there are none."""
+        counts = [f"{count} result{'s' * (count != 1)} {what}" for count, what in
+                  ((self._flagged, "flagged"), (self._withheld, "withheld")) if count]
+        return (f"content screen: {', '.join(counts)}; tools: {', '.join(self._tools)}"
+                if counts else None)
 
     def verdict_of(self, handle_id: str) -> str | None:
         """``clean`` or ``flagged`` if the handle was scanned whole, else ``None``."""
@@ -520,11 +542,16 @@ class ScreenState:
             _log.warning("a scan could not be recorded (%s)", type(e).__name__)
 
     def _tell(self, tool: str, flagged: bool, failure: str | None, *, withheld: bool) -> None:
-        """Tell the host what became of a result, all in one status event. The first failure of
-        each kind is a warning of the turn as well (``Result.warnings``). Never raises."""
+        """Tell the host what became of a result, all in one status event. In the warnings of the
+        turn (``Result.warnings``) are the first failure of each kind and, from
+        ``turn_warning``, how many results were flagged or withheld. Never raises."""
         from .session import printable_label  # local: session imports this module -> circular
 
         try:
+            if flagged or withheld:
+                self._flagged += flagged
+                self._withheld += withheld
+                self._tools[printable_label(tool)] = None
             what = ["flagged"] if flagged else []
             if failure is not None:
                 what.append(f"not checked{' in full' if flagged else ''} "
@@ -534,8 +561,8 @@ class ScreenState:
             message = f"content screen: result {', '.join(what)}"
             if failure is not None and failure not in self._warned:
                 self._warned.add(failure)
-                self._session.warn_result(tool, f"{message}. Later failures of this kind are not "
-                                                "listed in the warnings")
+                self._session.warn_result(tool, f"{message}. Later failures of this kind in this "
+                                                "turn are not listed in the warnings")
             else:
                 self._session.status_bus.emit(StatusEvent(tool=printable_label(tool),
                                                           message=message))
@@ -555,7 +582,11 @@ class _Gate(FunctionMiddleware):
         try:
             with bind_call(call):
                 await call_next()
-        except BaseException:      # also a cancelled call: it may have written something
+        except Exception:
+            call.raised()
+            self._state.settle(call)
+            raise
+        except BaseException:      # a cancelled call may still run, and write something
             self._state.settle(call)
             raise
         context.result = await self._state.check(context.function, call, context.result)
@@ -645,9 +676,11 @@ def _parts_of(item: Content) -> list[Callable[[], str]]:
     if item.additional_properties:     # of these too a client can take text for the model
         parts.append(lambda: json.dumps(item.additional_properties, ensure_ascii=False,
                                         default=str))
-    uri = item.uri
+    kind, uri = item.media_type, item.uri
+    if kind:     # shown to the model too
+        parts += [functools.partial(_parameters, kind), functools.partial(_check_type, kind)]
     if item.type in ("data", "uri") and isinstance(uri, str) and uri[:5].lower() == "data:":
-        parts.append(lambda: _head_text(uri))
+        parts += [lambda: _parameters(_head(uri)), lambda: _check_type(_head(uri), bare=True)]
         # Clients go by either type, so one that says text is enough. A URI without a real type is
         # taken for text: with none it is that by the standard.
         inner = _media_type(uri[5:].partition(",")[0])
@@ -680,14 +713,36 @@ _HEAD = re.compile(r'(?:[^",]++|"(?:\\.|[^"\\])*+")*+(?=,|$)', re.DOTALL)
 _PLAIN_PARAMETER = re.compile(r"\s*(base64|charset=[\w.:+-]{1,20})\s*", re.ASCII | re.IGNORECASE)
 
 
-def _head_text(uri: str) -> str:
-    """The parameters in the head of a data URI, such as a file name: the provider gets them.
-    Raises if a quote in it is not closed, as it is then not clear where the data starts."""
+# A media type without its parameters, also one such as image/*.
+_TYPE = re.compile(r"[\w!#$&^.+*-]+/[\w!#$&^.+*-]+", re.ASCII)
+_MAX_TYPE_CHARS = 100     # the longest in common use have about 75
+
+
+def _head(uri: str) -> str:
+    """What a data URI has before the data. Raises if a quote in it is not closed, as it is then
+    not clear where the data starts."""
     head = _HEAD.match(uri, 5)
     if head is None:
         raise ValueError("the head of the data URI cannot be read")
-    parameters = head[0].split(";")[1:]
+    return head[0]
+
+
+def _parameters(media_type: str) -> str:
+    """The parameters of a media type or of the head of a data URI, such as a file name: the
+    provider gets them. Whatever is there counts, apart from the plain ones."""
+    parameters = media_type.split(";")[1:]
     return unquote("; ".join(p.strip() for p in parameters if not _PLAIN_PARAMETER.fullmatch(p)))
+
+
+def _check_type(media_type: str, *, bare: bool = False) -> str:
+    """No text. Raises if what ``_parameters`` leaves out could be text for the model: it is not a
+    media type, or too long. ``bare``: a data URI may go without the type."""
+    kind, *parameters = media_type.split(";")
+    kind = kind.strip()
+    left = len(kind) + sum(len(p) for p in parameters if _PLAIN_PARAMETER.fullmatch(p))
+    if left > _MAX_TYPE_CHARS or not (_TYPE.fullmatch(kind) or bare and not kind):
+        raise ValueError("the media type cannot be read")
+    return ""
 
 
 def _file_text(uri: str) -> str:

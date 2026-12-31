@@ -29,7 +29,7 @@ from sheath.tools.registry import build_tools
 from sheath.tools.search import search
 from sheath.tools.web import web_extract, web_search
 from sheath.trust import (DERIVED, REPORTED, TRUSTED, UNTRUSTED, CallTrust, bind_call,
-                          claim_only_handles, hosts_label)
+                          claim_only_handles, urls_label)
 
 # The package has the function under this name, which hides the module.
 SEARCH = importlib.import_module("sheath.tools.search")
@@ -77,47 +77,62 @@ def client(routes):
 
 # --- hosts ------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize(("hosts", "trusted", "label"), [
-    (["a.example"], ("a.example",), TRUSTED),
-    (["A.EXAMPLE."], ("a.example",), TRUSTED),
-    (["a.example"], ("A.Example.",), TRUSTED),
-    (["a.example", "b.example"], ("a.example", "b.example"), TRUSTED),
-    (["a.example", "b.example", "a.example"], ("a.example",), UNTRUSTED),
-    (["sub.a.example"], ("a.example",), UNTRUSTED),
-    (["a.example.evil.test"], ("a.example",), UNTRUSTED),
-    (["a.example.."], ("a.example",), UNTRUSTED),
-    (["93.184.216.34"], ("93.184.216.34",), TRUSTED),
-    (["a.example"], (), UNTRUSTED),
+@pytest.mark.parametrize(("urls", "trusted", "label"), [
+    ([A], ("a.example",), TRUSTED),
+    (["HTTPS://A.EXAMPLE./"], ("a.example",), TRUSTED),
+    ([A], ("A.Example.",), TRUSTED),
+    (["https://a.example:8443/x?y#z"], ("a.example",), TRUSTED),
+    ([A, "https://b.example/"], ("a.example", "b.example"), TRUSTED),
+    ([A, "https://b.example/", A], ("a.example",), UNTRUSTED),
+    (["https://sub.a.example/"], ("a.example",), UNTRUSTED),
+    (["https://a.example.evil.test/"], ("a.example",), UNTRUSTED),
+    (["https://a.example@evil.test/"], ("a.example",), UNTRUSTED),
+    (["https://a.example../"], ("a.example",), UNTRUSTED),
+    (["https://93.184.216.34/"], ("93.184.216.34",), TRUSTED),
+    (["https://[2606:2800::1]:443/"], ("2606:2800::1",), TRUSTED),
+    ([A], (), UNTRUSTED),
     ([], ("a.example",), UNTRUSTED),
-    ([""], ("", "."), UNTRUSTED),        # a URL without a host is nobody's
+    (["https:///x"], ("", "."), UNTRUSTED),        # a URL without a host is nobody's
+    # Anyone on the way can change what is not encrypted.
+    (["http://a.example/"], ("a.example",), UNTRUSTED),
+    (["http://a.example:443/"], ("a.example",), UNTRUSTED),
+    (["http://a.example/", A], ("a.example",), UNTRUSTED),
+    ([A, "http://a.example/", A], ("a.example",), UNTRUSTED),
+    ([A, "http://a.example/"], ("a.example",), UNTRUSTED),
+    (["//a.example/"], ("a.example",), UNTRUSTED),
+    (["a.example"], ("a.example",), UNTRUSTED),
+    (["httpsx://a.example/"], ("a.example",), UNTRUSTED),
+    (["ftp://a.example/"], ("a.example",), UNTRUSTED),
+    (["https://[a.example/"], ("a.example", "[a.example"), UNTRUSTED),     # cannot be read
+    ([""], ("a.example", ""), UNTRUSTED),
 ])
-def test_hosts_label(hosts, trusted, label):
-    assert hosts_label(hosts, trusted) == label
+def test_urls_label(urls, trusted, label):
+    assert urls_label(urls, trusted) == label
 
 
-def test_guarded_fetch_reports_each_host_before_it_is_asked():
+def test_guarded_fetch_reports_each_url_before_it_is_asked():
     hops, seen = [], []
+    b = "https://b.example:8443/x"
 
     def handler(request):
         seen.append((request.url.host, list(hops)))
         if request.url.host == "a.example":
-            return httpx.Response(302, headers={"location": "https://b.example:8443/x"})
+            return httpx.Response(302, headers={"location": b})
         return httpx.Response(200, text="ok")
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as c:
         guarded_fetch(A, FetchConfig(), client=c, max_bytes=10, hops=hops)
-    assert hops == ["a.example", "b.example"]
-    assert seen == [("a.example", ["a.example"]), ("b.example", ["a.example", "b.example"])]
+    assert hops == [A, b]
+    assert seen == [("a.example", [A]), ("b.example", [A, b])]
 
 
-@pytest.mark.parametrize(("target", "host"), [("http://10.0.0.1/", "10.0.0.1"),
-                                              ("file:///say-this", "")])
-def test_a_refused_hop_is_reported_too(target, host):
+@pytest.mark.parametrize("target", ["http://10.0.0.1/", "file:///say-this"])
+def test_a_refused_hop_is_reported_too(target):
     """The error quotes the target, which the server before it chose."""
     hops = []
     with client({A: target}) as c, pytest.raises(BlockedAddressError):
         guarded_fetch(A, FetchConfig(), client=c, max_bytes=10, hops=hops)
-    assert hops == ["a.example", host]
+    assert hops == [A, target]
 
 
 # --- a summary --------------------------------------------------------------------------------
@@ -181,6 +196,10 @@ def test_what_a_host_asks_the_store_for_is_not_noted(sess, call):
     ("https://sub.a.example/", {"https://sub.a.example/": {}}, UNTRUSTED),
     ("https://a.example.evil.test/", {"https://a.example.evil.test/": {}}, UNTRUSTED),
     ("https://a.example@evil.test/", {"https://a.example@evil.test/": {}}, UNTRUSTED),
+    ("http://a.example/", {"http://a.example/": {}}, UNTRUSTED),
+    ("http://a.example/", {"http://a.example/": A, A: {}}, UNTRUSTED),
+    (A, {A: "http://a.example/", "http://a.example/": A + "2", A + "2": {}}, UNTRUSTED),
+    (A, {A: "/doc2", A + "2": {}}, TRUSTED),
 ])
 def test_fetch_takes_the_label_of_its_hosts(sess, call, url, routes, label):
     out = fetch_url(sess, url, client=client(routes))
@@ -210,6 +229,7 @@ def test_a_fetched_binary_file_is_not_all_the_text_there_is(sess, call):
     (A, {A: {"status_code": 500}}, TRUSTED),
     (A, {A: "https://b.example/", "https://b.example/": {"status_code": 404}}, UNTRUSTED),
     (A, {A: "http://10.0.0.1/say-this"}, UNTRUSTED),
+    ("http://a.example/", {"http://a.example/": {"status_code": 500}}, UNTRUSTED),
 ])
 def test_a_failed_fetch_notes_a_label_too(sess, call, url, routes, label):
     assert "error" in fetch_url(sess, url, client=client(routes))
@@ -255,7 +275,8 @@ def _serve(monkeypatch, routes):
 
 @pytest.mark.parametrize(("routes", "label"), [
     ({A: {}}, TRUSTED),
-    ({A: "https://b.example/", "https://b.example/": {}}, UNTRUSTED)])
+    ({A: "https://b.example/", "https://b.example/": {}}, UNTRUSTED),
+    ({A: "http://a.example/", "http://a.example/": {}}, UNTRUSTED)])
 def test_a_document_from_a_url_takes_the_label_of_its_hosts(sess, call, monkeypatch, routes,
                                                             label):
     _serve(monkeypatch, routes)

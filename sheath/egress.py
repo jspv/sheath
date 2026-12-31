@@ -171,9 +171,9 @@ def guarded_fetch(url: str, cfg: FetchConfig, *, client: httpx.Client, max_bytes
     opened *before* this call is not traced -- both production callers use a fresh client.
     The caller owns the client's lifecycle.
 
-    The host of each hop is appended to ``hops`` before it is checked and requested, so a
+    The URL of each hop is appended to ``hops`` before it is checked and requested, so a
     caller knows who had a say in the result even if this raises: the error quotes a refused
-    redirect, which the server before it chose. It is ``""`` for a URL without a host.
+    redirect, which the server before it chose.
     """
     deadline = clock() + cfg.total_timeout_s
     expired = threading.Event()
@@ -235,7 +235,7 @@ def _fetch_hops(url: str, cfg: FetchConfig, *, client: httpx.Client, max_bytes: 
     current = url
     for _ in range(cfg.max_redirects + 1):
         check_deadline()
-        hops.append(urlparse(current).hostname or "")
+        hops.append(current)
         scheme = urlparse(current).scheme
         if scheme not in cfg.allowed_schemes:
             raise BlockedAddressError(
