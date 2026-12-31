@@ -139,7 +139,9 @@ def _joined(*notes: str | None) -> str | None:
 
 def _stored_label(record: Any) -> str:
     """The trust label in a manifest record that only sheath can have written. One that is
-    missing (an older version's) or is anything else is untrusted."""
+    missing (an older version's) or is anything else is untrusted. It is only a claim until the
+    digest beside it is compared with the file's: another session on the root may have replaced
+    the file, and the record be saved again by one that does not know."""
     known = isinstance(record, dict) and record.get("trust") == TRUSTED
     return TRUSTED if known else UNTRUSTED
 
@@ -238,8 +240,8 @@ class Handle:
         trust label is always there.
 
         The digest is dropped too: it is an internal integrity field, 64 hex characters of
-        pure noise in model context, and it is re-derived from the file on rehydration
-        rather than read back from the manifest.
+        pure noise in model context, and it is re-derived from the file on rehydration. The
+        manifest has it, only to tell which bytes the trust label was given for.
         """
         return {k: v for k, v in asdict(self).items()
                 if v is not None and k not in ("digest", "ends")} | {
@@ -420,6 +422,7 @@ class HandleStore:
         self._handles: dict[str, Handle] = {}
         self._counter = 0
         self._unread: dict[str, Any] = {}  # manifest records that could not be looked at yet
+        self._unsaved = False                # the last save of the manifest failed
         # Tool calls in one turn run on worker threads in parallel; every mutation of the
         # id counter, the handle map and the manifest happens under this lock. Large results are
         # stored under it on the host's event loop, so it is never held while the reader process
@@ -791,7 +794,7 @@ class HandleStore:
                 or safe_path(self.root, str(folder)) != self.root / folder):
             raise ValueError(f"a handle's file must be in handles/ or inputs/: {path!r}")
 
-    def _from_record(self, record: dict[str, Any], trust: str = UNTRUSTED) -> Handle:
+    def _from_record(self, record: dict[str, Any]) -> Handle:
         """The handle for a file that already exists (manifest rehydration, or ``register``).
 
         **The record is untrusted.** The manifest lives at ``<root>/.sheath/manifest.json``,
@@ -802,8 +805,8 @@ class HandleStore:
         ``schema``, ``n_rows``, ``n_cols``) is re-derived from the file by the same
         ``_describe`` that ``put`` and ``adopt`` use, so a forged manifest cannot make the
         model believe a false summary. The digest is re-derived too: the stored one offers
-        nothing, since whoever could forge the metadata could forge the digest beside it. For
-        the same reason the trust label is not read here: the caller gives ``trust``.
+        nothing, since whoever could forge the metadata could forge the digest beside it. The
+        trust label is not read here either: setting it is up to the caller.
 
         ``path`` goes through ``safe_path``, and the target must be a regular file -- a
         record pointing outside the root, at a missing file, or at a directory/FIFO/device
@@ -840,10 +843,9 @@ class HandleStore:
         try:
             if input_id is not None:
                 handle = Handle(id=hid, kind="binary", path=path, source=source,
-                                input_id=input_id, trust=trust,
-                                **self._describe_input(resolved, None))
+                                input_id=input_id, **self._describe_input(resolved, None))
             else:
-                handle = Handle(id=hid, kind=kind, path=path, source=source, trust=trust,
+                handle = Handle(id=hid, kind=kind, path=path, source=source,
                                 **self._describe(kind, resolved))
         except TypeError as e:  # an unusable id/kind type
             raise ValueError(f"invalid handle record {record!r}: {e}") from e
@@ -1011,7 +1013,7 @@ class HandleStore:
         every other handle, an input's described fields are derived here from the bytes on
         disk, by the one describer that ``_from_record`` also uses on rehydration. That
         parity is what lets a reopened store reproduce the record exactly instead of
-        believing the (child-writable) manifest.
+        believing the manifest, which scripts can write in the local tier.
         """
         with self._creating():
             existing = self.inputs().get(input_id)
@@ -1071,10 +1073,12 @@ class HandleStore:
         Rewrites the whole manifest on every mutation -- fine at handle frequency.
         """
         with self._lock:
-            payload = json.dumps(
-                self._unread | {hid: h.record() for hid, h in self._handles.items()})
+            self._unsaved = True
+            payload = json.dumps(self._unread | {
+                hid: h.record() | {"digest": h.digest} for hid, h in self._handles.items()})
             self._atomic(self._manifest_file,
                          lambda tmp: tmp.write_text(payload, encoding="utf-8"))
+            self._unsaved = False
 
     def _read_manifest_records(self, path: Path, max_bytes: int | None = None) -> dict | None:
         """Parse a manifest file. ``None`` if absent, a link, unreadable, malformed or (with
@@ -1099,7 +1103,8 @@ class HandleStore:
         """Restore handles + the id counter from a prior session on this root.
 
         Nothing in a manifest is believed: each record is re-derived from its file. The one
-        exception is the trust label, which no file can show (``_stored_label``).
+        exception is the trust label, which no file can show (``_stored_label``), and that only
+        for a file which still has the digest stored with it.
         Tolerant by design -- a corrupt, forged, or orphaned record is skipped, never fatal.
         A manifest left at the pre-trust-zone location (``handles/_manifest.json``) is read
         once, rewritten at the new location and removed.
@@ -1115,8 +1120,6 @@ class HandleStore:
         believed = self.believe_trust and not migrating   # scripts could write the old one
         labels = {hid: _stored_label(record) if believed else UNTRUSTED
                   for hid, record in records.items()}
-        if UNTRUSTED in labels.values():
-            self.mark.set()
         # The files of these may be fine, so their records are kept for the next time.
         later: dict[str, Any] = {}
         problem = None   # why no more dataframes are read
@@ -1132,7 +1135,10 @@ class HandleStore:
                 continue
             started = time.monotonic()
             try:
-                handle = self._from_record(record, labels[hid])
+                handle = self._from_record(record)
+                if record.get("digest") != handle.digest:
+                    labels[hid] = UNTRUSTED
+                handle.trust = labels[hid]
                 self._handles[handle.id] = handle
                 self._advance_counter(handle.id)
             except ParquetWorkerUnavailableError as e:
@@ -1143,9 +1149,11 @@ class HandleStore:
                 later[hid] = record
                 reason = reason or str(e)
             except Exception:  # noqa: BLE001 - a describer may raise anything on a corrupt file
-                continue
+                labels[hid] = UNTRUSTED   # whatever the file is now, nobody vouched for it
             finally:
                 spent += time.monotonic() - started if is_frame else 0
+        if UNTRUSTED in labels.values():
+            self.mark.set()
         if later:   # with the label they have now: they are saved again
             self._unread = {hid: record | {"trust": labels[hid]} for hid, record in later.items()}
             for hid in later:
@@ -1250,11 +1258,11 @@ class HandleStore:
 
     def distrust(self, handle_id: str) -> None:
         """Make a handle untrusted. To be called before the bytes under it are replaced: if that
-        then fails halfway, the old label must not stand beside the new bytes. Does not mark the
-        workspace, which is up to what the new bytes are."""
+        then fails halfway, the old label must not stand beside the new bytes. The caller marks
+        the workspace if it does fail."""
         with self._lock:
             handle = self._handles[handle_id]
-            if handle.trust != UNTRUSTED:
+            if handle.trust != UNTRUSTED or self._unsaved:
                 handle.trust = UNTRUSTED   # stays so even if it can't be saved
                 self._save_manifest()
 

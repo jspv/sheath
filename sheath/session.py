@@ -508,13 +508,28 @@ class Session:
 
         ``trusted=True`` says that you vouch for the content, so the content screen does not
         scan it; ``None`` means ``config.screen.trust_inputs``. The label is that of the last
-        call. One that raises may leave an earlier upload under the same id untrusted.
+        call, so repeating one without ``trusted=`` makes a trusted input untrusted unless
+        ``trust_inputs`` is set. One that raises may leave an earlier upload under the same id
+        untrusted.
         """
         label = self._input_label(trusted)
-        with self.file_io():
+        with self._adding():
             return self._add_input(source, input_id=input_id, name=name,
                                    content_type=content_type, description=description,
                                    label=label)
+
+    @contextmanager
+    def _adding(self) -> Iterator[None]:
+        """``file_io`` for adding an input. An earlier one is made untrusted before it is replaced,
+        and stays so if that fails: then the workspace holds something untrusted."""
+        with self.file_io():
+            try:
+                yield
+            except BaseException:
+                if (any(handle.trust != TRUSTED for handle in self.inputs.values())
+                        or any(not tree.trusted for tree in self.input_trees.values())):
+                    self.mark.set()
+                raise
 
     def _input_label(self, trusted: bool | None) -> str:
         if trusted is None:
@@ -533,9 +548,10 @@ class Session:
         if size > self.config.max_input_bytes:
             raise ValueError(f"input too large ({size} bytes > {self.config.max_input_bytes})")
 
-        # The manifest is child-writable in the container tier, so a recorded input is reused
-        # only if its file is really there AND holds the host's bytes; otherwise the host's
-        # bytes win. Either way the record is re-derived from the file below.
+        # Scripts can write the manifest in the local tier, and could write the one an older
+        # version left (handles/_manifest.json), so a recorded input is reused only if its file
+        # is really there AND holds the host's bytes; otherwise the host's bytes win. Either way
+        # the record is re-derived from the file below.
         existing = self.store.inputs().get(input_id)
         intact = (existing is not None and self._input_intact(existing, input_id)
                   and _same_content(self.root / existing.path, source))
@@ -572,8 +588,8 @@ class Session:
     def _input_intact(self, handle: Handle, input_id: str) -> bool:
         """Whether a recorded input still points at its own regular file under inputs/<id>/.
 
-        In the container tier the manifest is writable by sandboxed code, so the record is
-        checked against the filesystem instead of being trusted.
+        Scripts can write the manifest in the local tier, and could write the one an older
+        version left, so the record is checked against the filesystem instead of being trusted.
         """
         parts = PurePosixPath(handle.path).parts
         if handle.kind != "binary" or len(parts) != 3 or parts[:2] != (_INPUTS, input_id):
@@ -611,12 +627,12 @@ class Session:
         while the sandbox is quarantined. Not safe during a turn: use
         ``Conversation.add_input_tree`` / ``aadd_input_tree``.
 
-        ``trusted`` is as for ``add_input``, with two differences. A repeat call that copies
-        nothing can make the tree untrusted but not trusted, as nobody compared the files. In
+        ``trusted`` is as for ``add_input``, a repeat call without it included, with two
+        differences. A repeat call that copies nothing can make the tree untrusted but not trusted, as nobody compared the files. In
         the ``local`` sandbox a tree is never trusted, since scripts can change it.
         """
         label = self._input_label(trusted)
-        with self.file_io():
+        with self._adding():
             return self._add_input_tree(Path(source), input_id=input_id,
                                         description=description, ignore=ignore,
                                         replace=replace, label=label)
@@ -643,14 +659,17 @@ class Session:
         if old is not None and not replace:
             return trees[input_id]
         _ensure_real_dir(self.root / _INPUTS)
-        files, total = _input_trees.stage(
+        files, total, folder = _input_trees.stage(
             self.root, source, input_id=input_id, ignore=ignore,
             max_files=self.config.max_input_tree_files,
             max_bytes=self.config.max_input_tree_bytes)
         tree = _input_trees.InputTree(input_id=input_id, path=f"{_INPUTS}/{input_id}",
                                       files=files, bytes=total, source=str(source),
                                       description=description,
-                                      trusted=label == TRUSTED and self.store.believe_trust)
+                                      trusted=label == TRUSTED and self.store.believe_trust,
+                                      folder=folder)
+        # Read again: another session may have made one of them untrusted during the copy.
+        trees = self.input_trees
         trees[input_id] = tree
         _input_trees.save(self.root, trees)
         return tree

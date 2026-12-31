@@ -13,7 +13,7 @@ import os
 import shutil
 import stat
 import tempfile
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -38,6 +38,8 @@ class InputTree:
     source: str
     description: str | None = None
     trusted: bool = False   # the host vouches for its content (``sheath.trust``)
+    # Which directory ``trusted`` was said of (``_folder_id``). Of no use to a host.
+    folder: str | None = field(default=None, repr=False, compare=False)
 
 
 Ignore = Callable[[str], bool]
@@ -136,9 +138,17 @@ def remove_tree(path: Path) -> None:
     shutil.rmtree(path)
 
 
+def _folder_id(path: Path) -> str:
+    """Tells a staged directory from one that replaced it, even where the inode is used again.
+    Neither part changes when it is renamed or its permissions are set."""
+    st = os.lstat(path)
+    return f"{st.st_ino}:{st.st_mtime_ns}"
+
+
 def stage(root: Path, source: Path, *, input_id: str, ignore: Ignore | None,
-          max_files: int, max_bytes: int) -> tuple[int, int]:
+          max_files: int, max_bytes: int) -> tuple[int, int, str]:
     """Copy ``source`` to a staging directory, then move it into ``inputs/<input_id>``.
+    Returns the files, the bytes and the ``InputTree.folder``.
 
     The final directory is replaced only after a complete copy; on any failure the staging
     directory is removed, so nothing is left behind.
@@ -148,6 +158,7 @@ def stage(root: Path, source: Path, *, input_id: str, ignore: Ignore | None,
     try:
         counts = copy_tree(source, staging, ignore=ignore, max_files=max_files,
                            max_bytes=max_bytes)
+        folder = _folder_id(staging)  # before others can replace it
         final = inputs / input_id
         remove_tree(final)            # a previous tree (replace=True) or a squatter
         os.rename(staging, final)
@@ -155,12 +166,14 @@ def stage(root: Path, source: Path, *, input_id: str, ignore: Ignore | None,
         remove_tree(staging)
         raise
     os.chmod(final, 0o555)
-    return counts
+    return *counts, folder
 
 
 def load(root: Path, *, believe_trust: bool = False) -> dict[str, InputTree]:
     """The recorded trees whose ``inputs/<id>`` is still a real directory. All are untrusted
-    unless ``believe_trust`` says that scripts can't write the records (see ``HandleStore``)."""
+    unless ``believe_trust`` says that scripts can't write the records (see ``HandleStore``). A
+    label is believed only for the directory it was given for: another session on the root may
+    have replaced that and its record been overwritten."""
     state = workspace.state_dir(root)
     try:
         raw = workspace.read_control_file(state, _RECORDS, _MAX_RECORDS_BYTES)
@@ -178,8 +191,16 @@ def load(root: Path, *, believe_trust: bool = False) -> dict[str, InputTree]:
     for input_id, rec in records.items():
         tree = _parse(root, input_id, rec)
         if tree is not None:
-            out[input_id] = replace(tree, trusted=believe_trust and tree.trusted is True)
+            out[input_id] = replace(tree, trusted=(
+                believe_trust and tree.trusted is True and _is_folder(root / tree.path, tree)))
     return out
+
+
+def _is_folder(path: Path, tree: InputTree) -> bool:
+    try:
+        return _folder_id(path) == tree.folder
+    except OSError:
+        return False
 
 
 def _parse(root: Path, input_id: Any, rec: Any) -> InputTree | None:

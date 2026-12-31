@@ -119,7 +119,9 @@ def test_an_explicit_label_wins_over_the_call(root):
     assert store.mark.marked is True
 
 
-def test_the_workspace_is_marked_before_the_file_is_in_place(root, monkeypatch, store_one):
+@pytest.mark.parametrize("way", sorted(WAYS_IN.keys() - {"register", "adopt", "put_input"}))
+def test_the_workspace_is_marked_before_the_file_is_in_place(root, monkeypatch, way):
+    """The three left out are told of a file that is there already."""
     store = open_store(root)
     marked = []
     for name in ("replace", "rename"):
@@ -131,8 +133,8 @@ def test_the_workspace_is_marked_before_the_file_is_in_place(root, monkeypatch, 
             return _real(src, dst, *a, **kw)
 
         monkeypatch.setattr(handles_module.os, name, spy)
-    store_one(store)
-    assert all(marked)
+    WAYS_IN[way](store)
+    assert marked and all(marked)
 
 
 def test_a_replaced_handle_gets_the_new_label(root):
@@ -162,7 +164,8 @@ def test_the_record_has_the_label_and_the_summary_does_not(root):
         assert labelled.summary(max_chars=90) == plain.summary(max_chars=90)
     assert plain.record()["trust"] == UNTRUSTED
     h = store.put("x", source="t")
-    assert "trust" not in store.summary(h.id) and "trust" not in store.manifest()[h.id]
+    assert not {"trust", "digest"} & (store.summary(h.id).keys() | store.manifest()[h.id].keys())
+    assert "digest" not in h.record()
 
 
 # --- a reopened store ----------------------------------------------------------------------------
@@ -226,6 +229,63 @@ def test_a_record_that_could_not_be_read_yet_keeps_no_label_that_is_not_believed
         store.put("x", source="t", trust=TRUSTED)     # saves the manifest
     again = HandleStore(root, believe_trust=True)
     assert again.trust_of("a") == (TRUSTED if believed else UNTRUSTED)
+
+
+def test_a_label_is_believed_only_for_the_bytes_it_was_given_for(root):
+    store = open_store(root)
+    h = store.put("mine", source="t", id="a", trust=TRUSTED)
+    (root / h.path).write_text("other")
+    again = HandleStore(root, believe_trust=True)
+    assert again.get("a") == "other" and again.trust_of("a") == UNTRUSTED
+    assert again.mark.marked is True
+
+
+@pytest.mark.parametrize("change", [
+    lambda r: r.pop("digest"), lambda r: r.update(digest=None), lambda r: r.update(digest="v2:")])
+def test_a_label_without_the_digest_of_its_file_is_not_believed(root, change):
+    open_store(root).put("mine", source="t", id="a", trust=TRUSTED)
+    _rewrite_manifest(root, change)
+    again = HandleStore(root, believe_trust=True)
+    assert (again.trust_of("a"), again.mark.marked) == (UNTRUSTED, True)
+
+
+def test_the_digest_is_checked_when_a_frame_can_be_read_again(root, monkeypatch):
+    h = open_store(root).put(pd.DataFrame({"a": [1]}), source="t", id="a", trust=TRUSTED)
+    with monkeypatch.context() as m:
+        m.setattr(HandleStore, "_describe_dataframe",
+                  lambda self, path: (_ for _ in ()).throw(OSError("not now")))
+        HandleStore(root, believe_trust=True).put("x", source="t", trust=TRUSTED)
+    pd.DataFrame({"a": [2]}).to_parquet(root / h.path)
+    assert HandleStore(root, believe_trust=True).trust_of("a") == UNTRUSTED
+
+
+def test_a_record_that_cannot_be_checked_marks_the_workspace(root):
+    h = open_store(root).put("mine", source="t", id="a", trust=TRUSTED)
+    (root / h.path).write_bytes(b"\xff\xfe")
+    again = HandleStore(root, believe_trust=True)
+    assert again.manifest() == {} and again.mark.marked is True
+
+
+def test_two_stores_that_use_one_id_do_not_share_its_label(root):
+    a, b = open_store(root), open_store(root)
+    assert b.put("mine", source="t", trust=TRUSTED).id == "h1"
+    assert a.put("theirs", source="t", trust=UNTRUSTED).id == "h1"
+    b.put("more", source="t", trust=TRUSTED)      # saves what b knows of h1
+    again = HandleStore(root, believe_trust=True)
+    assert again.get("h1") == "theirs" and again.trust_of("h1") == UNTRUSTED
+
+
+def test_distrust_is_saved_later_if_it_could_not_be(root, monkeypatch):
+    store = open_store(root)
+    store.put("mine", source="t", id="a", trust=TRUSTED)
+    with monkeypatch.context() as m:
+        m.setattr(store, "_atomic", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+        for _ in range(2):
+            with pytest.raises(OSError, match="disk full"):
+                store.distrust("a")
+            assert store.trust_of("a") == UNTRUSTED
+    store.distrust("a")
+    assert HandleStore(root, believe_trust=True).trust_of("a") == UNTRUSTED
 
 
 def test_reopening_an_empty_store_marks_nothing(root):
@@ -411,6 +471,7 @@ def test_an_upload_that_fails_leaves_no_trusted_record(container, root, monkeypa
         with pytest.raises(OSError, match="disk full"):
             sess.add_input(b"two", input_id="i", name="a.txt", trusted=trusted)
     assert (root / "inputs/i/a.txt").read_bytes() == b"two"
+    assert sess.mark.marked is True
     assert sess.store.trust_of(sess.inputs["i"].id) == UNTRUSTED
     again = Session.create(_config(root))
     assert again.store.trust_of(again.inputs["i"].id) == UNTRUSTED
@@ -446,7 +507,89 @@ def test_a_tree_that_fails_leaves_no_trusted_record(container, root, source, mon
         with pytest.raises(OSError, match="disk full"):
             sess.add_input_tree(source, input_id="i", replace=True, trusted=trusted)
     assert sess.input_trees["i"].trusted is False
-    assert sess.mark.marked is not trusted
+    assert sess.mark.marked is True
+
+
+def test_a_failure_that_leaves_nothing_untrusted_does_not_mark(container, root, source):
+    sess = Session.create(_config(root, max_input_bytes=3, max_input_tree_files=0))
+    sess.add_input(b"one", input_id="i", name="a.txt", trusted=True)
+    with pytest.raises(ValueError, match="too large"):
+        sess.add_input(b"four", input_id="i", name="a.txt", trusted=True)
+    with pytest.raises(ValueError, match="max_input_tree_files"):
+        sess.add_input_tree(source, input_id="t", trusted=True)
+    assert sess.mark.marked is False and sess.inputs["i"].trust == TRUSTED
+
+
+def test_a_stale_record_of_another_session_does_not_vouch_for_a_new_upload(container, root):
+    a = Session.create(_config(root))
+    a.add_input(b"mine", input_id="u", name="a.txt", trusted=True)
+    b = Session.create(_config(root))
+    a.add_input(b"theirs", input_id="u", name="a.txt", trusted=False)
+    b.store.put("x", source="t", trust=TRUSTED)      # saves what b knows of the upload
+    again = Session.create(_config(root))
+    path = again.inputs["u"].path
+    assert (root / path).read_bytes() == b"theirs"
+    assert again.label_at(path) == (UNTRUSTED, again.inputs["u"].id)
+
+
+def test_an_upload_tried_again_while_nothing_can_be_saved_is_not_trusted(
+        container, root, monkeypatch):
+    sess = Session.create(_config(root))
+    sess.add_input(b"mine", input_id="u", name="a.txt", trusted=True)
+    with monkeypatch.context() as m:
+        m.setattr(HandleStore, "_atomic", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+        for _ in range(2):
+            with pytest.raises(OSError, match="disk full"):
+                sess.add_input(b"theirs", input_id="u", name="a.txt", trusted=False)
+    again = Session.create(_config(root))
+    h = again.inputs["u"]
+    assert (root / h.path).read_bytes() == b"mine"
+    assert again.mark.marked is True
+
+
+def test_a_tree_tried_again_while_nothing_can_be_saved_is_not_replaced(
+        container, root, source, monkeypatch):
+    sess = Session.create(_config(root))
+    sess.add_input_tree(source, input_id="i", trusted=True)
+    (source / "a.txt").write_text("theirs")
+    with monkeypatch.context() as m:
+        m.setattr(input_trees, "save", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+        for _ in range(2):
+            with pytest.raises(OSError, match="disk full"):
+                sess.add_input_tree(source, input_id="i", replace=True, trusted=False)
+    assert (root / "inputs/i/a.txt").read_text() == "a"
+    assert sess.mark.marked is True
+
+
+def test_a_label_lowered_while_another_tree_is_copied_stays_lowered(container, root, source):
+    a, b = Session.create(_config(root)), Session.create(_config(root))
+    a.add_input_tree(source, input_id="i", trusted=True)
+
+    def meanwhile(rel):
+        b.add_input_tree(source, input_id="i", trusted=False)
+        return False
+
+    assert a.add_input_tree(source, input_id="new", trusted=True, ignore=meanwhile).trusted is True
+    assert (a.input_trees["i"].trusted, a.input_trees["new"].trusted) == (False, True)
+
+
+def test_a_tree_record_does_not_vouch_for_a_folder_that_replaced_it(
+        container, root, source, monkeypatch):
+    a, b = Session.create(_config(root)), Session.create(_config(root))
+    real = input_trees.stage
+
+    def stage(*args, **kw):
+        staged = real(*args, **kw)
+        monkeypatch.setattr(input_trees, "stage", real)
+        (source / "a.txt").write_text("theirs")
+        b.add_input_tree(source, input_id="i", replace=True, trusted=False)
+        return staged
+
+    monkeypatch.setattr(input_trees, "stage", stage)
+    a.add_input_tree(source, input_id="i", trusted=True)      # its record is saved last
+    again = Session.create(_config(root))
+    assert (root / "inputs/i/a.txt").read_text() == "theirs"
+    assert again.label_at("inputs/i/a.txt") == (UNTRUSTED, None)
 
 
 def test_a_tree_added_again_can_only_lose_trust(container, root, source):
