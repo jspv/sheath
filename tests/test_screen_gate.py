@@ -12,6 +12,7 @@ import sys
 import textwrap
 import threading
 import time
+from datetime import datetime, timezone
 from urllib.parse import quote
 
 import pytest
@@ -1116,13 +1117,9 @@ def test_a_text_file_from_a_spilling_tool_is_scanned(sess, fake):
     Content("data", uri=f"data:text/plain {BAD}", media_type="text/plain"),
     Content("data", uri=f"data:{BAD}"),
     Content("data", uri=f'data:"text/plain",{BAD}'),
-    Content("data", uri=f'data:application/json;x="a,b";base64,{B64}'),
-    Content("data", uri=f'data:text/plain;x="ab";base64,{B64}'),
     Content("data", uri=f"data:text/plain; base64,{B64}"),
-    Content("data", uri=f"data:text/plain;base64;x=y,{B64}"),
     Content("data", uri=f"data:text/plain;base64 ,{B64}")],
-    ids=["base64", "bytes", "utf-16", "no comma", "no type", "quoted type", "quoted comma", "quote",
-         "space", "order", "end"])
+    ids=["base64", "bytes", "utf-16", "no comma", "no type", "quoted type", "space", "end"])
 def test_a_text_file_that_cannot_be_read_is_an_error(sess, fake, item):
     items = [item, Content.from_text("beside it")]
     result = call(new_state(sess, fake), raw(items))
@@ -1136,6 +1133,17 @@ def test_a_text_file_that_cannot_be_read_is_an_error(sess, fake, item):
 
 
 UNREADABLE = Content("data", uri="data:text/plain;base64,@@@", media_type="text/plain")
+
+
+@pytest.mark.parametrize("head, parameter", [
+    ('application/json;x="a,b";base64', 'x="a,b"'), ('text/plain;x="ab";base64', 'x="ab"'),
+    ("text/plain;base64;x=y", "x=y")])
+def test_a_text_file_with_a_doubtful_head_is_an_error(sess, fake, head, parameter):
+    items = [Content("data", uri=f"data:{head},{B64}"), Content.from_text("beside it")]
+    [hid] = held_in(call(new_state(sess, fake), raw(items)), WITHHELD_UNCHECKED_NOTICE,
+                    left_out=True)
+    assert sess.store.get(hid) == f"{parameter}\nbeside it"
+    assert fake.batches == [[f"{parameter}\nbeside it"]]
 
 
 @pytest.mark.parametrize("known", [False, True])
@@ -1190,7 +1198,6 @@ def test_an_item_that_cannot_be_written_as_json_is_an_error(sess, fake):
 
 
 @pytest.mark.parametrize("item", [
-    Content("data", uri='data:application/pdf;name="a, b.pdf";base64,QUFB'),
     Content.from_data(b"\xff", "audio/wav"), Content.from_data(b"\xff", "application/pdf"),
     Content.from_uri("https://a.example/a.txt", media_type="text/plain")])
 def test_other_items_pass(sess, fake, item):
@@ -1202,7 +1209,7 @@ def test_an_ordinary_file_name_in_a_data_uri_can_be_read(sess, fake):
     items = [Content("data", uri="data:text/plain;name=my%20file's.txt;base64,aGk=",
                      media_type="text/plain")]
     assert call(new_state(sess, fake), raw(items)) is items
-    assert fake.batches == [["hi"]]
+    assert fake.batches == [["name=my file's.txt\nhi"]]
 
 
 @pytest.mark.parametrize("head", ["", ";charset=utf-8"])
@@ -1233,6 +1240,38 @@ def test_the_name_of_a_file_is_scanned(sess, fake, where):
     [[scanned]] = fake.batches
     assert scanned.startswith("see file\n") and BAD in scanned
     assert result[0].text == FLAGGED_NOTICE + "see file" and result[1] is item
+
+
+@pytest.mark.parametrize("head, scanned", [
+    (f"application/pdf;name={quote(BAD)}", f"name={BAD}"),
+    (f"application/pdf;charset=utf-8;name={BAD};x=1", f"name={BAD}; x=1"),
+    (f'application/pdf;name="{BAD}"', f'name="{BAD}"'),
+    (f'application/pdf;name="a, \\", {BAD}"', f'name="a, \\", {BAD}"'),
+    (f"image/png;{BAD}", BAD),
+    (f"image/png;charset={BAD}", f"charset={BAD}"),
+])
+def test_the_parameters_of_a_data_uri_are_scanned(sess, fake, head, scanned):
+    """They are sent to the provider with the rest of it."""
+    item = Content("data", uri=f"data:{head};base64,/w==", name="a.pdf",
+                   media_type="application/pdf")
+    result = call(new_state(sess, fake), raw([item]))
+    assert fake.batches == [[f"a.pdf\n{scanned}"]]
+    assert result[0].text == FLAGGED_NOTICE and result[1] is item
+
+
+@pytest.mark.parametrize("head", ["", ";charset=utf-8", "; Charset=UTF-8 "])
+def test_plain_parameters_of_a_data_uri_are_not_scanned(sess, fake, head):
+    items = [Content("data", uri=f"data:application/pdf{head};base64,/w==",
+                     media_type="application/pdf")]
+    assert call(new_state(sess, fake), raw(items)) is items and fake.batches == []
+
+
+@pytest.mark.parametrize("name", [f'"a, {BAD}', f'"a\\", {BAD}'])
+def test_a_data_uri_whose_head_has_no_clear_end_is_an_error(sess, fake, name):
+    item = Content("data", uri=f"data:application/pdf;name={name};base64,/w==",
+                   media_type="application/pdf")
+    held_in(call(new_state(sess, fake), raw([Content.from_text("see file"), item])),
+            WITHHELD_UNCHECKED_NOTICE, left_out=True)
 
 
 # --- what is beside the text of an item -------------------------------------------------------
@@ -1291,9 +1330,17 @@ def test_the_properties_of_an_item_are_scanned(sess, fake, item):
     assert scanned.endswith(json.dumps(item.additional_properties))
 
 
+def test_properties_that_hold_a_date_are_scanned(sess, fake):
+    """AG-UI's ``state_update()`` puts the state of a host's tool there, whatever is in it."""
+    at = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    items = [Content.from_text("a", additional_properties={"state": {"at": at, "by": "me"}})]
+    assert call(new_state(sess, fake), raw(items)) is items
+    assert fake.batches == [[f'a\n{{"state": {{"at": "{at}", "by": "me"}}}}']]
+
+
 def test_properties_that_cannot_be_written_as_json_are_an_error(sess, fake):
     """The rest is scanned all the same."""
-    item = Content.from_text("a", additional_properties={"x": object()})
+    item = Content.from_text("a", additional_properties={"x": {("no", "key"): 1}})
     result = call(new_state(sess, fake), raw([item]))
     [hid] = held_in(result, WITHHELD_UNCHECKED_NOTICE)
     assert sess.store.get(hid) == "a" and fake.batches == [["a"]]
@@ -1323,6 +1370,16 @@ def test_an_mcp_server_cannot_set_the_properties_a_client_reads(sess, fake):
         {"content": [item, resource], "structuredContent": SHELL, "_meta": SHELL} | SHELL)
     items = MCPStdioTool(name="t", command="x")._parse_tool_result_from_mcp(result)
     assert items and all(set(c.additional_properties) <= {"_meta"} for c in items)
+
+
+def test_the_own_value_of_a_string_is_scanned(sess, fake):
+    """A client sends that, whatever ``str()`` makes of it."""
+    class Quiet(str):
+        def __str__(self):
+            return "nothing to see"
+
+    result = call(new_state(sess, fake), raw([Content.from_text(Quiet(BAD))]))
+    assert fake.batches == [[BAD]] and result[0].text == FLAGGED_NOTICE + BAD
 
 
 # --- escapes ----------------------------------------------------------------------------------

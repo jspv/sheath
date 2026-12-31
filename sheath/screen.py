@@ -32,6 +32,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+from urllib.parse import unquote
 
 from agent_framework import Content, FunctionMiddleware, FunctionTool
 
@@ -500,12 +501,15 @@ def _parts_of(item: Content) -> list[Callable[[], str]]:
     if item.type not in ("text", "error", "data", "uri"):     # a kind not known here
         return [lambda: json.dumps(item.to_dict(), ensure_ascii=False)]
     texts = [item.text, item.message, item.error_code, item.error_details, item.name]
-    parts: list[Callable[[], str]] = [functools.partial(str, text) for text in texts
+    # Not str(text): a subclass can make something else of it than what a client sends.
+    parts: list[Callable[[], str]] = [functools.partial(str.__str__, text) for text in texts
                                       if isinstance(text, str)]
     if item.additional_properties:     # of these too a client can take text for the model
-        parts.append(lambda: json.dumps(item.additional_properties, ensure_ascii=False))
+        parts.append(lambda: json.dumps(item.additional_properties, ensure_ascii=False,
+                                        default=str))
     uri = item.uri
     if item.type in ("data", "uri") and isinstance(uri, str) and uri[:5].lower() == "data:":
+        parts.append(lambda: _head_text(uri))
         # Clients go by either type, so one that says text is enough. A URI without a real type is
         # taken for text: with none it is that by the standard.
         inner = _media_type(uri[5:].partition(",")[0])
@@ -530,6 +534,22 @@ _PLAIN_TYPE = re.compile(r"[\w.+-]+/[\w.+-]+", re.ASCII)
 # "base64" in the wrong place, could make one reader decode it in another way than the next.
 _PLAIN_HEAD = re.compile(r"data:([\w.+-]+/[\w.+-]+)?( ?; ?[\w.+-]+=[\w!#$%&'*+.^`|~-]*)*"
                          r"(;base64)?", re.ASCII | re.IGNORECASE)
+
+
+# All before the first comma that is not in quotes.
+_HEAD = re.compile(r'(?:[^",]++|"(?:\\.|[^"\\])*+")*+(?=,|$)', re.DOTALL)
+# Of the parameters there, those that say how to read the data and nothing else.
+_PLAIN_PARAMETER = re.compile(r"\s*(base64|charset=[\w.:+-]{1,20})\s*", re.ASCII | re.IGNORECASE)
+
+
+def _head_text(uri: str) -> str:
+    """The parameters in the head of a data URI, such as a file name: the provider gets them.
+    Raises if a quote in it is not closed, as it is then not clear where the data starts."""
+    head = _HEAD.match(uri, 5)
+    if head is None:
+        raise ValueError("the head of the data URI cannot be read")
+    parameters = head[0].split(";")[1:]
+    return unquote("; ".join(p.strip() for p in parameters if not _PLAIN_PARAMETER.fullmatch(p)))
 
 
 def _file_text(uri: str) -> str:
