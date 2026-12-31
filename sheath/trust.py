@@ -20,7 +20,7 @@ import json
 import logging
 import os
 import stat
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -180,8 +180,37 @@ class ToolTrust:
         """The MCP servers that something is set for."""
         return {*self.mcp_tools, *(key[0] for key in self.rules if isinstance(key, tuple))}
 
+    def unmatched(self, functions: Iterable[FunctionTool],
+                  server: str | None = None) -> tuple[str, ...]:
+        """The names set here that none of ``functions`` has: the tools of the MCP server
+        ``server``, or the host's own for ``None``. Worth a warning: a rule under a wrong name
+        leaves the tool it was meant for to the lists."""
+        if server is None:
+            named = [*self.tools, *(key for key in self.rules if isinstance(key, str))]
+            have = {function.name for function in functions}
+        else:
+            named = [*self.mcp_tools.get(server, ()),
+                     *(key[1] for key in self.rules
+                       if isinstance(key, tuple) and key[0] == server)]
+            have = {mcp_name(function) for function in functions}
+        return tuple(dict.fromkeys(name for name in named if name not in have))
+
 
 _NOTHING_TRUSTED = ToolTrust()
+
+
+def _properties(function: FunctionTool) -> Mapping[str, Any]:
+    properties = getattr(function, "additional_properties", None)
+    return properties if isinstance(properties, Mapping) else {}
+
+
+def mcp_name(function: FunctionTool) -> str | None:
+    """What its MCP server calls the tool ``function``; ``None`` if it is not a server's tool."""
+    # MAF's private names for the tool's name before tool_name_prefix, and for the mark that it
+    # is a tool and not one of the server's prompts. Read only here.
+    properties = _properties(function)
+    name, is_tool = properties.get("_mcp_remote_name"), properties.get("_mcp_is_tool")
+    return name if isinstance(name, str) and name and is_tool is True else None
 
 
 def call_label(function: FunctionTool, arguments: Any) -> str:
@@ -194,18 +223,12 @@ def call_label(function: FunctionTool, arguments: Any) -> str:
     trust = getattr(function, "sheath_trust", None)
     if not isinstance(trust, ToolTrust):
         trust = _NOTHING_TRUSTED
-    properties = getattr(function, "additional_properties", None)
-    if not isinstance(properties, Mapping):
-        properties = {}
+    properties = _properties(function)
     key: str | tuple[str, str]
     mcp = _is_mcp(function, properties)
     if mcp:
-        server = getattr(function, "sheath_mcp_server", None)
-        # MAF's private names for the tool's name before tool_name_prefix, and for the mark that
-        # it is a tool and not one of the server's prompts. Read only here.
-        name, is_tool = properties.get("_mcp_remote_name"), properties.get("_mcp_is_tool")
-        if not (isinstance(server, str) and server and isinstance(name, str) and name
-                and is_tool is True):
+        server, name = getattr(function, "sheath_mcp_server", None), mcp_name(function)
+        if not (isinstance(server, str) and server and name):
             return UNTRUSTED
         key, listed = (server, name), name in trust.mcp_tools.get(server, ())
     else:

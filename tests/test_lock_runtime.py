@@ -335,7 +335,9 @@ def test_sheath_level_agent_instructions_not_drift(tmp_path):
 def test_the_content_screens_keywords_are_named(tmp_path):
     from test_screen_gate import Fake
 
-    run = _run(_locked(tmp_path), screen=Fake(), trust_rules={"q": lambda args: True})
+    d = _locked(tmp_path, '[tools]\npython = ["tools.t:q"]\n', {
+        "tools/__init__.py": "", "tools/t.py": 'def q() -> str:\n    """Q."""\n    return ""\n'})
+    run = _run(d, screen=Fake(), trust_rules={"q": lambda args: True})
     assert run.warnings == []
     assert _sheath_events(run.events) == ["not locked: client, screen, trust_rules"]
 

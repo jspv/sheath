@@ -16,7 +16,7 @@ from agent_framework._harness._todo import TodoProvider
 from agent_framework._tools import SKIP_PARSING, normalize_tools
 from pydantic import BaseModel
 
-from sheath import Session, SheathConfig
+from sheath import Session, Sheath, SheathConfig
 from sheath.behaviors import Behaviors
 from sheath.config import ScreenConfig
 from sheath.prompts import PromptOverrides
@@ -456,6 +456,116 @@ def test_servers_with_the_same_name_that_nothing_is_set_for_are_not_warned_of(tm
     on_agent(tmp_path, body, settings={"mcp": {"mail": ("a",)}},
              tools=[FakeMCP("graph", "a", prefix=prefix) for prefix in ("g_", "m_")])
     assert "graph" not in caplog.text
+
+
+def warnings_in(caplog):
+    return [r.getMessage() for r in caplog.records if r.name.startswith("sheath")]
+
+
+def test_a_name_the_server_does_not_have_is_warned_of(tmp_path, caplog):
+    """A rule with a typo leaves its tool trusted by the list. Said once, and again only when
+    the server's list of tools changes. ``g_b`` is what the model sees, not the server's name."""
+    server, events = FakeMCP("graph", "a", "b", "c", prefix="g_"), []
+
+    async def body(sess, functions):
+        assert labels(functions, "g_a", "g_b") == [TRUSTED, UNTRUSTED]
+        [first] = warnings_in(caplog)
+        assert "graph" in first and first.endswith(": g_b, nosuch, aa")
+        await server.load_tools()                       # as a reconnect does
+        assert len(warnings_in(caplog)) == 1
+        sess.subscribe(events.append)
+        server.offered.append("nosuch")
+        await server.load_tools()
+        [_, second] = warnings_in(caplog)
+        assert second.endswith(": g_b, aa")
+        [event] = events
+        assert (event.tool, event.agent) == ("mcp:graph", None)
+        assert event.message.startswith("warning: ") and event.message.endswith(": g_b, aa")
+
+    on_agent(tmp_path, body, tools=[server],
+             settings={"mcp": {"graph": ("a", "g_b", "nosuch"), "mail": ("x",)},
+                       "rules": {("graph", "aa"): lambda args: False,
+                                 ("graph", "c"): lambda args: False}})
+
+
+def test_unmatched_names_are_those_of_one_source():
+    def rule(args):
+        return True
+
+    trust = ToolTrust(tools=("t",), mcp_tools={"graph": ("a", "x"), "mail": ("m",)},
+                      rules={"r": rule, ("graph", "x"): rule, ("mail", "n"): rule})
+    functions = [mcp_function("a", name="g_a"), host_tool("t")]
+    assert trust.unmatched(functions, "graph") == ("x",)
+    assert trust.unmatched(functions, "mail") == ("m", "n")
+    assert trust.unmatched(functions, "other") == ()
+    assert trust.unmatched(functions) == ("r",)
+
+
+def test_names_that_the_server_has_are_not_warned_of(tmp_path, caplog):
+    """Also one the agent does not get, as ``allowed_tools`` or a deferred tool has it."""
+    server = FakeMCP("graph", "a")
+    server._functions = [mcp_function("a"), mcp_function("hidden")]
+    unlisted = FakeMCP("mail")
+    unlisted.load_tools_flag = False                    # nobody asked for its tools
+
+    async def body(sess, functions):
+        assert warnings_in(caplog) == []
+
+    on_agent(tmp_path, body, tools=[server, unlisted, host_tool()],
+             settings={"mcp": {"graph": ("a", "hidden"), "mail": ("x",)}, "tools": ("query",)})
+
+
+def test_a_prompt_of_the_server_is_not_a_tool_it_has(tmp_path, caplog):
+    async def body(sess, functions):
+        [warning] = warnings_in(caplog)
+        assert warning.endswith(": a")
+
+    on_agent(tmp_path, body, tools=[FakeMCP("graph", "a", properties={"_mcp_is_tool": False})],
+             settings={"mcp": {"graph": ("a",)}})
+
+
+def test_each_agent_is_warned_of_its_own_names(tmp_path, caplog):
+    events = []
+    spec = SubagentSpec(description="d", client=StubChatClient([text("")]),
+                        tools=(FakeMCP("graph", "a"), host_tool()),
+                        trust=ToolTrust(tools=("qurey",), mcp_tools={"graph": ("theirs",)}))
+
+    async def main():
+        async with session(tmp_path, mcp={"graph": ("ours",)}, tools=("mine",)) as sess:
+            sess.subscribe(events.append)
+            await sess.create_agent(StubChatClient([text("")]), tools=[FakeMCP("graph", "a")],
+                                    bundles=("code",), subagents={"helper": spec})
+    asyncio.run(main())
+    assert sorted((e.agent or "", e.tool, e.message.rpartition(": ")[2]) for e in events) == [
+        ("", "mcp:graph", "ours"), ("", "sheath", "mine"),
+        ("helper", "mcp:graph", "theirs"), ("helper", "sheath", "qurey")]
+    assert len(warnings_in(caplog)) == 4
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["ask", "agui"])
+def test_the_warning_reaches_a_host_that_subscribes_after_the_connect(tmp_path, stream):
+    """It is held until the first turn. An AG-UI client's stream still begins with its run."""
+    if stream:
+        pytest.importorskip("agent_framework_ag_ui")
+    events, streamed = [], []
+    config = SheathConfig(root_dir=tmp_path / "r",
+                          screen=ScreenConfig(trusted_mcp_tools={"graph": ("nosuch",)}))
+    sheath = Sheath(config, client=StubChatClient([text("a"), text("b")]),
+                    tools=[FakeMCP("graph", "a")], on_status=events.append)
+
+    async def main():
+        conv = await sheath.aopen("c")
+        for i in range(2):
+            if stream:
+                turn = {"thread_id": "c", "run_id": str(i),
+                        "messages": [{"id": "1", "role": "user", "content": "go"}]}
+                streamed.append([e.type async for e in conv.astream_agui(turn)])
+            else:
+                assert (await conv.aask("go")).error is None
+        await sheath.aclose_sessions()
+    asyncio.run(main())
+    assert len([e for e in events if "nosuch" in e.message]) == 1
+    assert all(types[0] == "RUN_STARTED" for types in streamed) and len(streamed) == 2 * stream
 
 
 def test_servers_of_two_agents_can_have_the_same_name(tmp_path, caplog):

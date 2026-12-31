@@ -2,9 +2,10 @@
 
 This is the only place a profile's code runs: the references to tools, trust rules, a classifier
 and a client factory that it names are imported here, and nothing else. MCP servers become
-``tool_factory`` builds, so each conversation gets its own server. Their ``{ env = "NAME" }`` values, and the model's
-``api_key``, are read only when a server or client is built (from ``os.environ``, then
-``./.env``, which is never exported). No ``ProfileError`` raised here contains a resolved value.
+``tool_factory`` builds, so each conversation gets its own server. Their ``{ env = "NAME" }``
+values, and the model's ``api_key``, are read only when a server or client is built (from
+``os.environ``, then ``./.env``, which is never exported). No ``ProfileError`` raised here
+contains a resolved value.
 """
 
 from __future__ import annotations
@@ -25,10 +26,12 @@ from typing import Any, Callable
 from .api import ToolFactory, tool_factory
 from .config import SheathConfig
 from .paths import PathEscapesRootError, safe_path
+from .profile_overrides import drops_screen_text, screen_text_dropped
 from .profile_roles import RoleSpec
 from .profile_tables import Problem, _join
 from .profile_tools import EnvRef, McpSpec
 from .profiles import PROFILE_FILE, ModelSpec, Profile, ProfileError
+from .prompts import PromptOverrides
 from .screen import ScreenUnavailable, check_screen, default_screen
 from .screen_judge import JudgeScreen
 from .subagents import SubagentSpec
@@ -49,6 +52,11 @@ def _build(profile: Profile, *, skip: Collection[str],
     """``build_sheath_kwargs``, leaving out (and so never importing or calling) the keywords in
     ``skip``, which the caller supplies itself. ``config`` is the one it supplies, if it does: it
     then says whether the content screen is on."""
+    if "tools" in skip:     # what the profile trusts is of its own tools, not of the caller's
+        profile = dataclasses.replace(profile, mcp={}, trusted=(), trust_rules={})
+    screened = (config or profile.config).screen.enabled
+    if screened:    # the loader has looked only if the file itself turns the screen on
+        _check_screen_text(profile, skip)
     screen = profile.screen_config()
     kwargs: dict[str, Any] = {
         "config": (profile.config if screen == profile.config.screen
@@ -68,7 +76,7 @@ def _build(profile: Profile, *, skip: Collection[str],
         rules = _trust_rules(profile.root, profile.trust_rules, profile.mcp, file=PROFILE_FILE)
         if rules:
             kwargs["trust_rules"] = rules
-    if "screen" not in skip and (config or profile.config).screen.enabled:
+    if "screen" not in skip and screened:
         named = profile.judge_model is not None or profile.classifier is not None
         if named or config is None:     # else the session finds the default for the host's config
             kwargs["screen"] = _screen(profile)
@@ -153,37 +161,88 @@ def _import_rule(root: Path, ref: str, *, file: str, key: str) -> TrustRule:
     return rule
 
 
+def _check_screen_text(profile: Profile, skip: Collection[str]) -> None:
+    """Refuse an override that takes out what the notices of the content screen mean."""
+    def dropped(overrides: PromptOverrides | None) -> bool:
+        return overrides is not None and drops_screen_text(overrides.fragments.get("screen"))
+
+    key, own_file = "instructions.override.screen", "instructions/screen.md"
+    problems = []
+    if "prompt_overrides" not in skip and dropped(profile.prompt_overrides):
+        problems.append(screen_text_dropped(own_file, "") if (profile.root / own_file).is_file()
+                        else screen_text_dropped(PROFILE_FILE, key))
+    if "subagents" not in skip:
+        problems += [screen_text_dropped(f"agents/{name}.toml", key)
+                     for name, role in profile.subagents.items()
+                     if dropped(role.prompt_overrides)]
+    if problems:
+        raise ProfileError(problems)
+
+
 def _screen(profile: Profile) -> Any:
     """What scans untrusted text: the model judge, the profile's own screen or the default."""
     if profile.judge_model is not None:
         return JudgeScreen(model=profile.judge_model)    # the Sheath gives it a client
-    ref, key = profile.classifier, "screen.classifier"
-    if ref is None:
+    if profile.classifier is None:
         try:
             return default_screen()
         except ScreenUnavailable as e:
             raise ProfileError([Problem(
                 PROFILE_FILE, "screen.enabled", str(e),
                 "do that, or name a judge_model or a classifier in [screen].")]) from e
+    return _own_screen(profile.root, profile.classifier, key="screen.classifier")
+
+
+def _own_screen(root: Path, ref: str, *, key: str) -> Any:
+    """The screen that ``ref`` names, or that the function it names returns: called here, once."""
     from .screen_local import LocalScreen, ScreenModel
 
-    found = _resolve(profile.root, ref, file=PROFILE_FILE, key=key)
-    if isinstance(found, ScreenModel):
-        try:
+    found, is_or_returned = _resolve(root, ref, file=PROFILE_FILE, key=key), "is"
+    try:
+        if inspect.isfunction(found):
+            found, is_or_returned = _made_screen(found, ref, key=key), "returned"
+        if isinstance(found, ScreenModel):
             return LocalScreen(found)
-        except ScreenUnavailable as e:
-            raise ProfileError([Problem(PROFILE_FILE, key, str(e), "do that, or name another "
-                                        "classifier.")]) from e
+    except ScreenUnavailable as e:
+        raise ProfileError([Problem(PROFILE_FILE, key, str(e), "do that, or name another "
+                                    "classifier.")]) from e
     try:
         check_screen(found)
     except TypeError:
         what = ("a class" if isinstance(found, type) else "a function" if
                 inspect.isroutine(found) else f"a {type(found).__name__}")
         raise ProfileError([Problem(
-            PROFILE_FILE, key, f"{json.dumps(ref)} is {what}, not a screen.",
-            "name a ScreenModel, or a screen itself: an object with a name (a string) and a "
-            "screen(texts) method.")]) from None
+            PROFILE_FILE, key, f"{json.dumps(ref)} {is_or_returned} {what}, not a screen.",
+            "name a ScreenModel, a screen itself (an object with a name, a string, and a "
+            "screen(texts) method), or a function without arguments that returns one of "
+            "these.")]) from None
     return found
+
+
+def _made_screen(make: Callable[[], Any], ref: str, *, key: str) -> Any:
+    """What ``make`` returns. Its errors become a ``ProfileError``, but for the
+    ``ScreenUnavailable`` of a screen that says what it lacks."""
+    try:
+        inspect.signature(make).bind()
+    except TypeError:
+        raise ProfileError([Problem(
+            PROFILE_FILE, key, f"{json.dumps(ref)} needs arguments, and is called with none.",
+            "give each parameter a default.")]) from None
+    try:
+        made = make()
+    except (ProfileError, ScreenUnavailable):
+        raise
+    except (Exception, SystemExit) as e:
+        raise ProfileError([Problem(
+            PROFILE_FILE, key, f"{json.dumps(ref)} failed: {type(e).__name__}: {e}",
+            "fix the function, or check the environment it reads.")]) from e
+    if inspect.isawaitable(made):
+        if inspect.iscoroutine(made):
+            made.close()
+        raise ProfileError([Problem(
+            PROFILE_FILE, key, f"{json.dumps(ref)} returned an awaitable, not a screen.",
+            "make it a plain function, not an async one.")])
+    return made
 
 
 def _is_tool(obj: Any) -> bool:

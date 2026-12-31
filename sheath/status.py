@@ -56,6 +56,12 @@ class StatusBus:
 
         return unsubscribe
 
+    @property
+    def heard(self) -> bool:
+        """Whether anyone is subscribed."""
+        with self._lock:
+            return bool(self._subscribers)
+
     def emit(self, event: StatusEvent) -> None:
         """Stamp ``event`` with seq + timestamp and deliver to every subscriber.
 

@@ -27,6 +27,22 @@ TOOL_DESCRIPTIONS_KEY = Key(MapOf(
     doc="Replacement descriptions of built-in tools, by tool name."))
 
 
+def drops_screen_text(override: Override | None) -> bool:
+    """Whether ``override``, of the ``screen`` fragment, leaves out some of the default text."""
+    return (override is not None and override.replace is not None
+            and FRAGMENTS["screen"].default not in override.replace)
+
+
+def screen_text_dropped(file: str, key: str) -> Problem:
+    """The problem with such an override while the content screen is on."""
+    return Problem(
+        file, key, "cannot be replaced while the content screen is on: it tells the model what "
+        "the notices of the screen mean. If this is an exported file, it may hold the default "
+        "of an older version.",
+        "add to it with append, or remove the override. Delete an exported file that you did "
+        "not change, or export it again.")
+
+
 def parse_overrides(table: Mapping[str, Any] | None, tool_table: Mapping[str, Any] | None, *,
                     file: str, override_key: str = "instructions.override",
                     tools_key: str = "tool_descriptions",
@@ -81,12 +97,8 @@ def parse_overrides(table: Mapping[str, Any] | None, tool_table: Mapping[str, An
                 src_file, src_key, "cannot be empty: it tells the model what the notices of the "
                 "content screen mean.", "write your own wording, or remove the override."))
             continue
-        if (name == "screen" and screened and ov.replace is not None
-                and FRAGMENTS[name].default not in ov.replace):
-            problems.append(Problem(
-                src_file, src_key, "cannot be replaced while the content screen is on: it tells "
-                "the model what the notices of the screen mean.",
-                "add to it with append, or remove the override."))
+        if name == "screen" and screened and drops_screen_text(ov):
+            problems.append(screen_text_dropped(src_file, src_key))
             continue
         try:
             PromptOverrides(fragments={name: ov})

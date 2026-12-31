@@ -17,9 +17,12 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from sheath.tomlwrite import Multiline, dumps
+
+if TYPE_CHECKING:
+    from .profile_tables import Problem
 
 __all__ = [
     "AgentLock",
@@ -113,6 +116,9 @@ class Lock:
     # when that variable set it; ``"agents[<path>].agent_instructions": "<file>"``, the file
     # each agent's own instructions are read from. Empty for a lock read from TOML.
     provenance: Mapping[str, str] = field(default_factory=dict, compare=False)
+    # What a full capture found wrong in the profile that is no error: trusted names no tool has.
+    # Not written or compared either.
+    notices: tuple[Problem, ...] = field(default=(), compare=False)
 
     def __post_init__(self) -> None:
         # TOML has no tuples; normalize so a lock equals its own round trip.
@@ -393,6 +399,7 @@ class DriftReport:
     context: tuple[str, ...]        # version changes: never drift by themselves
     not_checked: tuple[str, ...]
     not_locked: tuple[str, ...]
+    notices: tuple[Problem, ...] = ()   # the current capture's (``Lock.notices``): never drift
 
     @property
     def has_drift(self) -> bool:
@@ -714,11 +721,12 @@ class _Comparer:
             else:
                 self.add("config", "-", f"role.{role}", f"role {role} removed ({src})", src,
                          False)
-        # an MCP server declared or dropped is one line too (an added role's are in its line)
+        # an MCP server declared or dropped is one line too (an added role's are in its line);
+        # trust alone, for a server the profile does not declare, is not
         for server in sorted({s for k in keys - done if (s := _server_of(k))}):
             skeys = {k for k in keys - done if _server_of(k) == server}
             in_old, in_new = bool(skeys & set(old)), bool(skeys & set(new))
-            if in_old == in_new:
+            if in_old == in_new or f"{server}.transport" not in skeys:
                 continue
             done |= skeys
             role = _role_of(server)

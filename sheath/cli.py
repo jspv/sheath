@@ -232,6 +232,8 @@ def _cmd_lock(argv: list[str]) -> int:
 
 def _lock_check(folder: str, *, static: bool) -> int:
     report = check_profile(folder, static=static)
+    for notice in report.notices:
+        print(f"notice: {notice}")
     text = report.format(folder)
     if text:
         print(text, end="")
@@ -260,6 +262,8 @@ def _lock_write(folder: str, *, probe: bool) -> int:
     if probe:
         print(_PROBE_LINE)
     lock = lock_profile(profile, probe=probe)
+    for notice in lock.notices:
+        print(f"notice: {notice}")
     print(f"wrote {folder if folder.endswith('/') else folder + '/'}{LOCK_FILE}")
     if previous is not None:
         lines = compare(previous, lock).drift_lines(folder, hints=False)

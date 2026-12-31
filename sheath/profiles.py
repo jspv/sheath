@@ -82,8 +82,9 @@ class Profile:
 
     It is shallowly frozen: its fields cannot be reassigned, but ``config`` is a mutable
     ``SheathConfig``, and every ``Sheath`` built from this ``Profile`` shares that one object
-    (it is copied only to set ``root_dir=``, fill in a search key or add the trusted tools). Never set
-    an attribute on ``profile.config``; to vary it, build a new one with ``dataclasses.replace`` --
+    (it is copied only to set ``root_dir=``, fill in a search key or add the trusted tools).
+    Never set an attribute on ``profile.config``; to vary it, build a new one with
+    ``dataclasses.replace`` --
     ``dataclasses.replace(profile, config=dataclasses.replace(profile.config, ...))``.
     """
 
@@ -182,9 +183,10 @@ PROFILE_DOCUMENT = Table(doc="A sheath profile (sheath.toml).", keys={
                                  doc="Have this model judge each text, through the profile's "
                                      "client; it should be a small one."),
               "classifier": Key(str, pattern=_REF_PATTERN, pattern_hint=_REF_HINT,
-                                doc='A screen of your own, or a ScreenModel for the local '
-                                    'classifier, as "module:attr"; leave this and judge_model '
-                                    "out for the default local classifier.")},
+                                doc='A screen of your own, a ScreenModel for the local '
+                                    'classifier, or a function without arguments that returns '
+                                    'one of these, as "module:attr"; leave this and '
+                                    "judge_model out for the default local classifier.")},
         forbidden=_TRUST_ELSEWHERE)),
     "instructions": INSTRUCTIONS_KEY,
     "tool_descriptions": TOOL_DESCRIPTIONS_KEY,

@@ -231,6 +231,11 @@ class Sheath:
         ``None`` means "the default", and a profile's default is its own value. Raises
         ``ProfileError`` for a profile that cannot be loaded or built.
 
+        ``tools=`` replaces the profile's tools and MCP servers, and with them what
+        ``sheath.toml`` trusts of these and its trust rules: a tool of yours is not trusted for
+        having the same name. Say what you trust with ``config=`` (``ScreenConfig``) and
+        ``trust_rules=``.
+
         Profile tools are trusted host code: every reference is imported in this process, and
         any callable it names becomes a tool the model can call, running outside the sandbox.
         Build only from profiles whose code you would run yourself.
@@ -586,7 +591,7 @@ def check_profile(path: Profile | str | os.PathLike, *, static: bool = False) ->
         return compare(locked, capture_static(profile), static=True)
     current, unreachable = asyncio.run(capture_reachable(profile))
     report = compare(_without_servers(locked, unreachable), current)
-    return dataclasses.replace(report,
+    return dataclasses.replace(report, notices=current.notices,
                                not_checked=tuple(f'MCP server "{n}"' for n in unreachable))
 
 

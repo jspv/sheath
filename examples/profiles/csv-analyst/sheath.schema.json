@@ -470,7 +470,7 @@
         "classifier": {
           "type": "string",
           "pattern": "^(?:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*)$",
-          "description": "A screen of your own, or a ScreenModel for the local classifier, as \"module:attr\"; leave this and judge_model out for the default local classifier."
+          "description": "A screen of your own, a ScreenModel for the local classifier, or a function without arguments that returns one of these, as \"module:attr\"; leave this and judge_model out for the default local classifier."
         }
       },
       "additionalProperties": false,

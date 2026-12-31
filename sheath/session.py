@@ -48,7 +48,7 @@ from .status import StatusBus, StatusEvent, bind_bus
 from .transcript import (Transcript, environment_secrets, record_agent, redact_values,
                          transcript_middleware)
 from .trust import (DERIVED, TRUSTED, UNTRUSTED, ToolTrust, TrustMark, TrustRule,
-                    mark_builtin)
+                    mark_builtin, mcp_name)
 from .workspace import refuse_host_code
 
 if TYPE_CHECKING:
@@ -169,7 +169,17 @@ class Session:
     _mcp_connected: list[Any] = field(default_factory=list, init=False, repr=False)
     # By id of a connected MCP server: what the agents that have it trust of its tools.
     _mcp_trust: dict[int, ToolTrust] = field(default_factory=dict, init=False, repr=False)
+    # The tools each agent (by path) and connected MCP server (by id) had when the names that are
+    # trusted were last compared with them.
+    _names_checked: dict[str | int, frozenset[str | None]] = field(
+        default_factory=dict, init=False, repr=False)
+    # Told instead of the host: the agent, its MCP server or None, and names no tool has. For the
+    # lock's capture, which reports them itself.
+    on_unknown_trust: Callable[[str | None, str | None, tuple[str, ...]], None] | None = field(
+        default=None, init=False, repr=False)
     status_bus: StatusBus = field(default_factory=StatusBus, init=False, repr=False)
+    # Warnings from before anyone subscribed, given when a turn starts.
+    _held_events: list[StatusEvent] = field(default_factory=list, init=False, repr=False)
     _status_cm: Any = field(default=None, init=False, repr=False)
     # Serializes parent-side file work in the root with sandbox runs (shared with the sandbox).
     io_lock: Any = field(default_factory=threading.RLock, init=False, repr=False)
@@ -372,8 +382,38 @@ class Session:
         _log.warning("%s: %s", tool, message)
         self.status_bus.emit(StatusEvent(tool=tool, message=f"warning: {message}"))
 
+    def _check_trusted_names(self, trust: ToolTrust, functions: list, *, agent: str | None,
+                             server: str | None = None, key: str | int) -> None:
+        """Warn of names in ``trust`` that no tool has: ``functions`` are the host tools of
+        ``agent``, or the tools of its MCP ``server``. Once, and again if there are others."""
+        have = frozenset(mcp_name(f) if server is not None else f.name for f in functions)
+        if self._names_checked.get(key) == have:
+            return
+        self._names_checked[key] = have
+        unknown = trust.unmatched(functions, server)
+        if not unknown:
+            return
+        if self.on_unknown_trust is not None:
+            self.on_unknown_trust(agent, server, unknown)
+            return
+        names = ", ".join(map(printable_label, unknown))
+        where = "sheath" if server is None else f"mcp:{printable_label(server)}"
+        message = ("trust is set for names that no host tool of this agent has: " if server is None
+                   else "trust is set for names that no tool of this server has (its own names "
+                        "count, without a prefix): ") + names
+        _log.warning("%s%s: %s", where, f" ({printable_label(agent)})" if agent else "", message)
+        event = StatusEvent(tool=where, message=f"warning: {message}", agent=agent)
+        if self.status_bus.heard:
+            self.status_bus.emit(event)
+        else:
+            self._held_events.append(event)
+
     def start_turn(self) -> None:
-        """Forget the last turn's warnings, but not that the transcript stopped after it."""
+        """Forget the last turn's warnings, but not that the transcript stopped after it. Give
+        the events that were held while nobody listened."""
+        held, self._held_events = self._held_events, []
+        for event in held:
+            self.status_bus.emit(event)
         self.result_warnings.clear()
         if self._transcript_failure is not None:
             self.result_warnings.append(f"transcript: {self._transcript_failure}")
@@ -433,6 +473,7 @@ class Session:
                     pass
             self._mcp_connected.clear()
             self._mcp_trust.clear()
+            self._names_checked.clear()
             self._close_screen()
             await asyncio.to_thread(self.store.close)
             self._close_transcript()
@@ -909,6 +950,7 @@ class Session:
             _log.warning("more than one MCP server is named %s: none of their tools is trusted",
                          " or ".join(sorted(distrusted)))
         external: list = []
+        hosts: list = []
         for tool in tools or []:
             if looks_like_mcp(tool):
                 external.extend(await self._attach_mcp(
@@ -916,6 +958,8 @@ class Session:
                     trust=None if _server_name(tool) in ambiguous else trust))
             else:
                 external.append(spill_tool(self, tool, trust))
+                hosts.append(external[-1])
+        self._check_trusted_names(trust, hosts, agent=_mcp_agent, key=_agent_path)
         external.extend(_prebuilt_tools or [])
 
         _apply_tool_loop_limits(client, self.config)
@@ -1124,6 +1168,11 @@ class Session:
             for ft in every:
                 ft.result_parser = make_spill_parser(self, ft.name)
                 ft.sheath_mcp_server, ft.sheath_trust = name, trust
+            if name and getattr(tool, "load_tools_flag", True):
+                # With those that allowed_tools leaves out: the server does have them.
+                self._check_trusted_names(
+                    trust, [*every, *(getattr(tool, "_functions", None) or ())],
+                    agent=agent, server=name, key=id(tool))
 
         wire()   # after connect: tools are now loaded
         _rewire_after_reloads(tool, wire)

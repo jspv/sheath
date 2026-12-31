@@ -463,17 +463,17 @@ def parse_tools_and_mcp(tools_table: Mapping[str, Any] | None,
                                          base=tools_key)
     problems += found
     notices += noticed
-    listed = {ref.partition(":")[2] for ref in (tools_table or {}).get("python", ())}
     for name, key in names:
         if name in _OWN_LABELS:
             problems.append(Problem(
                 file, key, f"{json.dumps(name)} is a tool of sheath's own, and its trust is "
                 "fixed.", f"remove it; name only tools that {python_key} adds."))
-        elif name not in listed:    # a tool can have another name than its reference
+        elif not (tools_table or {}).get("python"):
+            # Only this is sure: a tool can have another name than its reference. Session warns
+            # of the names that no tool turns out to have.
             notices.append(Problem(
-                file, key, f"no reference in this file's {python_key} is named "
-                f"{json.dumps(name)}; this does nothing unless a tool of this agent has exactly "
-                "that name.", "correct the name, or remove it."))
+                file, key, f"this file's {python_key} names no tool, so this does nothing.",
+                f"add the tool to {python_key}, or remove this."))
 
     servers: dict[str, McpSpec] = {}
     dotenv: set[str] | None = None
@@ -529,6 +529,12 @@ def parse_tools_and_mcp(tools_table: Mapping[str, Any] | None,
             continue
 
         notices += noticed
+        prefix = (raw.get("tool_name_prefix") or "").rstrip("_.-") + "_"   # as MAF joins it
+        notices += [Problem(
+            file, key, f"{json.dumps(tool)} starts with this server's tool_name_prefix; the names "
+            "here are the server's own, without it.", "remove the prefix from the name, unless "
+            "the server itself calls the tool that.") for tool, key in names
+            if prefix != "_" and tool.startswith(prefix)]
         notices.append(Problem(
             file, base, ("runs its command as a program on the host, outside the sandbox, and "
                          if has_command else "")

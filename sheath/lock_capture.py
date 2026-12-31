@@ -47,10 +47,12 @@ from .lock import AgentLock, CodeLock, Lock, LockError, McpLock, ToolLock, lock_
 from .paths import PathEscapesRootError, safe_path
 from .profile_tools import (EnvRef, McpSpec, _looks_like_credential, _param_is_credential,
                             _redact_url, _redacted_args)
-from .profiles import Profile
+from .profile_tables import Problem, _join
+from .profiles import PROFILE_FILE, Profile
 from .prompts import PromptOverrides, render
 from .screen import ScreenState
 from .session import Session
+from .trust import ToolTrust
 
 __all__ = [
     "CAPTURE_TASK",
@@ -249,6 +251,10 @@ def capture_config(profile: Profile) -> dict[str, Any]:
     out["model.api_key"] = "none" if model.api_key is None else f"env:{model.api_key.name}"
     for server in profile.mcp.values():
         out.update(_mcp_config("mcp", server, screen.trusted_mcp_tools.get(server.name, ())))
+    declared = {server.name for server in profile.mcp.values()}
+    for name, trusted in screen.trusted_mcp_tools.items():
+        if name not in declared:    # a server from tools.python, or that the host adds
+            out.update(_trust_config(f"mcp.{name}", "trusted_tools", trusted, {}))
     for name, role in profile.subagents.items():
         p = f"role.{name}"
         for server in role.mcp.values():
@@ -624,6 +630,7 @@ class _Sent:
 class _Run:
     agents: dict[str, _Sent]     # by agent path
     mcp: list[McpLock]
+    unknown: list[tuple[str | None, str | None, tuple[str, ...]]]   # Session.on_unknown_trust
 
 
 async def capture_full(profile: Profile) -> Lock:
@@ -695,12 +702,38 @@ async def _capture_full(profile: Profile, run_profile: Profile) -> Lock:
                 # both declare a server run two of it.
                 mcp=tuple(sorted(run.mcp, key=lambda m: (m.name, m.server or "",
                                                          m.version or ""))),
-                code=static.code)
+                code=static.code, notices=tuple(_unknown_trust(profile, run.unknown)))
     text = lock_to_toml(lock)
     if any(r in text for r in roots):
         raise LockError("the capture recorded the path of its temporary workspace; "
                         "it cannot be locked reproducibly")
     return lock
+
+
+def _unknown_trust(profile: Profile, found: Iterable[tuple[str | None, str | None,
+                                                            tuple[str, ...]]]) -> Iterator[Problem]:
+    """A notice for each trusted name that no tool has, at the key that says it."""
+    for agent, server, names in found:
+        spec = profile.subagents[agent] if agent else profile
+        file = f"agents/{agent}.toml" if agent else PROFILE_FILE
+        if server is None:
+            base, key, trusted, rules = "tools", "trusted", spec.trusted, spec.trust_rules
+            message = "no tool in this file's tools.python has this name"
+            fix = "write the tool's own name, which can differ from its reference, or remove it."
+        else:
+            base, key = _join("mcp", server), "trusted_tools"
+            trusted, rules = ((spec.mcp[server].trusted_tools, spec.mcp[server].trust_rules)
+                              if server in spec.mcp else
+                              (profile.config.screen.trusted_mcp_tools.get(server, ()), {}))
+            message = "the server has no tool of this name"
+            fix = "write the server's own name of the tool, without tool_name_prefix, or remove it."
+        for name in names:
+            at = [f"{_join(base, key)}[{trusted.index(name)}]"] if name in trusted else []
+            if name in rules:
+                at.append(_join(_join(base, "trust_rules"), name))
+            for where in at or [_join(base, key)]:
+                yield Problem(file, where, f"{json.dumps(name)}: {message}, so this does nothing.",
+                              fix)
 
 
 def _agent_lock(static: AgentLock, sent: _Sent, roots: tuple[str, ...]) -> AgentLock:
@@ -758,6 +791,12 @@ async def _run(profile: Profile, root: Path, guards: _ConnectGuards) -> _Run:
                                  root_dir=root, tools=tools, subagents=subagents or None,
                                  screen=_NoScreen(), _lock_check=False)
     session = _no_sandbox_session(root, sheath.config)
+    # With tools=, the Sheath has none of the trust the profile sets for the top agent.
+    screen = built["config"].screen
+    session.tool_trust = ToolTrust(tools=screen.trusted_tools, mcp_tools=screen.trusted_mcp_tools,
+                                   rules=built.get("trust_rules") or {})
+    unknown: list[tuple[str | None, str | None, tuple[str, ...]]] = []
+    session.on_unknown_trust = lambda *found: unknown.append(found)
     try:
         conv = await Conversation.acreate(**sheath._oneshot_kwargs(), _session=session)
     except Exception as e:
@@ -783,7 +822,7 @@ async def _run(profile: Profile, root: Path, guards: _ConnectGuards) -> _Run:
                for source, obj in path_owners if source.startswith("mcp:")]
     finally:
         await conv.aclose()
-    return _Run(agents=sent, mcp=mcp)
+    return _Run(agents=sent, mcp=mcp, unknown=unknown)
 
 
 def _sources(refs: tuple[str, ...], servers: Mapping[str, Any]) -> list[str]:
