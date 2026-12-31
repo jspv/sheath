@@ -63,7 +63,8 @@ The revision and the SHA-256 of both files are fixed in sheath. A file that diff
 wherever it came from, but **that shows only at the first untrusted text**, when the model is opened,
 and not when the session is created. Every untrusted text then counts as not checked: it is withheld,
 or passed with a notice if you set `on_error="pass"`, and `Result.warnings` says so. Running
-`sheath-prefetch-screen` again replaces a damaged file.
+`sheath-prefetch-screen` again replaces a damaged file in the cache. One in a folder of your own is
+replaced only if you name the folder: `sheath-prefetch-screen --path screen-model`.
 
 The model runs in your process, on the CPU. It is opened at the first untrusted text, once for all
 sessions, and stays open until the process ends. On the machine we measured on, that took 0.4 s.
@@ -114,7 +115,8 @@ invented: use those of your server.
   the MCP tool object. The tool is the server's own name for it, without a `tool_name_prefix`.
 - Names are exact. There are no patterns.
 - **A name that no tool has is not an error.** You get a warning, in the log and through
-  `on_status`. Look for it, as a rule under a wrong name leaves its tool to the lists.
+  `on_status`. Look for it, as a rule under a wrong name leaves its tool to the lists. A name in a
+  list still counts: a tool that gets it later is trusted.
 - Trust goes by name also for tools you give for one call (`solve(tools=...)`,
   `aopen(tools=...)`): one with a trusted name is trusted.
 - sheath's own tools have fixed labels ([below](#sheaths-own-tools)) and cannot be named here.
@@ -147,8 +149,10 @@ config = SheathConfig(
 ```
 
 - **`fetch.trusted_hosts`** lists exact host names whose pages are trusted, for `fetch_url` and
-  `read_document`. Every host on the way counts, redirects included. It does not let the agent reach
-  a host: that is `allow_private_hosts`.
+  `read_document`. **Only over `https`**: anyone on the way can change a page sent over `http`. Every
+  step of a redirect must be `https` on a trusted host too. A name covers every port and path of the
+  host, so do not name one where others can publish. It does not let the agent reach a host: that is
+  `allow_private_hosts`.
 - **Uploads** are untrusted. `add_input(..., trusted=True)` and `add_input_tree(..., trusted=True)`
   vouch for one; `ScreenConfig(trust_inputs=True)` changes the default for all.
 - **The last call decides.** Adding the same input again without `trusted=` makes it untrusted,
@@ -182,8 +186,8 @@ the session that connected it last. `tool_factory` gives each conversation a ser
 | Tool | Label |
 |---|---|
 | `web_search`, `web_extract` | untrusted |
-| `fetch_url`, `read_document` of a URL | trusted if every host on the way is in `trusted_hosts`, else untrusted |
-| `inspect_handle`, `read_file`, `edit_file`, `search`, `read_document` of a file | that of what was read: the handle's, the upload's, or derived. The least trusted if there are several |
+| `fetch_url`, `read_document` of a URL | trusted if every step on the way is `https` on a host in `trusted_hosts`, else untrusted |
+| `inspect_handle`, `read_file`, `edit_file`, `search`, `read_document` of a file | that of what was read: the handle's, the upload's, or derived. The least trusted if there are several. Derived if the tool fails before it read anything, for example for a wrong file name |
 | `run_python`, `list_files`, `publish_handle`, the tools for sub-agents and messages | derived |
 | `write_file`, `publish_file`, the todo tools | trusted |
 
@@ -220,7 +224,8 @@ While the screen is on, handle summaries have a field `trust` and, once scanned 
 (the [fragment](../README.md#customizing-sheaths-instructions) `screen`).
 
 **What you see.** Each flagged, unchecked or withheld result is a status event (`on_status`), such
-as `content screen: result flagged`. The first failure of each kind is in `Result.warnings` too. The
+as `content screen: result flagged`. `Result.warnings` has the first failure of each kind in the
+turn, and one line that says how many results were flagged and withheld, and of which tools. The
 [transcript](../README.md#session-transcript) has a `screen` event for each scan and each action,
 with the tool, the verdict, the score and a hash. None of the three quotes the text, but the
 transcript's other events hold tool results as before.
@@ -354,10 +359,14 @@ a served model, and says how well that worked.
   prompts go to the model with every request, and only results are scanned. A server can also change
   them while it is connected. So connect only servers whose operator you trust, and name the tools
   you need in `allowed_tools`. For a profile, `sheath.lock` records these texts and reports a change,
-  but does not stop it. [What else a server sends](#what-else-an-mcp-server-sends) is below.
+  but does not stop it. It is compared at a conversation's first request and by
+  `sheath lock --check`, not later in that conversation.
+  [What else a server sends](#what-else-an-mcp-server-sends) is below.
 - Images, audio, links and other binary data in a result pass without a notice. Their names and
-  other properties are scanned, and so are files of a text type. A PDF is scanned once
-  `read_document` has turned it into text.
+  other properties are scanned, and so are files of a text type. Of a media type such as
+  `image/png; name=a.png` the parameters are scanned and the rest is not. If the rest does not look
+  like a media type, or has more than 100 characters, the result counts as not checked. A PDF is
+  scanned once `read_document` has turned it into text.
 - User messages, your own prompts, and messages between agents (`send_message`). A sub-agent's
   report is scanned, as derived text.
 - Results of AG-UI frontend tools. They arrive with the client's next request, like a user message.
@@ -365,6 +374,9 @@ a served model, and says how well that worked.
 One thing is scanned but carries no notice: what an AG-UI tool of yours returns for the user
 interface with `state_update(tool_result=..., state=...)`. If the result is flagged and
 `on_flag="annotate"`, the model gets the notice and the user interface gets the payload as it is.
+
+**With `annotate`, a flagged JSON result starts with the notice**, so it is no longer JSON. If your
+code or your user interface parses the results of tools as JSON, it must expect that.
 
 ### What else an MCP server sends
 
@@ -386,6 +398,8 @@ interface with `state_update(tool_result=..., state=...)`. If the result is flag
   mainly on English and German.
 - **Trusted means unchecked.** A bad attachment that someone saved to a trusted site is never
   scanned. Trust narrow places.
+- **A result with trusted and other text in it is scanned whole.** With the model judge the trusted
+  part goes to the provider too.
 - **An instruction split over several reads** of a large text can pass each scan.
 - **A flag is a notice by default.** The text still reaches the model, which may follow it anyway.
   Use `on_flag="withhold"` if it should not.

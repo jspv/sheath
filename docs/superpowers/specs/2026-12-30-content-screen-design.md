@@ -138,7 +138,7 @@ Built-in tools:
 
 | Tool | Label |
 |---|---|
-| `fetch_url`, `read_document(url)` | trusted only if the host of every hop, redirects included, is in `FetchConfig.trusted_hosts`; else untrusted |
+| `fetch_url`, `read_document(url)` | trusted only if every hop, redirects included, is `https` on a host in `FetchConfig.trusted_hosts`; else untrusted |
 | `web_search`, `web_extract` | untrusted |
 | `inspect_handle`, `read_file` / `edit_file` / `search` / `read_document(path)` on a handle's file | that handle's label |
 | the same tools on an upload or a staged input tree | the label given when it was added |
@@ -149,16 +149,21 @@ Built-in tools:
 
 A built-in tool that reads files reports the labels of what it read to the gate through a
 context variable, in the way `status.note_refusal` reports refusals today. A result drawn from
-several sources (a `search` across files) takes the least trusted label among them.
+several sources (a `search` across files) takes the least trusted label among them. A result with
+no reported label is untrusted. A reading tool that raised before it reported one, such as one given
+a wrong file name or handle id, counts as derived: the model gets only the framework's fixed error
+text, so a clean workspace stays clean. A cancelled call does not, as its thread may still run.
 
 `FetchConfig.trusted_hosts` is a new list of exact host names, empty by default. It is separate
 from `allow_private_hosts`: that one says a host may be reached, not that its content is trusted.
+Only `https` counts, as the model picks the URL and anyone on the way can change plain `http`. A name
+covers every port and path of the host.
 
 ### 4.3 The session mark
 
 Set when any of these happens:
 
-- an untrusted call returns, or an untrusted handle, upload or input tree is added;
+- an untrusted call returns or raises, or an untrusted handle, upload or input tree is added;
 - at session start, if the sandbox can reach the network (`SandboxConfig.network=True`) or the
   sandbox is the `local` tier, because a script's output can then come from anywhere;
 - on opening an existing root that holds a handle labelled untrusted, a handle with no label (a
@@ -230,6 +235,8 @@ For each tool call:
      checked. `pass` returns the text with a notice that it was not checked.
 7. Record every flag, error and withhold: a transcript event (tool, verdict, score, text hash,
    screen name) and a `StatusEvent` that names the tool and the verdict and never the content.
+   `Result.warnings` has the first failure of each kind in a turn, and one line with the number of
+   results flagged and withheld and the names of their tools.
 
 Every tool result is capped, but the caps differ: 4,000 characters for a handle summary, 8,192
 bytes for a host or MCP result before spill, 10,000 bytes each of stdout and stderr, 20,000
@@ -566,7 +573,7 @@ Unit and integration, with a fake screen that records its calls (no model, no ne
 - the resolution order in 4.2, including a rule that raises, returns a non-`True` value, or
   names a tool that does not exist;
 - an MCP tool added after connect is untrusted; a listed one is trusted under a name prefix;
-- a redirect from a trusted host to another host makes the result untrusted;
+- a redirect from a trusted host to another host, or by way of `http`, makes the result untrusted;
 - a trusted-only session makes zero screen calls;
 - the mark: clean on a root sheath created, marked after an untrusted call; marked at start with
   sandbox network or the local tier; marked for a root with no state file and for one a session
@@ -615,16 +622,24 @@ and a local directory is used without any network call.
   of its tools and prompts are in every request to the model, and only results pass the gate. A
   server can change them while it is connected. Hosts should connect only servers whose operator they
   trust, and set `allowed_tools`. The server's own instructions, log and progress messages, and error
-  texts do not reach the model. Elicitation is refused, and so is sampling unless the host allows it
-  on the MCP tool; then the server's text goes to that client unscanned.
+  texts do not reach the model. `sheath.lock` compares the tools at a conversation's first request
+  and with `sheath lock --check`, not later. Elicitation is refused, and so is sampling unless the
+  host allows it on the MCP tool; then the server's text goes to that client unscanned.
 - **A damaged model file shows late.** A missing file stops the session's creation. One with a wrong
   checksum shows at the first untrusted text, which then follows `on_error`.
 - **Images, audio, other binary data and links are not scanned.** Their names and properties are,
-  and so are files of a text type.
+  and so are files of a text type. A media type is not scanned: without its parameters, which are,
+  it may have 100 characters and must look like one. Otherwise the item counts as unreadable, and
+  `on_error` decides.
 - **An AG-UI display payload carries no notice.** What a tool returns for the user interface with
   `state_update` is scanned, but on a flag with `annotate` only the model's text gets the notice.
 - **Labels can be forged across tiers.** Scripts in the `local` tier can write sheath's records. A
   root used with `local` first and with containers later can hold a label a script forged.
+- **An MCP reconnect between the label and a retry.** The server may give the tool another schema by
+  then, and the framework drops arguments by the new one, so it can get fewer than a rule saw.
+- **A result that mixes trusted and other text is scanned whole**, so with the judge the trusted part
+  goes to its provider too.
+- **An annotated JSON result starts with the notice**, so it is not JSON for a host that parses it.
 - **Two sessions on one root** that label the same bytes differently: the trusted label can win. A
   copied workspace opens its input trees as untrusted.
 - **Language coverage depends on the classifier.** Wolf small is validated for English and

@@ -1193,7 +1193,7 @@ enabled = true
 # trust_inputs = true         # default false: uploads are scanned
 
 [fetch]
-trusted_hosts = ["wiki.example.com"]     # exact host names whose pages are trusted
+trusted_hosts = ["wiki.example.com"]     # exact host names whose pages are trusted, over https only
 
 [tools]
 python = ["tools.warehouse:query"]
@@ -1261,6 +1261,6 @@ and the classifier are recorded by reference, and the files in `tools/` by diges
 **From Python**, `Sheath.from_profile(profile, tools=...)` replaces the profile's tools and drops its
 marks and rules, so mark your own tools again with `config=` and `trust_rules=`. Tools you give for
 one call (`solve(task, tools=[...])`) join the profile's and go by name: one that has a trusted name
-is trusted. A `config=` you pass replaces all of the profile's settings: whether the screen is on, the
-names in `trusted` and `trusted_tools`, and `trusted_hosts`. The profile's `trust_rules`, its roles'
-own marks and its `judge_model` or `classifier` stay.
+is trusted. A `config=` you pass replaces the profile's whole `SheathConfig`: of the settings here,
+whether the screen is on, the names in `trusted` and `trusted_tools`, and `trusted_hosts`. The
+profile's `trust_rules`, its roles' own marks and its `judge_model` or `classifier` stay.

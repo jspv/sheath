@@ -510,9 +510,9 @@ h = Sheath(
 
 **A tool that nobody marked is untrusted**, so the mail tools of this Microsoft Graph server need no line: mail and attachments are scanned. `sharepoint_get_file` is trusted, and never scanned. `graph_request` can read both, so a rule, a function of yours, looks at the arguments of each call: only `True` means trusted. [Copy the one in the details page](docs/content-screen.md#2-say-what-you-trust), since a wrong rule lets text through unscanned. (The tool names are invented; use those of your server.) A name that no tool has gives a warning, not an error. Trust is what you declare, and sheath does not check it, so name narrow sources whose content only people you trust can write.
 
-Uploads are untrusted unless you pass `trusted=True` to `add_input` or `add_input_tree`, and fetched pages unless their host is in `FetchConfig.trusted_hosts`. What a script prints counts as untrusted once anything untrusted is in the workspace. Sub-agents are covered too.
+Uploads are untrusted unless you pass `trusted=True` to `add_input` or `add_input_tree`, and fetched pages unless they come over `https` from a host in `FetchConfig.trusted_hosts`. What a script prints counts as untrusted once anything untrusted is in the workspace. Sub-agents are covered too.
 
-**What happens on a hit.** By default the model gets the text with a notice in front that says to treat it as data. `on_flag="withhold"` holds the text back and keeps it in a handle. Text that could not be checked is withheld (`on_error="pass"` lets it through with a notice). You see each case through `on_status` and in the [transcript](#session-transcript), and a missing model is an error when a session is created. A model file with a wrong checksum shows only at the first untrusted text, which then counts as not checked.
+**What happens on a hit.** By default the model gets the text with a notice in front that says to treat it as data. `on_flag="withhold"` holds the text back and keeps it in a handle. Text that could not be checked is withheld (`on_error="pass"` lets it through with a notice). You see each case through `on_status` and in the [transcript](#session-transcript), `Result.warnings` says how many there were, and a missing model is an error when a session is created. A model file with a wrong checksum shows only at the first untrusted text, which then counts as not checked.
 
 **Which screen.** Measured on 2026-12-31 on 314 planted instructions and 400 harmless texts, on one Apple M5 Max:
 
@@ -998,7 +998,7 @@ Notes: on macOS the runtime runs in a Linux VM, so the session root must sit und
 | `fetch.total_timeout_s` | `120` | Wall-clock bound on one fetch, all redirect hops included |
 | `fetch.max_bytes_ceiling` | `100 MB` | Upper bound on the per-call `max_bytes` the model may pass to `fetch_url` |
 | `fetch.allow_private_hosts` | `()` | Hostnames or CIDRs exempted from the internal-address denylist, for internal data sources. Cloud metadata endpoints cannot be allowlisted |
-| `fetch.trusted_hosts` | `()` | Exact hostnames whose pages the [content screen](#content-screen) does not scan. Not the same as `allow_private_hosts`: it does not let a fetch reach a host |
+| `fetch.trusted_hosts` | `()` | Exact hostnames whose pages, on any port and path, the [content screen](#content-screen) does not scan if they come over `https`. Not the same as `allow_private_hosts`: it does not let a fetch reach a host |
 | `fetch.max_redirects` | `5` | Redirect hops followed (each re-validated); more raises an error |
 | `max_emit_bytes` | `1 MiB` | Cap on a sandbox emit payload, checked before parsing |
 | `max_control_bytes` | `8 MiB` | Read cap on the sandbox's new-handles control file |

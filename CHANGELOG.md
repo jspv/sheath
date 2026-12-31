@@ -56,10 +56,10 @@ When upgrading:
   ([`evals/README-screen.md`](evals/README-screen.md)).
 - **New:** a tool that nobody marked is untrusted. Mark your own tools with
   `ScreenConfig.trusted_tools`, tools of MCP servers with `ScreenConfig.trusted_mcp_tools`, web pages
-  with `FetchConfig.trusted_hosts`, and uploads with `trusted=True` on `add_input` and
-  `add_input_tree` (and their async forms) or with `ScreenConfig.trust_inputs`. `trust_rules=` takes a
-  function that decides from the arguments of each call. A sub-agent you declare has its own marks,
-  `SubagentSpec.trust`.
+  with `FetchConfig.trusted_hosts` (only over `https`), and uploads with `trusted=True` on
+  `add_input` and `add_input_tree` (and their async forms) or with `ScreenConfig.trust_inputs`.
+  `trust_rules=` takes a function that decides from the arguments of each call. A sub-agent you
+  declare has its own marks, `SubagentSpec.trust`.
 - **New:** two things can scan. The default is a local classifier (`sheath.screen_local`), which needs
   the extra and one download of about 142 MB. `JudgeScreen` asks a small hosted model instead, and so
   sends the text to its provider. `screen=` takes either, or an object of your own.

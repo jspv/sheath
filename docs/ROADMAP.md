@@ -25,6 +25,8 @@ measurement. Still open:
 - `JudgeScreen` was tried with an OpenAI model only.
 - Not scanned: images and other binary data, messages between agents, and results of AG-UI frontend
   tools.
+- Not scanned either: the names, descriptions and parameters of MCP tools, which go to the model with
+  every request. Scanning them when a server lists its tools would close the largest gap.
 
 ### Core integrations, tested before every release (0.6.1)
 Design: [`2026-12-28-core-integrations-design.md`](superpowers/specs/2026-12-28-core-integrations-design.md).
@@ -117,6 +119,9 @@ On each later framework upgrade:
   - `_MCP_FRAMEWORK_DENYLIST`, the arguments the framework drops before it calls a server
     (`test_without_the_frameworks_list_of_kept_names_a_rule_trusts_nothing`). Look for other places
     that drop or change arguments (`test_a_rule_judges_only_what_a_real_server_gets`).
+  - What an MCP tool does when the connection is lost during a call: the framework connects again and
+    retries, and the server may give the tool another schema by then. A rule was asked with the old
+    one, and the retry can drop an argument that it saw. No test covers this.
   - The module `agent_framework._harness._todo`, by which sheath knows the todo tools
     (`test_todo_tools_are_trusted`).
   - Where function middleware and the middleware of context providers run around
