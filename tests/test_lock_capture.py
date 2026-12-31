@@ -116,10 +116,10 @@ def test_static_config_defaults_included(tmp_path):
     assert config["sandbox.network"] is False
     assert config["limits.max_output_tokens"] == 4096
     nested = ("model", "root_dir", "allow_importable_root", "cleanup", "sandbox",
-              "fetch", "search", "documents", "transcript")
+              "fetch", "search", "documents", "screen", "transcript")
     expected = [f"limits.{n}" for n in _fields(SheathConfig) if n not in nested]
     expected += [f"sandbox.{n}" for n in _fields(SandboxConfig)]
-    expected += [f"fetch.{n}" for n in _fields(FetchConfig)]
+    expected += [f"fetch.{n}" for n in _fields(FetchConfig) if n != "trusted_hosts"]
     expected += [f"search.{n}" for n in _fields(SearchConfig) if n != "api_key"]
     expected += [f"documents.{n}" for n in _fields(DocumentConfig)]
     expected += ["agent.bundles", "agent.transcript", "behaviors.plan", "behaviors.todos", "behaviors.verify"]
@@ -161,6 +161,12 @@ max_depth = 2
     assert c["spawn.default_model"] == "none"
     assert sorted(k for k in c if k.startswith("spawn.")) == sorted(
         f"spawn.{n}" for n in _fields(SpawnPolicy))
+
+
+def test_trusted_hosts_are_locked_only_when_there_are_some(tmp_path):
+    lock = _capture(tmp_path, '[fetch]\ntrusted_hosts = ["data.example"]\n')
+    assert lock.config["fetch.trusted_hosts"] == ["data.example"]
+    assert "fetch.trusted_hosts" not in _capture(tmp_path / "none").config
 
 
 def test_static_config_roles(tmp_path):

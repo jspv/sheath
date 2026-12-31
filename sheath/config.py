@@ -83,6 +83,9 @@ class FetchConfig:
     max_redirects: int = 5
     total_timeout_s: float = 120.0        # wall-clock bound on one fetch, all hops included
     max_bytes_ceiling: int = 100_000_000  # hard cap on a per-call max_bytes the model supplies
+    # Exact hostnames whose content is labelled trusted. Not ``allow_private_hosts``: that says
+    # a host may be reached, not that what it serves is to be trusted.
+    trusted_hosts: tuple[str, ...] = ()
 
 
 @dataclass
@@ -99,6 +102,37 @@ class DocumentConfig:
     # the layout/TableFormer models, so OCR only adds latency + model downloads. Turn it on
     # for scanned/image documents.
     ocr: bool = False
+
+
+# A handle's digest covers a file in full only up to this size, so no more is scanned whole.
+_MAX_SCAN_WHOLE_BYTES = 128 * 1024
+
+
+@dataclass
+class ScreenConfig:
+    """The content screen: tool results are labelled by trust and untrusted text is scanned.
+    It lowers the risk of planted instructions; it guesses, and does not stop them all."""
+
+    enabled: bool = False
+    on_flag: Literal["annotate", "withhold"] = "annotate"
+    on_error: Literal["withhold", "pass"] = "withhold"
+    scan_whole_bytes: int = 32768     # largest text scanned whole when it arrives
+    timeout_s: float = 5.0            # for each 8 KiB of text in one batch, or part of it
+    trusted_tools: tuple[str, ...] = ()                    # host tools, by exact name
+    trusted_mcp_tools: dict[str, tuple[str, ...]] = field(default_factory=dict)  # by server
+    trust_inputs: bool = False        # the default label of uploads and input trees
+
+    def __post_init__(self) -> None:
+        for name, allowed in (("on_flag", ("annotate", "withhold")),
+                              ("on_error", ("withhold", "pass"))):
+            if getattr(self, name) not in allowed:
+                raise ValueError(f"ScreenConfig.{name} must be one of "
+                                 f"{', '.join(map(repr, allowed))}, got {getattr(self, name)!r}")
+        if not self.timeout_s > 0:    # also refuses NaN
+            raise ValueError(f"ScreenConfig.timeout_s must be positive, got {self.timeout_s!r}")
+        if not 0 <= self.scan_whole_bytes <= _MAX_SCAN_WHOLE_BYTES:
+            raise ValueError(f"ScreenConfig.scan_whole_bytes must be from 0 to "
+                             f"{_MAX_SCAN_WHOLE_BYTES}, got {self.scan_whole_bytes!r}")
 
 
 @dataclass
@@ -150,6 +184,7 @@ class SheathConfig:
     fetch: FetchConfig = field(default_factory=FetchConfig)
     search: SearchConfig = field(default_factory=SearchConfig)
     documents: DocumentConfig = field(default_factory=DocumentConfig)
+    screen: ScreenConfig = field(default_factory=ScreenConfig)
     # The session transcript, <root>/.sheath/transcript.jsonl: an audit log of the run that is
     # kept or deleted with the workspace. "metadata" leaves out all content (task, text,
     # arguments, results, previews, column names); "off" writes no file.

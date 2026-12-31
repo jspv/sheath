@@ -105,7 +105,8 @@ class Profile:
 # SheathConfig fields that [limits] does not set: they are not the profile's to set, or have a
 # table of their own, or belong to [agent].
 _NOT_LIMITS = ("model", "root_dir", "allow_importable_root", "cleanup", "sandbox", "fetch",
-               "search", "documents", "transcript")
+               "search", "documents", "screen",
+               "transcript")
 
 PROFILE_DOCUMENT = Table(doc="A sheath profile (sheath.toml).", keys={
     "format": Key(Literal[SUPPORTED_FORMAT], required=True,

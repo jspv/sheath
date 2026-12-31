@@ -86,7 +86,8 @@ PROBE_MAX_TOKENS = 16
 # SheathConfig fields that are not limits: per-run or not locked, a table of their own, or
 # recorded as agent.*.
 _NOT_LIMITS = ("model", "root_dir", "allow_importable_root", "cleanup", "sandbox", "fetch",
-               "search", "documents", "transcript")
+               "search", "documents", "screen",
+               "transcript")
 _MODEL_KEYS = ("provider", "base_url", "azure_endpoint", "api_version", "client_factory",
                "store")
 _URL_KEYS = ("base_url", "azure_endpoint")
@@ -221,6 +222,8 @@ def capture_config(profile: Profile) -> dict[str, Any]:
     out.update(_flat("limits", cfg, exclude=_NOT_LIMITS))
     out.update(_flat("sandbox", cfg.sandbox))
     out.update(_flat("fetch", cfg.fetch))
+    if not cfg.fetch.trusted_hosts:   # recorded only when set, so existing locks do not drift
+        del out["fetch.trusted_hosts"]
     out.update(_flat("search", cfg.search, exclude=("api_key",)))
     out.update(_flat("documents", cfg.documents))
     out["agent.bundles"] = _value(profile.bundles)

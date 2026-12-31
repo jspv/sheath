@@ -93,6 +93,7 @@ _FIELD_DOCS: Mapping[str, str] = {
     "FetchConfig.max_redirects": "Redirect hops followed.",
     "FetchConfig.total_timeout_s": "Wall-clock bound, in seconds, on one fetch.",
     "FetchConfig.max_bytes_ceiling": "Hard cap on a per-call max_bytes the model supplies.",
+    "FetchConfig.trusted_hosts": "Exact hostnames whose content is labelled trusted.",
     "SearchConfig.provider": "The search provider.",
     "SearchConfig.max_results": "Results returned per search.",
     "SearchConfig.timeout_s": "Seconds to wait on a search.",

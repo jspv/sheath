@@ -191,7 +191,7 @@ ocr = true
 @pytest.mark.parametrize(("table", "cls", "excluded"), [
     ("limits", SheathConfig,
      {"model", "root_dir", "allow_importable_root", "cleanup", "sandbox", "fetch", "search",
-      "documents", "transcript"}),
+      "documents", "screen", "transcript"}),
     ("sandbox", SandboxConfig, set()),
     ("fetch", FetchConfig, set()),
     ("search", SearchConfig, {"api_key"}),

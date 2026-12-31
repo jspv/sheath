@@ -2,7 +2,7 @@
 
 from .api import (Sheath, Result, ToolFactory, check_profile, diff_profile, lock_profile,
                   solve, tool_factory)
-from .config import FetchConfig, SheathConfig, SandboxConfig
+from .config import FetchConfig, SandboxConfig, ScreenConfig, SheathConfig
 from .handles import Handle, HandleStore
 from .input_trees import InputTree
 from .lock import DriftReport, Lock, LockError, SheathDriftWarning
@@ -29,7 +29,7 @@ __version__ = "0.6.1"
 
 __all__ = [
     "Sheath", "Result", "solve", "ToolFactory", "tool_factory",
-    "FetchConfig", "SheathConfig", "SandboxConfig",
+    "FetchConfig", "SheathConfig", "SandboxConfig", "ScreenConfig",
     "Handle", "HandleStore", "InputTree",
     "PathEscapesRootError", "safe_path",
     "OnPublish", "PublishedFile", "PublishError",

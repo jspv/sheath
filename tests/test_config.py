@@ -1,6 +1,6 @@
 import pytest
 
-from sheath.config import FetchConfig, SheathConfig, SandboxConfig
+from sheath.config import FetchConfig, SandboxConfig, ScreenConfig, SheathConfig
 
 
 def test_defaults_are_sensible():
@@ -63,3 +63,28 @@ def test_transcript_mode_is_checked_when_the_config_is_built():
     for bad in ("loud", "FULL", "", None, True, ["full"]):
         with pytest.raises(ValueError, match="SheathConfig.transcript"):
             SheathConfig(transcript=bad)
+
+
+def test_screen_is_off_by_default():
+    screen = SheathConfig().screen
+    assert isinstance(screen, ScreenConfig)
+    assert (screen.enabled, screen.on_flag, screen.on_error) == (False, "annotate", "withhold")
+    assert (screen.scan_whole_bytes, screen.timeout_s) == (32768, 5.0)
+    assert (screen.trusted_tools, screen.trusted_mcp_tools, screen.trust_inputs) == ((), {}, False)
+    assert FetchConfig().trusted_hosts == ()
+    other = SheathConfig().screen
+    assert other is not screen and other.trusted_mcp_tools is not screen.trusted_mcp_tools
+
+
+def test_screen_settings_at_their_limits_are_accepted():
+    ScreenConfig(on_flag="withhold", on_error="pass", scan_whole_bytes=0)
+    ScreenConfig(scan_whole_bytes=131072, timeout_s=0.1)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("on_flag", "drop"), ("on_error", "annotate"), ("timeout_s", 0), ("timeout_s", -1.0),
+    ("timeout_s", float("nan")), ("scan_whole_bytes", -1), ("scan_whole_bytes", 131073),
+])
+def test_bad_screen_settings_are_refused(field, value):
+    with pytest.raises(ValueError, match=f"ScreenConfig.{field}"):
+        ScreenConfig(**{field: value})

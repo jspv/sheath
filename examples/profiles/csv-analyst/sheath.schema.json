@@ -374,6 +374,14 @@
           "type": "integer",
           "default": 100000000,
           "description": "Hard cap on a per-call max_bytes the model supplies."
+        },
+        "trusted_hosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Exact hostnames whose content is labelled trusted."
         }
       },
       "additionalProperties": false,
