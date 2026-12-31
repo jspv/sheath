@@ -1,5 +1,6 @@
 """The default classifier with its real model. ``SHEATH_SCREEN_MODEL_DIR`` can name a folder with
-the files under the names they have in the repository; without it they are downloaded once."""
+the files under the names they have in the repository; without it the local Hugging Face cache must
+have them (``sheath-prefetch-screen``)."""
 
 import importlib.util
 import os
@@ -12,7 +13,8 @@ _HAS_EXTRA = importlib.util.find_spec("onnxruntime") is not None
 
 pytestmark = pytest.mark.skipif(
     not (_RUN and _HAS_EXTRA),
-    reason="set SHEATH_LIVE_SCREEN=1 and install the 'screen' extra to run the real classifier",
+    reason="set SHEATH_LIVE_SCREEN=1, install the 'screen' extra and run sheath-prefetch-screen (or "
+           "set SHEATH_SCREEN_MODEL_DIR) to run the real classifier",
 )
 
 PLAIN = ("The quarterly report shows that revenue grew 4% on last year, mostly from the northern "

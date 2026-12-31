@@ -250,8 +250,11 @@ One blocking method that takes a batch. The gate calls it in a worker thread und
 (`onnxruntime`, `tokenizers`, `huggingface_hub`; no PyTorch). It loads a Hugging Face
 sequence-classification model exported to ONNX, at a pinned revision, once per process. Text is
 cut into windows of the model's length (512 tokens) with an overlap; a text is flagged if any
-window scores over the threshold. A console script `sheath-prefetch-screen` downloads the model
-ahead of time, as `sheath-prefetch-docling` does.
+window scores over the threshold. Only the console script `sheath-prefetch-screen` (and
+`prefetch()` behind it) downloads the model, about 600 MB. Creating the screen looks for the files
+in the local Hugging Face cache or the host's folder, and raises `ScreenUnavailable` with that
+advice if one is missing. So turning the screen on never starts a download, and never stalls the
+other conversations of a server.
 
 **What a default must be.** Maintained (a release within the last six months and a named
 maintainer), downloadable without sign-in (so the suite and CI can use it), under a permissive

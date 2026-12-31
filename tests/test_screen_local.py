@@ -18,7 +18,7 @@ import pytest
 from sheath import ScreenUnavailable
 from sheath import screen_local
 from sheath.screen_local import (DEFAULT_MODEL, HORIZON_SMALL, WOLF_SMALL, LocalScreen, ScreenModel,
-                                 windows)
+                                 prefetch, windows)
 
 BOS, EOS, BAD = 1, 2, ord("!")     # the fake tokenizer has one token for each character
 REVISION = "0123456789abcdef" * 2 + "01234567"
@@ -119,6 +119,13 @@ def packages(monkeypatch):
 
 
 @pytest.fixture
+def default(monkeypatch):
+    """The model that ``sheath-prefetch-screen`` downloads."""
+    monkeypatch.setattr(screen_local, "DEFAULT_MODEL", make_model())
+    return screen_local.DEFAULT_MODEL
+
+
+@pytest.fixture
 def folder(tmp_path):
     return make_folder(tmp_path / "model")
 
@@ -207,11 +214,13 @@ def test_without_the_packages_there_is_no_screen(packages, folder, monkeypatch, 
         LocalScreen(make_model(), path=folder)
 
 
-def test_only_a_download_needs_huggingface_hub(packages, folder, monkeypatch):
+def test_a_folder_needs_no_huggingface_hub(packages, folder, monkeypatch):
     monkeypatch.setitem(sys.modules, "huggingface_hub", None)
     LocalScreen(make_model(), path=folder)
     with pytest.raises(ScreenUnavailable, match=r"sheath\[screen\]"):
         LocalScreen(make_model())
+    with pytest.raises(ScreenUnavailable, match=r"sheath\[screen\]"):
+        prefetch(make_model())
 
 
 def test_importing_the_module_imports_none_of_them():
@@ -224,19 +233,25 @@ def test_importing_the_module_imports_none_of_them():
 
 # --- a folder ---------------------------------------------------------------------------------
 
-def test_a_file_missing_in_the_folder(packages, folder):
+def test_files_missing_in_the_folder(packages, folder, default):
     (folder / "tokenizer.json").unlink()
-    with pytest.raises(ScreenUnavailable, match="tokenizer.json"):
-        LocalScreen(make_model(), path=folder)
+    (folder / "onnx" / "model.onnx").unlink()
+    with pytest.raises(ScreenUnavailable) as e:
+        LocalScreen(default, path=folder)
+    for part in ("onnx/model.onnx", "tokenizer.json", "acme/guard", "600 MB",
+                 f"sheath-prefetch-screen --path {folder}"):
+        assert part in str(e.value)
 
 
 @pytest.mark.parametrize("name", ["onnx/model.onnx", "tokenizer.json"])
-def test_a_file_with_another_checksum_is_not_loaded(packages, folder, name, caplog):
+def test_a_file_with_another_checksum_is_not_loaded(packages, folder, default, name, caplog):
     (folder / name).write_bytes(b"changed")
-    screen = LocalScreen(make_model(), path=folder)
+    screen = LocalScreen(default, path=folder)
     with caplog.at_level(logging.ERROR, "sheath.screen"):
-        with pytest.raises(ScreenUnavailable, match="SHA-256"):
+        with pytest.raises(ScreenUnavailable, match="SHA-256") as e:
             screen.load()
+    assert "Replace the file" in str(e.value)
+    assert f"sheath-prefetch-screen --path {folder}" in str(e.value)
     assert name in caplog.text       # the gate tells the host only the kind of the error
     with pytest.raises(ScreenUnavailable):
         screen.screen(["fine"])
@@ -252,19 +267,22 @@ def test_a_relative_folder_is_the_one_it_was_at_first(packages, folder, monkeypa
     assert len(packages.sessions) == 1
 
 
-# --- downloads --------------------------------------------------------------------------------
+# --- the cache and downloads ------------------------------------------------------------------
 
 class Hub:
-    """``hf_hub_download`` with a cache folder and files that can be downloaded."""
+    """``hf_hub_download`` with a cache folder and files that can be downloaded. Like the real one
+    it gives what is in the cache, damaged or not, unless ``force_download`` is set."""
 
     def __init__(self, cache, remote):
         self.cache, self.remote, self.calls = cache, remote, []
 
-    def __call__(self, *, repo_id, filename, revision, local_files_only=False):
+    def __call__(self, *, repo_id, filename, revision, local_files_only=False,
+                 force_download=False):
         assert (repo_id, revision) == ("acme/guard", REVISION)
-        self.calls.append((filename, local_files_only))
+        self.calls.append((filename, "local" if local_files_only else
+                           "again" if force_download else "download"))
         path = self.cache / filename
-        if not path.exists():
+        if force_download or not path.exists():
             if local_files_only:
                 raise FileNotFoundError("not in the cache")     # what the library's error is
             if filename not in self.remote:
@@ -274,25 +292,76 @@ class Hub:
         return str(path)
 
 
-def test_files_in_the_cache_need_no_network(packages, folder):
-    packages.hub.hf_hub_download = hub = Hub(folder, {})
+REMOTE = {"onnx/model.onnx": WEIGHTS, "tokenizer.json": TOKENIZER}
+
+
+@pytest.fixture
+def hub(packages, tmp_path):
+    packages.hub.hf_hub_download = Hub(tmp_path / "cache", dict(REMOTE))
+    return packages.hub.hf_hub_download
+
+
+def test_files_in_the_cache_are_used(packages, hub):
+    make_folder(hub.cache)
     LocalScreen(make_model()).load()
-    assert hub.calls == [("onnx/model.onnx", True), ("tokenizer.json", True)]
+    assert hub.calls == [("onnx/model.onnx", "local"), ("tokenizer.json", "local")]
+    assert len(packages.sessions) == 1
 
 
-def test_only_the_missing_files_are_downloaded(packages, folder):
-    (folder / "tokenizer.json").unlink()
-    packages.hub.hf_hub_download = hub = Hub(folder, {"tokenizer.json": TOKENIZER})
-    LocalScreen(make_model()).load()
-    assert [name for name, local in hub.calls if not local] == ["tokenizer.json"]
-
-
-def test_a_download_that_fails_says_what_to_do(packages, tmp_path):
-    packages.hub.hf_hub_download = Hub(tmp_path, {})
+def test_a_screen_never_downloads(hub, default):
+    make_folder(hub.cache)
+    (hub.cache / "tokenizer.json").unlink()
     with pytest.raises(ScreenUnavailable) as e:
-        LocalScreen(make_model())
-    for part in ("acme/guard", "sheath-prefetch-screen", "path="):
+        LocalScreen(default)
+    for part in ("tokenizer.json", "acme/guard", "sheath-prefetch-screen", "600 MB", "path="):
         assert part in str(e.value)
+    assert "onnx/model.onnx" not in str(e.value)     # that one is there
+    assert {how for _, how in hub.calls} == {"local"}
+
+
+def test_the_script_is_not_the_advice_for_another_model(hub, default):
+    with pytest.raises(ScreenUnavailable) as e:
+        LocalScreen(make_model(window=10))
+    assert "sheath-prefetch-screen" not in str(e.value) and "600 MB" not in str(e.value)
+    assert "sheath.screen_local.prefetch(" in str(e.value)
+
+
+def test_a_new_screen_reads_no_file(hub, folder, monkeypatch):
+    def no_read(self):
+        raise AssertionError("a file was read")
+
+    make_folder(hub.cache)
+    monkeypatch.setattr(Path, "read_bytes", no_read)
+    LocalScreen(make_model())
+    LocalScreen(make_model(), path=folder)
+
+
+def test_a_damaged_file_in_the_cache_is_fetched_again(packages, hub, default):
+    make_folder(hub.cache, tokenizer=b"damaged")
+    screen = LocalScreen(default)
+    with pytest.raises(ScreenUnavailable, match="Run sheath-prefetch-screen") as e:
+        screen.load()
+    assert "elete" not in str(e.value)      # the library would link the damaged file again
+    hub.calls.clear()
+    files = prefetch(default)
+    assert hub.calls == [("onnx/model.onnx", "download"), ("tokenizer.json", "download"),
+                         ("tokenizer.json", "again")]
+    assert files["tokenizer.json"].read_bytes() == TOKENIZER
+    screen.load()
+    assert len(packages.sessions) == 1
+
+
+def test_a_file_that_is_wrong_at_the_source_is_fetched_only_once_more(hub):
+    hub.remote["tokenizer.json"] = b"other"
+    with pytest.raises(ScreenUnavailable, match="SHA-256"):
+        prefetch(make_model())
+    assert [how for name, how in hub.calls if name == "tokenizer.json"] == ["download", "again"]
+
+
+def test_a_download_that_fails_says_what_to_do(hub):
+    hub.remote.clear()
+    with pytest.raises(ScreenUnavailable, match="acme/guard.*path="):
+        prefetch(make_model())
 
 
 # --- load() -----------------------------------------------------------------------------------
@@ -333,6 +402,13 @@ def test_a_model_with_other_inputs_is_refused(packages, folder, inputs):
     packages.session = type("Other", (FakeSession,), {"inputs": inputs})
     with pytest.raises(ValueError, match="inputs"):
         LocalScreen(make_model(), path=folder).load()
+
+
+@pytest.mark.parametrize("window", [5, 6])
+def test_a_window_without_room_beside_the_special_tokens(packages, folder, window):
+    with pytest.raises(ValueError, match="2 special tokens"):
+        LocalScreen(make_model(window=window), path=folder).load()
+    LocalScreen(make_model(window=7), path=folder).load()     # each window has one new token
 
 
 # --- screen() ---------------------------------------------------------------------------------
@@ -410,35 +486,30 @@ def test_an_answer_that_makes_no_sense_is_an_error(packages, folder, logits):
 
 
 def test_the_name_says_which_model_it_is(packages, folder):
-    assert LocalScreen(make_model(), path=folder).name == "acme/guard@0123456789ab"
+    assert LocalScreen(make_model(), path=folder).name == "acme/guard@0123456789ab/onnx/model.onnx"
 
 
 # --- the script -------------------------------------------------------------------------------
 
 @pytest.fixture
-def prefetch(packages, monkeypatch, tmp_path):
-    monkeypatch.setattr(screen_local, "DEFAULT_MODEL", make_model())
-    packages.hub.hf_hub_download = Hub(
-        tmp_path / "cache", {"onnx/model.onnx": WEIGHTS, "tokenizer.json": TOKENIZER})
-
+def script(hub, default, monkeypatch):
     def run(*args):
         monkeypatch.setattr(sys, "argv", ["sheath-prefetch-screen", *args])
         screen_local._prefetch_main()
 
-    run.hub = packages.hub.hf_hub_download
     return run
 
 
-def test_prefetch_says_where_the_files_are(prefetch, tmp_path, capsys):
-    prefetch()
+def test_prefetch_says_where_the_files_are(script, tmp_path, capsys):
+    script()
     out = capsys.readouterr().out
     assert str(tmp_path / "cache" / "onnx" / "model.onnx") in out
     assert str(tmp_path / "cache" / "tokenizer.json") in out
 
 
-def test_prefetch_makes_a_folder_that_the_screen_accepts(prefetch, tmp_path, capsys):
+def test_prefetch_makes_a_folder_that_the_screen_accepts(script, tmp_path, capsys):
     target = tmp_path / "new" / "copy"
-    prefetch("--path", str(target))
+    script("--path", str(target))
     assert str(target / "tokenizer.json") in capsys.readouterr().out
     assert sorted(p.name for p in target.rglob("*") if p.is_file()) == ["model.onnx",
                                                                         "tokenizer.json"]
@@ -446,10 +517,10 @@ def test_prefetch_makes_a_folder_that_the_screen_accepts(prefetch, tmp_path, cap
 
 
 @pytest.mark.parametrize("remote", [{}, {"onnx/model.onnx": WEIGHTS, "tokenizer.json": b"other"}])
-def test_prefetch_that_fails_says_so(prefetch, tmp_path, remote):
-    prefetch.hub.remote = remote
+def test_prefetch_that_fails_says_so(script, hub, tmp_path, remote):
+    hub.remote = remote
     with pytest.raises(SystemExit) as e:
-        prefetch("--path", str(tmp_path / "copy"))
+        script("--path", str(tmp_path / "copy"))
     assert isinstance(e.value.code, str) and "sheath-prefetch-screen" in e.value.code
     assert not (tmp_path / "copy" / "tokenizer.json").exists()
 
@@ -512,15 +583,27 @@ PLACES = {
     "training": field(20, field(1, field(5, EXTERNAL))),
     "only the location": field(7, field(5, field(14, 1))),
     "only the file name": field(7, field(5, field(13, field(1, "location")))),
+    # Readers keep 32 bits of a tag, and so see field 13 here.
+    "a tag that is too long": field(7, field(5, field(13 | 1 << 29, field(1, "location")))),
 }
 
 
 @pytest.mark.parametrize("weights", PLACES.values(), ids=PLACES)
 def test_a_model_with_weights_in_other_files_is_refused(packages, tmp_path, weights):
     folder = make_folder(tmp_path / "model", weights)
-    with pytest.raises(ScreenUnavailable, match="other files"):
+    with pytest.raises(ScreenUnavailable, match="other files|not an ONNX model"):
         LocalScreen(make_model(weights), path=folder).load()
     assert packages.sessions == []
+
+
+def test_the_weights_are_checked_whatever_the_file_is_called(packages, tmp_path):
+    weights = PLACES["initializer"]
+    blobs = {"onnx/model.onnx": tmp_path / "0a1b", "tokenizer.json": tmp_path / "2c3d"}
+    blobs["onnx/model.onnx"].write_bytes(weights)
+    blobs["tokenizer.json"].write_bytes(TOKENIZER)
+    packages.hub.hf_hub_download = lambda filename, **which: str(blobs[filename])
+    with pytest.raises(ScreenUnavailable, match="other files"):
+        LocalScreen(make_model(weights)).load()
 
 
 @pytest.mark.parametrize("weights", [b"\x3a\x7f", b"\x3a", b"\xff" * 12, b"\x0b", b"\x0d\x00"])

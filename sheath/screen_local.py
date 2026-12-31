@@ -2,8 +2,9 @@
 
 It needs the ``screen`` extra and a model from Hugging Face, which sheath does not bundle. Only
 two files of a model are used, the weights as ONNX and the tokenizer. Both are pinned by revision
-and SHA-256, and no code of the model's repository runs. A host can keep the files in a folder of
-its own (``path``), and then nothing is downloaded.
+and SHA-256, and no code of the model's repository runs. Only ``prefetch`` downloads them, which is
+what the script ``sheath-prefetch-screen`` calls: a screen looks in the local Hugging Face cache, or
+in a folder that the host names, and raises if they are not there.
 
 Like every content screen it is a filter that guesses, not a security boundary. No exception and
 no log line here quotes the text that is scanned.
@@ -16,6 +17,7 @@ import importlib
 import logging
 import os
 import re
+import shlex
 import threading
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -95,6 +97,7 @@ HORIZON_SMALL = ScreenModel(
     },
     flagged_label=1, window=512, overlap=64, threshold=0.5)
 DEFAULT_MODEL = WOLF_SMALL
+_DEFAULT_SIZE = "about 600 MB"
 
 
 def windows(ids: Sequence[int], size: int, overlap: int) -> list[Sequence[int]]:
@@ -118,36 +121,88 @@ def _package(name: str) -> Any:
             "extra sheath[screen], or give a screen of your own (screen=...).") from e
 
 
-def _fetch(model: ScreenModel) -> dict[str, Path]:
-    """The files of ``model`` in the local Hugging Face cache, downloaded if they are not there."""
+def _from_hub(model: ScreenModel, name: str, **how: bool) -> Path:
     download = _package("huggingface_hub").hf_hub_download
+    return Path(download(repo_id=model.repo, filename=name, revision=model.revision, **how))
+
+
+def _command(model: ScreenModel, folder: Path | None) -> str:
+    """What to run to get the files of ``model``, for an error message."""
+    if model == DEFAULT_MODEL:
+        copy = f" --path {shlex.quote(str(folder))}" if folder else ""
+        return f"sheath-prefetch-screen{copy} (it downloads {_DEFAULT_SIZE})"
+    return f"sheath.screen_local.prefetch(model{', path=...' if folder else ''})"
+
+
+def _locate(model: ScreenModel, folder: Path | None) -> dict[str, Path]:
+    """The files of ``model`` in ``folder``, or else in the local Hugging Face cache. Nothing is
+    downloaded or read."""
     found = {}
     for name in model.files:
-        which = {"repo_id": model.repo, "filename": name, "revision": model.revision}
-        try:
+        if folder is None:
             try:
-                found[name] = Path(download(**which, local_files_only=True))
+                found[name] = _from_hub(model, name, local_files_only=True)
             except FileNotFoundError:     # not in the cache
-                found[name] = Path(download(**which))
-        except Exception as e:
-            raise ScreenUnavailable(
-                f"The content screen could not download {name} of {model.repo} "
-                f"({type(e).__name__}). Run sheath-prefetch-screen where there is a connection, "
-                "or keep the files in a folder and pass LocalScreen(path=...).") from e
+                pass
+        elif (folder / name).is_file():
+            found[name] = folder / name
+    missing = ", ".join(name for name in model.files if name not in found)
+    if missing and folder is None:
+        raise ScreenUnavailable(
+            f"The content screen needs {missing} of {model.repo}, not found in the local Hugging "
+            f"Face cache. Run {_command(model, None)}, or pass LocalScreen(path=...) a folder with the "
+            "files.")
+    if missing:
+        raise ScreenUnavailable(
+            f"The content screen needs {missing} of {model.repo}, not found in {folder}. Put the "
+            f"files there, or run {_command(model, folder)}.")
     return found
 
 
-def _read(path: Path, sha256: str) -> bytes:
-    """What is in the file, if it is what was pinned. The caller uses these bytes and does not open
-    the file again, as it could be another one by then."""
+def _read(model: ScreenModel, name: str, path: Path) -> bytes | None:
+    """What is in the file ``name`` of ``model``, or ``None`` if its checksum differs. The caller
+    uses these bytes and does not open the file again, as it could be another one by then."""
     data = path.read_bytes()
-    if hashlib.sha256(data).hexdigest() != sha256:
-        raise ScreenUnavailable(
-            f"{path} is not the file that the content screen expects: its SHA-256 differs. Delete "
-            "it and download it again (sheath-prefetch-screen).")
-    if path.suffix == ".onnx":
+    if hashlib.sha256(data).hexdigest() != model.files[name]:
+        return None
+    if name == model.weights:
         _check_self_contained(path, data)
     return data
+
+
+def prefetch(model: ScreenModel = DEFAULT_MODEL, path: Path | None = None) -> dict[str, Path]:
+    """Download the files of ``model`` that are not in the local Hugging Face cache, check them all
+    and say where they are. With ``path`` also put a copy in that folder. A ``LocalScreen`` never
+    downloads anything itself."""
+    files, checked = {}, {}
+    for name in model.files:
+        try:
+            files[name] = _from_hub(model, name)
+            data = _read(model, name, files[name])
+            if data is None:     # a damaged file stays in the cache unless it is forced out
+                files[name] = _from_hub(model, name, force_download=True)
+                data = _read(model, name, files[name])
+        except ScreenUnavailable:
+            raise
+        except Exception as e:
+            raise ScreenUnavailable(
+                f"Could not download {name} of {model.repo} ({type(e).__name__}). Try again with "
+                "a connection, or copy the files from elsewhere to a folder and pass "
+                "LocalScreen(path=...).") from e
+        if data is None:
+            raise ScreenUnavailable(
+                f"{name} of {model.repo} is not the file that the content screen expects: its "
+                "SHA-256 differs, also after another download.")
+        checked[name] = data
+    if path is None:
+        return files
+    for name, data in checked.items():
+        files[name] = target = path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        part = target.with_name(target.name + ".part")
+        part.write_bytes(data)
+        os.replace(part, target)
+    return files
 
 
 # The parts of an ONNX file that can hold weights: for each kind of message the fields to look
@@ -200,6 +255,8 @@ def _fields(message: memoryview) -> Iterator[tuple[int, int | memoryview]]:
 
     while at < len(message):
         tag = varint()
+        if tag >= 1 << 32:     # other readers drop the upper bits, and see another field than we do
+            raise ValueError("not a protobuf message")
         if tag & 7 == 0:
             yield tag >> 3, varint()
             continue
@@ -279,25 +336,21 @@ class LocalScreen:
     """A ``ContentScreen`` that runs ``model`` in this process.
 
     ``path`` is a folder with the model's files under the same names as in its repository; without
-    it they come from the local Hugging Face cache, or are downloaded now. ``threads`` is for one
-    scan; ``None`` leaves it to ONNX Runtime. Screens with the same files share one open model."""
+    it they must be in the local Hugging Face cache. Raises ``ScreenUnavailable`` if they are not
+    there: a new screen does not download them (``prefetch`` does), and does not read them yet.
+    ``threads`` is for one scan; ``None`` leaves it to ONNX Runtime. Screens with the same files
+    share one open model."""
 
     def __init__(self, model: ScreenModel = DEFAULT_MODEL, *, path: Path | None = None,
                  threads: int | None = None) -> None:
         self._model = model
-        self.name = f"{model.repo}@{model.revision[:12]}"
+        self.name = f"{model.repo}@{model.revision[:12]}/{model.weights}"
         self._threads = threads
         self._classifier: _Classifier | None = None
         for package in ("onnxruntime", "tokenizers"):
             _package(package)
-        if path is None:
-            self._files = _fetch(model)
-            return
-        self._files = {name: Path(path).absolute() / name for name in model.files}
-        for name, file in self._files.items():
-            if not file.is_file():
-                raise ScreenUnavailable(f"The content screen needs the file {name} of "
-                                        f"{model.repo} in {path}, and it is not there.")
+        self._folder = None if path is None else Path(path).absolute()
+        self._files = _locate(model, self._folder)
 
     def load(self) -> None:
         """Check the files and open the model, unless another screen did."""
@@ -327,16 +380,27 @@ class LocalScreen:
 
     def _open(self) -> _Classifier:
         if self._classifier is None:
-            model = self._model
-            files = [(self._files[name], model.files[name])
-                     for name in (model.weights, model.tokenizer)]
-            key = (*files, self._threads)
+            model, names = self._model, (self._model.weights, self._model.tokenizer)
+            key = (*((self._files[name], model.files[name]) for name in names), self._threads)
             with _lock:
                 if key not in _open_models:
-                    _open_models[key] = _Classifier(*(_read(*file) for file in files),
-                                                    self._threads)
-                self._classifier = _open_models[key]
+                    _open_models[key] = _Classifier(*map(self._bytes, names), self._threads)
+                classifier = _open_models[key]
+            if model.window - classifier.special <= model.overlap:
+                raise ValueError(
+                    f"a window of {model.window} tokens is too short for an overlap of "
+                    f"{model.overlap}: {classifier.special} special tokens are part of it")
+            self._classifier = classifier
         return self._classifier
+
+    def _bytes(self, name: str) -> bytes:
+        data = _read(self._model, name, self._files[name])
+        if data is None:
+            fix = "Run" if self._folder is None else "Replace the file, or run"
+            raise ScreenUnavailable(
+                f"{self._files[name]} is not the file that the content screen expects: its SHA-256 "
+                f"differs. {fix} {_command(self._model, self._folder)}.")
+        return data
 
 
 def _prefetch_main() -> None:
@@ -345,22 +409,15 @@ def _prefetch_main() -> None:
 
     parser = argparse.ArgumentParser(
         prog="sheath-prefetch-screen",
-        description="Download and check the content screen's default classifier, so that the "
-                    "first session does not have to.",
+        description="Download the content screen's default classifier and check its files. The "
+                    "content screen does not download it by itself.",
     )
     parser.add_argument("--path", type=Path, metavar="DIR",
                         help="also put a copy in this folder, for LocalScreen(path=DIR)")
     args = parser.parse_args()
     model = DEFAULT_MODEL
     try:
-        files = _fetch(model)
-        checked = {name: _read(file, model.files[name]) for name, file in files.items()}
-        for name, data in checked.items() if args.path else ():
-            files[name] = target = args.path / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            part = target.with_name(target.name + ".part")
-            part.write_bytes(data)
-            os.replace(part, target)
+        files = prefetch(model, args.path)
     except (ScreenUnavailable, OSError) as e:
         raise SystemExit(f"sheath-prefetch-screen: {e}") from None
     print(f"{model.repo} at {model.revision} is ready:")
