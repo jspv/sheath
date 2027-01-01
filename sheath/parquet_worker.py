@@ -769,7 +769,7 @@ class ParquetWorker:
                     "link-mode = \"copy\" or UV_LINK_MODE=copy, then uv sync --reinstall, or uv pip "
                     "install --reinstall with its packages). To accept the risk, set "
                     "SheathConfig(allow_importable_root=True). See \"Hard links to the host's "
-                    "code\" in sheath's README.") from None
+                    "code\" in https://github.com/jspv/sheath/blob/main/docs/security.md") from None
             with _memory:
                 # Whatever the reason: a script may use a link and remove it before the next check.
                 # Not if the error will pass and there was no link to begin with.

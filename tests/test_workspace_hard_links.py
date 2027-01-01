@@ -125,8 +125,9 @@ def test_a_workspace_that_shares_a_file_with_the_host_is_refused(tmp_path, hard_
     assert 'link-mode = "copy"' in message and "UV_LINK_MODE=copy" in message
     assert "uv sync --reinstall" in message and "uv pip install --reinstall" in message
     title = "Hard links to the host's code"
-    assert f'"{title}" in sheath\'s README' in message
-    assert f"- **{title}.**" in (SHEATH.parent / "README.md").read_text()
+    guide = SHEATH.parent / "docs" / "security.md"
+    assert f'"{title}" in https://github.com/jspv/sheath/blob/main/docs/{guide.name}' in message
+    assert f"## {title}\n" in guide.read_text(encoding="utf-8")
     assert "allow_importable_root=True" in message
     assert _tree(base) == before      # nothing made, changed or removed
 
@@ -278,7 +279,8 @@ def test_a_refused_open_leaves_nothing_open(tmp_path, hard_link, monkeypatch, ho
         with pytest.raises(UnsafeRootError):
             _open(base, how)
     gc.collect()
-    assert len(os.listdir("/dev/fd")) == before
+    # Not `==`: what an earlier test left open can be closed meanwhile. A leak here adds three.
+    assert len(os.listdir("/dev/fd")) <= before
     assert not connected
 
 
