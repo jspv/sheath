@@ -75,7 +75,7 @@ class ScreenModel:
         return next(name for name in self.files if name != self.weights)
 
 
-# The default is provisional until the project's owner confirms it. Measured on 2026-12-31 with
+# The default (confirmed 2027-01-01). Measured on 2026-12-31 with
 # 400 planted instructions and 400 harmless texts (evals/README-screen.md): Wolf small found the
 # most and stayed under 5% false alarms, and this compressed file did as well as full precision,
 # for a quarter of the download and less than half of the memory. Windows of 2,048 tokens gave

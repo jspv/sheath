@@ -1,8 +1,8 @@
 # Content screen: trust labels and a scan of untrusted tool results — design
 
 Date: 2026-12-30
-Status: built on `feature/content-screen` (not released). The classifiers were measured on
-2026-12-31, and the default is provisional until the project's owner confirms it (see 4.6)
+Status: released in 0.7.0. The classifiers were measured on 2026-12-31, and
+the default was confirmed on 2027-01-01 (see 4.6)
 
 ## 1. Why
 
@@ -328,12 +328,11 @@ text, the intervals and the limits.
 Detection leaves out 86 more attacks, those of AgentDojo, because Wolf was trained on many of that
 set's texts. With them it is 88.2% for the first row and 70.5% for Horizon small.
 
-**The provisional default is Wolf small in the file `onnx/int8_int4_embeddings_x86/model.onnx`**,
-until the project's owner confirms it. The rule was: the best detection among the finalists with at
-most 5% false alarms.
+**The default is Wolf small in the file `onnx/int8_int4_embeddings_x86/model.onnx`**, confirmed on
+2027-01-01. The rule was: the best detection among the finalists with at most 5% false alarms.
 
 - Wolf over Horizon is clear on these texts, for both rates. Wolf's cards say less about their
-  training data (above, and 4.9), so the owner's licence review can still decide otherwise.
+  training data (above, and 4.9).
 - Between this file and full precision the data cannot tell. This one needs a quarter of the
   download and less than half of the memory. The plain compressed file found 7 fewer (p = 0.04). It
   can also return scores near random on x86 processors without VNNI, by its authors' own account,
@@ -507,8 +506,8 @@ tool has are listed as notices and do not change the exit code.
 
 ### 4.9 Licences
 
-Facts as read on 2026-12-30. This is not legal advice; a corporate user should have its own
-review confirm them.
+Facts as read on 2026-12-30. This is not legal advice: check the licence of the model you choose
+for your own use.
 
 - **sheath** is MIT. It does not bundle model weights: a deployment downloads them from Hugging
   Face, or from its own mirror, at a pinned revision.
