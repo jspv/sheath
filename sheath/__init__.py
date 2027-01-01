@@ -28,7 +28,7 @@ from .status import StatusBus, StatusEvent, report_progress
 from .tools.registry import build_tools
 from .trust import ToolTrust
 
-__version__ = "0.6.1"
+__version__ = "0.7.0"
 
 __all__ = [
     "Sheath", "Result", "solve", "ToolFactory", "tool_factory",

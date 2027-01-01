@@ -1,6 +1,6 @@
 # Roadmap
 
-Status of work beyond the shipped v0.6.1 surface. The README and the other pages
+Status of work beyond the shipped v0.7.0 surface. The README and the other pages
 in `docs/` document what exists; this file tracks what doesn't yet. Per-item design specs and phased plans live in
 `docs/superpowers/specs/` and `docs/superpowers/plans/`.
 
@@ -8,15 +8,15 @@ Last reviewed: 2026-12-31 (against agent-framework-core 1.29.0).
 
 ## Delivered
 
-### Content screen (unreleased)
+### Content screen (0.7.0)
 Design: [`2026-12-30-content-screen-design.md`](superpowers/specs/2026-12-30-content-screen-design.md).
 Plan: [`2026-12-30-content-screen.md`](superpowers/plans/2026-12-30-content-screen.md).
 Trust labels for tool results, and an opt-in scan of untrusted text before the model reads it, by a
 local classifier or a hosted model. It is a filter, not a boundary. [`content-screen.md`](content-screen.md)
 describes it and lists its limits; [`evals/README-screen.md`](../evals/README-screen.md) has the
 measurement. Still open:
-- The default classifier is provisional until the project's owner confirms it. It misses the target
-  of 300 ms at the 95th percentile for 8 KiB (364 ms).
+- The default classifier, Wolf small, misses the target of 300 ms at the 95th percentile for 8 KiB
+  (364 ms).
 - A run on real x86 hardware, for example in CI, for scores and speed. So far there is one short run
   under emulation.
 - Llama Prompt Guard 2 was not measured: it needs an account and a licence acceptance.

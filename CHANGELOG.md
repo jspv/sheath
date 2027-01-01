@@ -32,10 +32,11 @@ the paths they may use when sessions share a workspace, and refuses a workspace 
 with the host's Python. Sub-agents that you declare are no longer experimental. Read "When
 upgrading" below: some setups that worked now raise.
 
-Unreleased adds the content screen, off by default: it scans text from sources you don't trust for
-planted instructions before the model reads it.
+0.7.0 adds the content screen, off by default: it scans text from sources you don't trust for
+planted instructions before the model reads it. It also fixes runs with the Ollama client, which
+always failed.
 
-## Unreleased
+## 0.7.0 — 2027-01-01
 
 When upgrading:
 - Nothing has to change. The content screen is off by default, and with it off the model reads what it
