@@ -6,7 +6,9 @@ It shows three things to copy:
 1. ``files_of``, ``graph_settings`` and ``graph_rules`` mark the tools of the server. A tool that
    nobody marks is untrusted, so ``list_messages`` needs no line. The tool names and the paths are
    those of an imagined server: put in what yours has.
-2. ``WOLF_EDGE`` runs another model in sheath's own local classifier, here a smaller and faster one.
+2. ``WOLF_EDGE`` and ``edge_screen`` connect a classifier that you chose. The one here is only an
+   example with real values, smaller and faster than sheath's default: choose yours for your own
+   texts, hardware and licence rules.
 3. ``ServedScreen`` is a screen of your own: a short class that asks a model you serve.
 
 The screen is a filter that guesses, not a security boundary: see docs/content-screen.md.
@@ -69,10 +71,10 @@ def graph_rules(site_id: str) -> dict[str | tuple[str, str], Callable[[dict[str,
     return {(SERVER, "graph_request"): files_of(site_id)}
 
 
-# --- 2. another model in the local classifier ---------------------------------------------------
+# --- 2. a classifier of your choice --------------------------------------------------------------
 
-# Smaller and faster than the default. With this threshold it found about as many planted
-# instructions as the default, with about twice the false alarms: see evals/README-screen.md.
+# Put in the values of your model: docs/content-screen.md says where to find each. The threshold is
+# one we chose by measuring (evals/README-screen.md), so choose yours on texts of your own.
 WOLF_EDGE = ScreenModel(
     repo="patronus-studio/wolf-defender-prompt-injection-edge",
     revision="5ad6f87229f61dc293d0c7dee2e8ce09396adf81",

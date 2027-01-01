@@ -1,7 +1,7 @@
 # Roadmap
 
-Status of work beyond the shipped v0.6.1 surface. The README documents what exists;
-this file tracks what doesn't yet. Per-item design specs and phased plans live in
+Status of work beyond the shipped v0.6.1 surface. The README and the other pages
+in `docs/` document what exists; this file tracks what doesn't yet. Per-item design specs and phased plans live in
 `docs/superpowers/specs/` and `docs/superpowers/plans/`.
 
 Last reviewed: 2026-12-31 (against agent-framework-core 1.29.0).
@@ -74,12 +74,12 @@ Plan for piece 4: [`2026-12-27-profile-tests.md`](superpowers/plans/2026-12-27-p
 Plan: [`2026-12-27-spill-any-type.md`](superpowers/plans/2026-12-27-spill-any-type.md). Large
 results of any Python type become handles, long script output is kept whole, file tools check
 handle files, sandbox-written Parquet is opened in a separate process, runs that stopped early
-are errors, and every workspace has a transcript. The README describes each. Known gaps: the
+are errors, and every workspace has a transcript. The pages in `docs/` describe each. Known gaps: the
 limit check is best effort and covers `solve`, `asolve` and `aask`, not AG-UI turns or
 sub-agents; nothing caps the total disk space of a workspace; the digest does not cover the
 middle of a file over 128 KiB; the transcript has no size limit.
 
-### Agent Framework 1.29 and MCP SDK 2.x (0.5.0)
+### Microsoft Agent Framework 1.29 and MCP SDK 2.x (0.5.0)
 Raised `agent-framework-core` from `<1.25` to `>=1.29,<1.30`, which brings MCP SDK 2.x. sheath's
 MCP status capture was ported (bare notifications, `progress_token`, per-request log level),
 and `tenacity` became a direct dependency. Inherited from MAF and documented in the changelog:
@@ -245,7 +245,7 @@ Real but low-severity; each is a contained fix.
   and the Python search fallback treat a lone `\r` as a line break; ripgrep does not. On an
   old-Mac-style file a ripgrep hit's `line` therefore does not match `read_file`'s numbering.
 - **`max_file_size_mb` is silently ignored on the container tier** — now the default backend,
-  so the config field does nothing by default. Documented as local-tier-only in the README;
+  so the config field does nothing by default. Documented as local-tier-only in the [reference](reference.md#configuration);
   a container-side equivalent (or a warning when it is set) is still open.
 - **`_OrchestratedSandbox` is sequential and not re-entrant per root** — fine at current
   scale; revisit if concurrent runs per conversation are ever needed.

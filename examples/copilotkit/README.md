@@ -32,7 +32,7 @@ it to a persistent workspace, so handles and files persist across turns in a thr
 - Python 3.12 + [`uv`](https://docs.astral.sh/uv/), with the `agui` extra installed
 - Node.js 18+ (for the Next.js frontend)
 - An `OPENAI_API_KEY` in your environment or `.env` (the sheath's default client — see
-  the repo README's *Bring your own model client* to use Azure/Foundry/etc.)
+  [Bring your own model client](../../docs/agent-framework.md#bring-your-own-model-client) to use Azure/Foundry/etc.)
 
 ## 1. Run the backend
 

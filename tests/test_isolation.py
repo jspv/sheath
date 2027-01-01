@@ -116,6 +116,6 @@ def test_container_passes_no_host_env(tmp_path, monkeypatch):
 def test_container_sandbox_docs_say_local_is_not_a_boundary():
     doc = " ".join((SandboxConfig.__doc__ or "").split())
     assert "not a security boundary" in doc
-    readme = " ".join(
-        (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8").split())
-    assert "not a security boundary" in readme
+    for page in ("README.md", "docs/security.md"):
+        text = (Path(__file__).resolve().parents[1] / page).read_text(encoding="utf-8")
+        assert "not a security boundary" in " ".join(text.split()), page

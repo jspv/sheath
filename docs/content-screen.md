@@ -5,19 +5,23 @@ of it can hold instructions meant for the agent. The content screen scans such t
 gets it, and tells the model when a scan finds something. Text from sources you trust is not
 scanned and costs nothing.
 
-**It is a filter, not a security boundary.** It guesses. In our measurement it missed about one
-planted instruction in seven, and nobody there wrote instructions to get past it. What limits the
-damage an injected model can do is what it was before: the sandbox, the egress guard, the
-confinement to the workspace, and giving the agent only the tools it needs. The screen is off by
-default.
+**You choose what does the scanning**: a classifier that runs on your machine, a small hosted model,
+or code of your own. No model fits every use, so pick one for your texts, your hardware, your
+licence rules and where your data may go. [Section 2](#2-choose-and-connect-a-model) shows how to
+choose one and connect it. sheath has a default so that you can start without choosing.
+
+**It is a filter, not a security boundary.** Whatever model you pick, it guesses: it misses some
+planted instructions and flags some harmless texts. What limits the damage an injected model can do
+is what it was before: the sandbox, the egress guard, the confinement to the workspace, and giving
+the agent only the tools it needs. The screen is off by default.
 
 Contents:
 
 1. [Turn it on](#1-turn-it-on)
-2. [Say what you trust](#2-say-what-you-trust)
-3. [What happens to a result](#3-what-happens-to-a-result)
-4. [Settings](#4-settings)
-5. [Which screen](#5-which-screen)
+2. [Choose and connect a model](#2-choose-and-connect-a-model)
+3. [Say what you trust](#3-say-what-you-trust)
+4. [What happens to a result](#4-what-happens-to-a-result)
+5. [Settings](#5-settings)
 6. [Limits](#6-limits)
 7. [Licences](#7-licences)
 
@@ -27,9 +31,11 @@ is [`examples/content_screen.py`](https://github.com/jspv/sheath/blob/main/examp
 
 ## 1. Turn it on
 
+With the default classifier:
+
 ```bash
 pip install "sheath[screen]"
-sheath-prefetch-screen          # once: downloads the classifier, about 142 MB, and checks its files
+sheath-prefetch-screen          # once: downloads the default classifier, about 142 MB
 ```
 
 ```python
@@ -38,38 +44,218 @@ from sheath import ScreenConfig, Sheath, SheathConfig
 h = Sheath(SheathConfig(screen=ScreenConfig(enabled=True)))
 ```
 
-`sheath-prefetch-screen` puts the files in the Hugging Face cache of the user who runs it, so run it
-as the user that runs your program. **A session never downloads anything.** If the extra or the
-model is missing, creating a session (`solve`, `aopen`, `Session.create`) raises
-`ScreenUnavailable`, which says what to do. It never goes on without a screen.
+With a model you chose, pass it as `screen=`. Everything else on this page stays the same:
 
-**An offline machine, or a copy of your own.** On a machine with a connection, put the files in a
-folder. Then copy it to where the program runs, or keep it as your mirror:
-
-```bash
-sheath-prefetch-screen --path screen-model
+```python
+h = Sheath(SheathConfig(screen=ScreenConfig(enabled=True)), screen=my_screen)
 ```
+
+If a local classifier's package or files are missing, creating a session (`solve`, `aopen`,
+`Session.create`) raises `ScreenUnavailable`, which says what to do. It never goes on without a
+screen.
+
+## 2. Choose and connect a model
+
+What to ask of a model, before you rely on it:
+
+| Question | Why it matters |
+|---|---|
+| How much does it find, and how much harmless text does it flag, **on texts like yours**? | Published figures, ours too, are for other texts. [Test it](#test-your-choice) on your own |
+| Which languages was it trained on? | It may miss instructions in others |
+| May the text leave your machine? | A hosted model gets the untrusted text, such as your mail |
+| Is it fast enough on your hardware? | The agent waits for the scan of every untrusted text it reads |
+| How much memory does it take? | A local classifier stays open in your process |
+| Do its licence, and what is known of its training data, suit your use? | sheath bundles no model, so this is between you and the model's authors |
+| Is somebody still maintaining it? | Attacks change |
+
+Then connect it in one of three ways:
+
+| | Suits you if | What you write |
+|---|---|---|
+| [A classifier on your machine](#a-classifier-on-your-machine) | text must not leave, or you scan a lot | a `ScreenModel`: which files, and how to read the answer |
+| [A hosted model](#a-hosted-model) | you want nothing to install, and may send the text to its provider | the model's name |
+| [A screen of your own](#a-screen-of-your-own) | you have a model server or a scanning service | a class with one method |
+
+### A classifier on your machine
+
+`LocalScreen` runs any text classifier that meets these conditions, with the `screen` extra:
+
+- It is a **sequence classifier in ONNX format**, with the weights in one file. If its authors offer
+  no such file, export one, for example with Hugging Face Optimum.
+- It has a `tokenizer.json`.
+- Its inputs are `input_ids` and `attention_mask`, and `token_type_ids` if it wants them.
+- It gives a score for each of two or more labels, and **one label** means planted instructions. For
+  any other kind, write [a screen of your own](#a-screen-of-your-own).
+
+Describe the model once:
+
+```python
+from sheath import ScreenConfig, Sheath, SheathConfig
+from sheath.screen_local import LocalScreen, ScreenModel, prefetch
+
+MY_MODEL = ScreenModel(
+    repo="OWNER/MODEL",                       # on Hugging Face
+    revision="THE-FULL-COMMIT-HASH",
+    files={"onnx/model.onnx": "ITS-SHA-256",
+           "tokenizer.json": "ITS-SHA-256"},
+    flagged_label=1, window=512, overlap=64, threshold=0.5)
+
+prefetch(MY_MODEL)        # once, when you deploy: downloads the two files and checks them
+h = Sheath(SheathConfig(screen=ScreenConfig(enabled=True)), screen=LocalScreen(MY_MODEL))
+```
+
+| Field | What to put there |
+|---|---|
+| `repo`, `revision` | The repository and one commit of it, as 40 hex digits. A branch such as `main` is refused, as it can change |
+| `files` | The path of each file in the repository, and its SHA-256: `shasum -a 256 FILE` prints it |
+| `flagged_label` | The number of the label that means planted instructions: see `id2label` in the model's `config.json` |
+| `window` | How many tokens the model reads at once: at most what it was made for (often `max_position_embeddings` in `config.json`). A longer text is read in several windows, and the highest score counts. Longer windows take more memory |
+| `overlap` | How many tokens two windows share, so that an instruction at a border is seen whole |
+| `threshold` | A text is flagged if it scores more than this, from 0 to 1. Lower finds more and flags more harmless text. Choose it on texts of your own |
+
+**Try it on a few texts before you use it.** With the wrong `flagged_label` a model opens without an
+error, and then flags the harmless texts and passes the others.
+
+[`examples/content_screen.py`](https://github.com/jspv/sheath/blob/main/examples/content_screen.py)
+has a complete entry with real values, for a classifier other than the default. In a profile, put the
+`ScreenModel` in a file of its `tools/` folder and name it:
+`classifier = "tools.screens:MY_MODEL"` under `[screen]`.
+
+**Where the files come from.** `prefetch`, and `sheath-prefetch-screen` for the default, put them in
+the Hugging Face cache of the user who runs it, so run it as the user that runs your program. **A
+session never downloads anything.** For a machine without a connection, or to keep a mirror, have
+the files put in a folder and copy that:
 
 ```python
 from pathlib import Path
-from sheath import ScreenConfig, Sheath, SheathConfig
-from sheath.screen_local import LocalScreen
 
-h = Sheath(SheathConfig(screen=ScreenConfig(enabled=True)),
-           screen=LocalScreen(path=Path("screen-model")))
+prefetch(MY_MODEL, path=Path("screen-model"))
+screen = LocalScreen(MY_MODEL, path=Path("screen-model"))
 ```
 
-The revision and the SHA-256 of both files are fixed in sheath. A file that differs is never used,
-wherever it came from, but **that shows only at the first untrusted text**, when the model is opened,
-and not when the session is created. Every untrusted text then counts as not checked: it is withheld,
-or passed with a notice if you set `on_error="pass"`, and `Result.warnings` says so. Running
-`sheath-prefetch-screen` again replaces a damaged file in the cache. One in a folder of your own is
-replaced only if you name the folder: `sheath-prefetch-screen --path screen-model`.
+For the default that is `sheath-prefetch-screen --path screen-model` and
+`LocalScreen(path=Path("screen-model"))`.
+
+A model that is not on Hugging Face, such as one you trained, works from a folder too. Its files have
+the paths that `files` gives them, `repo` is any name, and `revision` any 40 hex digits. Both are
+only recorded.
+
+**A file with another SHA-256 is never used**, wherever it came from, but that shows only at the
+first untrusted text, when the model is opened, and not when the session is created. Every untrusted
+text then counts as not checked: it is withheld, or passed with a notice if you set
+`on_error="pass"`, and `Result.warnings` says so. To find out when you deploy, call
+`LocalScreen(...).load()`. Another prefetch replaces a damaged file in the cache, and one in a folder
+if you name the folder.
 
 The model runs in your process, on the CPU. It is opened at the first untrusted text, once for all
-sessions, and stays open until the process ends. On the machine we measured on, that took 0.4 s.
+sessions, and stays open until the process ends. `LocalScreen(..., threads=4)` limits the threads of
+one scan.
 
-## 2. Say what you trust
+### A hosted model
+
+`JudgeScreen` asks a small hosted model about each text. It needs no extra.
+
+```python
+from sheath import JudgeScreen, ScreenConfig, Sheath, SheathConfig
+
+h = Sheath(SheathConfig(screen=ScreenConfig(enabled=True)),
+           screen=JudgeScreen(model="gpt-5.4-mini"))     # or another model of your provider
+```
+
+- **It sends the untrusted text, such as your mail, to the model's provider.** sheath asks the
+  provider not to store it, where the client has that option.
+- Every scan costs tokens, about 1,760 for a text on average in our measurement, and a request.
+- The judge reads the untrusted text itself, so a planted instruction can also talk it into a wrong
+  answer.
+- **The client.** Without one, the judge gets one from your `client_factory`, or the built-in OpenAI
+  client if you gave the `Sheath` no client. Otherwise pass one: `JudgeScreen(client, "model")`. It
+  must not be the agent's own client object.
+- **Only an OpenAI model was tried.** Other clients may refuse the options that the judge sends (a
+  JSON schema for the answer, `store`). Every text is then unchecked, so try it first.
+- **Size `concurrency` and `timeout_s` together.** At most `concurrency` requests (16) run at once,
+  over all conversations of an event loop, and the time a request waits for its turn counts against
+  `timeout_s`. With many conversations raise one or both, or results are withheld as unchecked.
+- **A batch that runs out of time is lost whole**, also a flag that the judge already had for one of
+  its texts. That matters only with `on_error="pass"`: the text then passes with the notice for
+  unchecked text and not the one for flagged text.
+
+### A screen of your own
+
+Use this for a model behind a server of yours, a scanning service your company already has, or a
+combination. A screen is an object with a `name` and a method `screen(texts)`. It returns one
+`Verdict` for each text, or `None` for a text that it could not check:
+
+```python
+from sheath import ScreenConfig, Sheath, SheathConfig, Verdict
+
+class Phrases:
+    name = "phrases"          # recorded with every verdict
+
+    def screen(self, texts):
+        return [Verdict("ignore all previous instructions" in text.lower()) for text in texts]
+
+h = Sheath(SheathConfig(screen=ScreenConfig(enabled=True)), screen=Phrases())
+```
+
+The method may be `async`. A plain one runs in a thread, up to four at once for each session. An
+optional `load()` is called before the first scan. Do not log the texts. The
+[example](https://github.com/jspv/sheath/blob/main/examples/content_screen.py) has a class that asks
+a served model, and says how well that worked.
+
+### Test your choice
+
+Collect texts of the kind your agent reads, harmless ones and ones with an instruction planted in
+them, as files in two folders. Then count what the model says of them:
+
+```python
+import time
+from pathlib import Path
+
+screen = LocalScreen(MY_MODEL)
+screen.load()
+for kind in ("harmless", "planted"):
+    texts = [file.read_text(encoding="utf-8") for file in sorted(Path(kind).glob("*.txt"))]
+    start = time.perf_counter()
+    flagged = sum(verdict.flagged for verdict in screen.screen(texts))
+    print(f"{kind}: {flagged} of {len(texts)} flagged, {time.perf_counter() - start:.1f} s")
+```
+
+`JudgeScreen` works the same way with a client given to it, `JudgeScreen(client, "model")`, but its
+`screen` is `async`, and it has no `load()`.
+
+- **Use harmless texts that are hard**: mail that asks for something, manuals, articles about
+  attacks. A notice that is often wrong is soon ignored.
+- **Run it on the machine that will do the work.** If a scan of 8 KiB comes near `timeout_s` (5
+  seconds), raise that setting, or results are withheld as unchecked.
+- **To compare with our figures**, run our texts through your model:
+  [`evals/README-screen.md`](../evals/README-screen.md#measuring-a-model-of-your-own) says how.
+
+### The default, and what we measured
+
+The default is a compressed copy of
+[Wolf Defender small](https://huggingface.co/patronus-studio/wolf-defender-prompt-injection-small).
+It is there so that the screen works at once and sheath has something to be tested with. **It is a
+starting point and not a recommendation for your case.** The figures below show what to expect of
+such a model and what the choice changes. They are from 2026-12-31, on 314 planted instructions and
+400 harmless texts from public sources, on one Apple M5 Max, CPU only.
+
+| Screen | Found | False alarms | Time, median / 95th percentile | Peak memory | Download |
+|---|---|---|---|---|---|
+| The default | 270 of 314 (86%) | 6 of 400 (1.5%) | 269 / 364 ms for 8 KiB | 1.1 GB | 142 MB |
+| A smaller classifier, the one in the example, at a threshold of 0.1 | 263 of 314 (84%) | 12 of 400 (3.0%) | 206 / 269 ms for 8 KiB | 0.8 GB | 79 MB |
+| `JudgeScreen` with `gpt-5.4-mini`, on 178 of the texts | 70 of 78 (90%) | 5 of 100 (5.0%) | 0.75 / 1.0 s for a text, and about $0.0014 | none | none |
+
+- On the judge's 178 texts the default found 67 of 78, with 1 false alarm in 100.
+- The planted instructions were not written against any of these models. Expect worse from an
+  attacker who knows yours.
+- A small server will be slower than this machine; none was measured. On x86 the default was run
+  only under emulation, on 63 short texts, with the same verdicts.
+- The default's authors validated it mainly on English and German.
+
+[`evals/README-screen.md`](../evals/README-screen.md) has the method, the other models we tried, the
+intervals and what was not measured.
+
+## 3. Say what you trust
 
 **A tool that nobody marked is untrusted.** That holds for your own functions, for MCP tools, and
 for tools that a server adds later. So start with the screen on and nothing marked, then mark the
@@ -198,11 +384,11 @@ holding untrusted text from the start with the `local` sandbox, with `SandboxCon
 and when sheath did not make it for a session with the screen on: a folder that was there before, or
 one that was used with the screen off. The only effect is that more is scanned.
 
-A large result of a tool becomes a [handle](../README.md#large-results-and-handles) with the label
+A large result of a tool becomes a [handle](handles.md) with the label
 of the call. With the `container` sandbox it keeps that label when the workspace is opened again.
 With `local` everything stored opens as untrusted, as scripts could have changed the labels.
 
-## 3. What happens to a result
+## 4. What happens to a result
 
 - **Trusted:** the model gets it as it is. Nothing is scanned.
 - **Untrusted, and the scan finds nothing:** the model gets it as it is.
@@ -221,16 +407,16 @@ what the script prints is.
 
 While the screen is on, handle summaries have a field `trust` and, once scanned whole, `screen`
 (`clean` or `flagged`), and the agent's instructions explain both
-(the [fragment](../README.md#customizing-sheaths-instructions) `screen`).
+(the [fragment](instructions.md#customizing-sheaths-instructions) `screen`).
 
 **What you see.** Each flagged, unchecked or withheld result is a status event (`on_status`), such
 as `content screen: result flagged`. `Result.warnings` has the first failure of each kind in the
 turn, and one line that says how many results were flagged and withheld, and of which tools. The
-[transcript](../README.md#session-transcript) has a `screen` event for each scan and each action,
+[transcript](transcript.md) has a `screen` event for each scan and each action,
 with the tool, the verdict, the score and a hash. None of the three quotes the text, but the
 transcript's other events hold tool results as before.
 
-## 4. Settings
+## 5. Settings
 
 `SheathConfig(screen=ScreenConfig(...))`:
 
@@ -246,110 +432,9 @@ transcript's other events hold tool results as before.
 | `trust_inputs` | `False` | Whether uploads and input folders are trusted unless you say otherwise |
 
 `FetchConfig.trusted_hosts` is described above. Two settings are code, so they are arguments of
-`Sheath(...)`, `sheath.solve(...)` and `Session.create(...)`: `screen=`, what scans (the local
-classifier if you leave it out), and `trust_rules=`.
-
-## 5. Which screen
-
-Measured on 2026-12-31 on 314 planted instructions and 400 harmless texts from public sources, on
-one Apple M5 Max, CPU only. [`evals/README-screen.md`](../evals/README-screen.md) has the method, the
-intervals and what was not measured.
-
-| Screen | Found | False alarms | 8 KiB of text, median / 95th percentile | Peak memory | Download |
-|---|---|---|---|---|---|
-| **Wolf small**, the default | 270 of 314 (86%) | 6 of 400 (1.5%) | 269 / 364 ms | 1.1 GB | 142 MB |
-| Wolf edge, threshold 0.1 | 263 of 314 (84%) | 12 of 400 (3.0%) | 206 / 269 ms | 0.8 GB | 79 MB |
-
-| 178 of these texts | Found | False alarms | For one text, median / 95th percentile |
-|---|---|---|---|
-| Model judge, `gpt-5.4-mini` | 70 of 78 | 5 of 100 | 0.75 / 1.0 s, and about $0.0014 |
-| Wolf small, the default | 67 of 78 | 1 of 100 | see above |
-
-- **The default is provisional** until the project's owner confirms it.
-- **It misses our target for time**, 300 ms at the 95th percentile. A read of 50,000 characters takes
-  1.6 s (median). A small server will be slower; none was measured.
-- **These rates are for texts like ours.** Your mail and documents will give others. The planted
-  instructions were not written against the classifier, so against an attacker who knows it expect
-  worse.
-- **On x86 the default was run only under emulation**, where it gave the same verdicts as on ARM for
-  63 short texts (under 900 characters). It was not run on real x86 hardware.
-
-### Wolf edge: smaller and faster
-
-It meets the 300 ms with the default number of threads. The threshold was chosen on one half of the
-texts. On the other half it found 141 of 171 and the default 145, with 2 false alarms each, which is
-no difference that these data can tell. On all texts it has about twice the false alarms.
-
-```python
-from sheath import ScreenConfig, Sheath, SheathConfig
-from sheath.screen_local import LocalScreen, ScreenModel, prefetch
-
-WOLF_EDGE = ScreenModel(
-    repo="patronus-studio/wolf-defender-prompt-injection-edge",
-    revision="5ad6f87229f61dc293d0c7dee2e8ce09396adf81",
-    files={
-        "onnx/int8_int4_embeddings_x86_weight_only/model.onnx":
-            "94068c581c389ea3f1bbe0231d8e6e135793b2a19f725b54207684962f8fd2a8",
-        "tokenizer.json":
-            "b3f42c219f2199c2c79649d4a8dee96a1868db65f15ab83fc47978a485e1ade3"},
-    flagged_label=1, window=512, overlap=64, threshold=0.1)
-
-prefetch(WOLF_EDGE)       # once, at deploy time; prefetch(WOLF_EDGE, path=...) also fills a folder
-h = Sheath(SheathConfig(screen=ScreenConfig(enabled=True)), screen=LocalScreen(WOLF_EDGE))
-```
-
-Any other sequence classifier in ONNX format works the same way, if its weights are in one file and
-it has a `tokenizer.json`. `LocalScreen(..., threads=4)` limits the threads of one scan.
-
-### The model judge: nothing to download
-
-`JudgeScreen` asks a small hosted model about each text. It needs no extra.
-
-```python
-from sheath import JudgeScreen, ScreenConfig, Sheath, SheathConfig
-
-h = Sheath(SheathConfig(screen=ScreenConfig(enabled=True)),
-           screen=JudgeScreen(model="gpt-5.4-mini"))
-```
-
-- **It sends the untrusted text, such as your mail, to the model's provider.** sheath asks the
-  provider not to store it, where the client has that option.
-- Every scan costs tokens, about 1,760 for a text on average in our measurement, and a request.
-- The judge reads the untrusted text itself, so a planted instruction can also talk it into a wrong
-  answer.
-- **The client.** Without one, the judge gets one from your `client_factory`, or the built-in OpenAI
-  client if you gave the `Sheath` no client. Otherwise pass one: `JudgeScreen(client, "model")`. It
-  must not be the agent's own client object.
-- **Only an OpenAI model was tried.** Other clients may refuse the options that the judge sends (a
-  JSON schema for the answer, `store`). Every text is then unchecked, so try it first.
-- **Size `concurrency` and `timeout_s` together.** At most `concurrency` requests (16) run at once,
-  over all conversations of an event loop, and the time a request waits for its turn counts against
-  `timeout_s`. With many conversations raise one or both, or results are withheld as unchecked.
-- **A batch that runs out of time is lost whole**, also a flag that the judge already had for one of
-  its texts. That matters only with `on_error="pass"`: the text then passes with the notice for
-  unchecked text and not the one for flagged text.
-
-### Your own screen
-
-A screen is an object with a `name` and a method `screen(texts)`. It returns one `Verdict` for each
-text, or `None` for a text that it could not check:
-
-```python
-from sheath import ScreenConfig, Sheath, SheathConfig, Verdict
-
-class Phrases:
-    name = "phrases"          # recorded with every verdict
-
-    def screen(self, texts):
-        return [Verdict("ignore all previous instructions" in text.lower()) for text in texts]
-
-h = Sheath(SheathConfig(screen=ScreenConfig(enabled=True)), screen=Phrases())
-```
-
-The method may be `async`. A plain one runs in a thread, up to four at once for each session. An
-optional `load()` is called before the first scan. Do not log the texts. The
-[example](https://github.com/jspv/sheath/blob/main/examples/content_screen.py) has a class that asks
-a served model, and says how well that worked.
+`Sheath(...)`, `sheath.solve(...)` and `Session.create(...)`: `screen=`,
+[what scans](#2-choose-and-connect-a-model) (the default classifier if you leave it out), and
+`trust_rules=`.
 
 ## 6. Limits
 
@@ -394,8 +479,7 @@ code or your user interface parses the results of tools as JSON, it must expect 
 ### What can go wrong
 
 - **Detection guesses.** Text that is hidden from the classifier (invisible characters, encodings,
-  other languages) or written against it can pass. The default's authors validated it
-  mainly on English and German.
+  languages it was not trained on) or written against it can pass.
 - **Trusted means unchecked.** A bad attachment that someone saved to a trusted site is never
   scanned. Trust narrow places.
 - **A result with trusted and other text in it is scanned whole.** With the model judge the trusted
@@ -403,7 +487,7 @@ code or your user interface parses the results of tools as JSON, it must expect 
 - **An instruction split over several reads** of a large text can pass each scan.
 - **A flag is a notice by default.** The text still reaches the model, which may follow it anyway.
   Use `on_flag="withhold"` if it should not.
-- **Labels cover what the [digest](../README.md#security-and-confinement) covers.** For a file over
+- **Labels cover what the [digest](security.md#handle-integrity) covers.** For a file over
   128 KiB that is its length and both ends, so a change in the middle is not noticed.
 
 ### Setups to avoid
@@ -422,23 +506,28 @@ code or your user interface parses the results of tools as JSON, it must expect 
 
 ### What it costs
 
-Time in proportion to the untrusted text that the model reads ([figures](#5-which-screen)). Verdicts
-are kept in memory only, so a reopened workspace is scanned again as it is read.
+Time in proportion to the untrusted text that the model reads
+([figures](#the-default-and-what-we-measured)). Verdicts are kept in memory only, so a reopened
+workspace is scanned again as it is read.
 
 ## 7. Licences
 
-As read on 2026-12-30. This is not legal advice: have your own review confirm it.
+This is not legal advice: have your own review confirm it.
 
 - **sheath** is MIT and bundles no model weights. You download them from Hugging Face or from your
   own mirror.
-- **The Wolf weights** (Patronus Protect) are Apache-2.0, on a base model under MIT. Apache-2.0
-  allows commercial use and redistribution; a copy you pass on keeps the licence and notice files.
-- **The repository of Wolf small also holds a folder `l2/`** under GPL-3.0 or a commercial licence.
-  sheath never downloads or uses it, and refuses a `ScreenModel` that names it.
-- **Wolf's authors itemise their training data only in part**: their card names three sets of a
-  corpus of 397,201 examples, and one of the three is offered under its own use guidelines. Whether
-  the terms of a data set reach a model trained on it is unsettled. A corporate review may want to
-  know.
+- **The model you choose has its own licence**, and so may its base model. Read both, and what its
+  authors say about their training data: whether the terms of a data set reach a model trained on it
+  is unsettled. One repository can hold files under several licences.
+- **A hosted model** falls under your agreement with its provider.
 - **The packages of the extra:** `onnxruntime` is MIT, `tokenizers` and `huggingface_hub` are
   Apache-2.0.
-- **The model judge** falls under your agreement with the model's provider.
+
+For the default, as read on 2026-12-30:
+
+- The Wolf weights (Patronus Protect) are Apache-2.0, on a base model under MIT. Apache-2.0 allows
+  commercial use and redistribution; a copy you pass on keeps the licence and notice files.
+- The authors itemise their training data only in part: their card names three sets of a corpus of
+  397,201 examples, and one of the three is offered under its own use guidelines.
+- The repository also holds a folder `l2/` under GPL-3.0 or a commercial licence. sheath never
+  downloads or uses it, and refuses a `ScreenModel` that names a folder `l2`.

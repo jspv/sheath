@@ -42,27 +42,38 @@ When upgrading:
   read before, apart from the fix for malformed data URIs below.
 - To use the screen, install the new extra `sheath[screen]`, run `sheath-prefetch-screen` once, and
   set `SheathConfig(screen=ScreenConfig(enabled=True))`. See
-  [Content screen](README.md#content-screen).
+  [Content screen](docs/content-screen.md).
 - A workspace that was used with the screen off, or by an older version, counts as holding untrusted
   text once the screen is on. More is scanned there, and nothing else differs.
+
+### Documentation
+- The README is now a short introduction. Its guides and reference tables are pages in
+  [`docs/`](docs/), one for each topic.
+- The package metadata says Linux and macOS. It said that any system would do, but sheath does not
+  start on Windows, as it uses Unix file locks.
+
+### Model providers
+- **Fix:** every run with MAF's Ollama client (`agent_framework_ollama`) failed, as sheath sent it the
+  option `store`, which it does not have. It is left out now, as it is for the Anthropic client.
 
 ### Content screen
 - **New:** the content screen, an opt-in filter for planted instructions. Each tool result is trusted
   or untrusted by what you declare, before the tool runs. Untrusted text is scanned when it is about
   to reach the model. What is flagged reaches the model with a notice in front, or is withheld
   (`on_flag="withhold"`); what could not be checked is withheld, or passed with a notice
-  (`on_error="pass"`). It covers sub-agents too. It guesses, and is not a security boundary: with the
-  default classifier about one planted instruction in seven was missed in our measurement
-  ([`evals/README-screen.md`](evals/README-screen.md)).
+  (`on_error="pass"`). It covers sub-agents too. It guesses, and is not a security boundary.
 - **New:** a tool that nobody marked is untrusted. Mark your own tools with
   `ScreenConfig.trusted_tools`, tools of MCP servers with `ScreenConfig.trusted_mcp_tools`, web pages
   with `FetchConfig.trusted_hosts` (only over `https`), and uploads with `trusted=True` on
   `add_input` and `add_input_tree` (and their async forms) or with `ScreenConfig.trust_inputs`.
   `trust_rules=` takes a function that decides from the arguments of each call. A sub-agent you
   declare has its own marks, `SubagentSpec.trust`.
-- **New:** two things can scan. The default is a local classifier (`sheath.screen_local`), which needs
-  the extra and one download of about 142 MB. `JudgeScreen` asks a small hosted model instead, and so
-  sends the text to its provider. `screen=` takes either, or an object of your own.
+- **New:** you choose what scans, with `screen=`: a classifier on your machine (`LocalScreen` with a
+  `ScreenModel` that describes it), a hosted model (`JudgeScreen`, which sends the text to its
+  provider), or an object of your own. The default is a small local classifier to start with; it needs
+  the extra and one download of about 142 MB.
+  [Choose and connect a model](docs/content-screen.md#2-choose-and-connect-a-model) shows how, and
+  what we measured.
 - **New:** profiles have a table `[screen]`, the keys `trusted` and `trusted_tools`, and tables
   `trust_rules`. `sheath.lock` records them where they differ from the default, so existing locks stay
   as they are. See [the profile guide](docs/customizing.md#13-the-content-screen).
@@ -121,7 +132,7 @@ When upgrading:
   can write only in its own folder and the paths granted with `write_to`, as its file tools
   already did. The rest of the workspace is read-only to it, and `HOME` is `/tmp`. If a sub-agent's
   scripts write elsewhere, grant those paths. The `local` sandbox does not enforce this. See
-  [Runtime sub-agents and messaging](README.md#runtime-sub-agents-and-messaging-experimental).
+  [Runtime sub-agents and messaging](docs/sub-agents.md#runtime-sub-agents-and-messaging-experimental).
 - **Behavior change:** when several sessions share one `root_dir`, a sub-agent's `run_python`
   waits for the other sessions' scripts to end. After `sandbox.timeout_s` plus 30 seconds it gives
   up with an error that says another session is running there. The other sessions' scripts that
@@ -140,7 +151,7 @@ When upgrading:
   approves, rejects or cancels the call, and can change its arguments. Only `resume` approves; a
   tool result does not. A new user message without `resume` cancels what is pending. Pending
   approvals are lost when the conversation closes or the program restarts. See
-  [AG-UI and CopilotKit](README.md#ag-ui-and-copilotkit).
+  [AG-UI and CopilotKit](docs/ag-ui.md).
 - **Behavior change:** outside AG-UI, a run that calls a tool with `approval_mode="always_require"`
   has a `Result.error` that names the tool. Before, it ended with an empty answer and no error. When
   a sub-agent calls such a tool, its task fails, and its parent is told why.
@@ -206,9 +217,9 @@ When upgrading:
 ## 0.6.0 — 2026-12-28
 
 ### Large results, incomplete runs and the session transcript
-See [Large results and handles](README.md#large-results-and-handles), [Incomplete runs and
-warnings](README.md#incomplete-runs-and-warnings) and [Session
-transcript](README.md#session-transcript) in the README.
+See [Large results and handles](docs/handles.md), [Incomplete runs and
+warnings](docs/conversations.md#incomplete-runs-and-warnings) and [Session
+transcript](docs/transcript.md).
 
 - **Breaking:** `sheath.spill.SpillLimitExceeded` is removed. A tool result over
   `max_spill_bytes` raises nothing: the model gets an error that names the limit and asks for a
@@ -268,7 +279,8 @@ transcript](README.md#session-transcript) in the README.
   now has an `error` that says so (before, `null`). The message on refused handle records names
   the reasons.
 - **Fix:** a script that ended just after `load()` of a dataframe could hang until its time limit,
-  through a pyarrow bug. A direct `pd.read_parquet(path)` still can; see the README.
+  through a pyarrow bug. A direct `pd.read_parquet(path)` still can; see
+  [Large results and handles](docs/handles.md#known-issue-a-hang-at-exit).
 
 ### Where workspaces are
 - **Breaking (security):** with `root_dir` set, a conversation's workspace is

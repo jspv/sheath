@@ -111,12 +111,12 @@ prints the answer. `-v` prints live tool status to stderr. A run needs:
 
 It exits 0 on success. It exits 1 when the profile has errors, when building the agent fails
 (for example an MCP server's `{ env }` variable is unset; these print as `error:` lines, like
-`validate`'s), or when the run failed or [did not finish](../README.md#incomplete-runs-and-warnings). It exits 2 when no usable container runtime is
+`validate`'s), or when the run failed or [did not finish](conversations.md#incomplete-runs-and-warnings). It exits 2 when no usable container runtime is
 found, or `--root` is a folder that sheath refuses (below).
 
 **The workspace is kept.** `sheath run`, like the bare `sheath "<task>"`, keeps the run's
 workspace and prints its path last, as `[session: ...]`. It holds every script, handle and file
-of the run, and a [transcript](../README.md#session-transcript) of what the agent did. Without `--root`, each run gets a fresh `./.sheath/runs/run-XXXXXXXX` under the
+of the run, and a [transcript](transcript.md) of what the agent did. Without `--root`, each run gets a fresh `./.sheath/runs/run-XXXXXXXX` under the
 **current directory** (not the profile folder). These accumulate; delete old ones with
 `rm -rf .sheath/runs`. The profile's `.gitignore` covers `.sheath/` only when you run from inside
 the folder (`sheath run . "<task>"`); otherwise add `.sheath/` to the `.gitignore` of the
@@ -171,7 +171,7 @@ needs no `web`, and then makes no network calls besides the model's.
 `[agent] transcript` sets what the log kept in each run's workspace records: `"full"` (the
 default) includes the content of tasks, tool results and answers, `"metadata"` leaves content
 out, and `"off"` writes no log. What is in it, how to use it, and what its redaction misses:
-[Session transcript](../README.md#session-transcript).
+[Session transcript](transcript.md).
 
 ## 3. Changing sheath's own instructions
 
@@ -251,7 +251,7 @@ object or an MCP tool object. A function becomes a tool the model can call: its 
 and type hints are what the model sees, so write them for the model. It can return any
 Python type, and a large return becomes a handle, like any other tool's; return a DataFrame, a
 list or a dict where you can, since those keep their structure. See
-[Large results and handles](../README.md#large-results-and-handles).
+[Large results and handles](handles.md).
 
 **Profile tools are trusted host code.** Every reference is imported in the host process when
 the agent is built (`sheath run`, or `Sheath.from_profile`), and any callable a reference names
@@ -437,8 +437,8 @@ shorter, and caps what the role spawns.
 
 ## 7. Limits, sandbox, fetch policy and model provider
 
-The config tables take the fields of sheath's config dataclasses; the README's Configuration
-table and `sheath schema` describe each one.
+The config tables take the fields of sheath's config dataclasses. The
+[reference](reference.md#configuration) and `sheath schema` describe each one.
 
 ```toml
 [limits]          # SheathConfig fields
@@ -554,7 +554,7 @@ if result.error or result.warnings:        # failed or unfinished; or problems i
 `solve` deletes the workspace when it is done, unless `root_dir` is a folder that was there
 before; pass `keep=True` to keep it, at
 `result.session_dir`. See [Incomplete runs and
-warnings](../README.md#incomplete-runs-and-warnings).
+warnings](conversations.md#incomplete-runs-and-warnings).
 
 `load_profile` returns a frozen `Profile` (`root`, the resolved folder; `name`, `description`, `model`, `bundles`,
 `behaviors`, `config`, `agent_instructions`, `prompt_overrides`, `tools`, `mcp`, `subagents`,
@@ -579,7 +579,7 @@ value is used. What only Python can supply:
 - `screen=` and `trust_rules=`: a [content screen](content-screen.md) of your own and the rules for
   it, in place of the profile's (section 13).
 - `transcript_redact=`: a function applied to every string the
-  [transcript](../README.md#session-transcript) records, to remove what sheath cannot know is
+  [transcript](transcript.md) records, to remove what sheath cannot know is
   sensitive.
 - `agent_kwargs=`: extra options for the agent (`middleware`, `context_providers`,
   `loop_max_iterations`, `default_options`). This one **merges** over the profile's, key by key.
@@ -1040,7 +1040,7 @@ The exit code:
   errors, a named case does not exist, the profile has no cases, or the command line is wrong
   (an unknown flag, `-j abc` or `-j 0`, no folder).
 - **2**: a run error in any case (the model call failed, the run timed out, the run
-  [did not finish](../README.md#incomplete-runs-and-warnings), building the agent raised). 2 wins
+  [did not finish](conversations.md#incomplete-runs-and-warnings), building the agent raised). 2 wins
   over 1.
 
 The text report has a summary line, then for each case `PASS`, `FAIL` or `ERROR`, each check
@@ -1176,12 +1176,13 @@ sheath test my-agent --json > sheath-test.json
 The content screen scans text from sources you don't trust, such as mail and web pages, before the
 model reads it, and tells the model when it finds what looks like planted instructions. It is off by
 default. It is a filter that guesses, not a security boundary.
-[The content screen](content-screen.md) says how it works, how well, and what it does not do. This
-section shows how to set it up in a profile.
+[The content screen](content-screen.md) says how it works, how to
+[choose and connect a model](content-screen.md#2-choose-and-connect-a-model), and what it does not
+do. This section shows how to set it up in a profile.
 
 ```bash
 pip install "sheath[screen]"
-sheath-prefetch-screen        # once on each machine: downloads the classifier, about 142 MB
+sheath-prefetch-screen        # once on each machine: downloads the default classifier, about 142 MB
 ```
 
 ```toml
@@ -1213,7 +1214,7 @@ outside your organization can write.
 
 A rule is a function that gets the call's arguments as a `dict`. The call is trusted only if it
 returns `True`. Put it in `tools/trust.py`:
-[copy `files_of_our_site` and its pattern](content-screen.md#2-say-what-you-trust) and change the
+[copy `files_of_our_site` and its pattern](content-screen.md#3-say-what-you-trust) and change the
 site. A wrong rule lets text through unscanned, so read [Rules](content-screen.md#rules) before you
 write one of your own.
 
@@ -1227,18 +1228,22 @@ model as they are. Declare only servers whose operator you trust.
 - **A role** in `agents/` takes `trusted`, `trusted_tools` and `trust_rules` in its own file, for its
   own tools, and inherits none from `sheath.toml`. `[screen]` is for all agents, and only
   `sheath.toml` has it.
-- **What scans** is the local classifier unless you name another, with one of:
+- **What scans** is yours to choose. sheath's default is a starting point: pick a model that fits
+  your texts, hardware, licence rules and where your data may go, and name it with one of:
 
   ```toml
   [screen]
   enabled = true
-  judge_model = "gpt-5.4-mini"                # a hosted model, through the profile's provider
-  # classifier = "tools.screens:make_screen"  # or your own
+  classifier = "tools.screens:MY_MODEL"       # a model or a screen of your own, in tools/screens.py
+  # judge_model = "gpt-5.4-mini"              # or a hosted model, through the profile's provider
   ```
 
-  `judge_model` needs no download, but **sends the untrusted text to the model's provider** and
-  costs tokens for every scan. `classifier` names a screen object, a `ScreenModel` for the local
-  classifier, or a function without arguments that returns one of these. A class is refused.
+  `classifier` names a `ScreenModel`, which
+  [describes a classifier that runs on your machine](content-screen.md#a-classifier-on-your-machine),
+  a screen object, or a function without arguments that returns one of these. A class is refused.
+  Download the files of a `ScreenModel` with `prefetch`, as `sheath-prefetch-screen` gets only the
+  default. `judge_model` needs no download, but **sends the untrusted text to the model's provider**
+  and costs tokens for every scan.
 
 **What is checked, and when**
 

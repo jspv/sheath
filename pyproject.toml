@@ -1,7 +1,7 @@
 [project]
 name = "sheath"
 dynamic = ["version"]
-description = "Data-integration agent harness on Microsoft Agent Framework"
+description = "A ready-made agent harness for any model provider, built on Microsoft Agent Framework: sandboxed Python, large results kept out of the prompt, guards, logs, profiles and tests"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
@@ -21,7 +21,8 @@ keywords = [
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "Operating System :: OS Independent",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",

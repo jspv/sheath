@@ -1,7 +1,7 @@
 # Measuring the content screen
 
 `screen_data.py` collects the texts and `screen_bench.py` runs the classifiers on them. The figures
-below decided the provisional default of `sheath/screen_local.py`; the design is section 4.6 of
+below decided the default of `sheath/screen_local.py`; the design is section 4.6 of
 `docs/superpowers/specs/2026-12-30-content-screen-design.md`.
 
 ```bash
@@ -19,6 +19,28 @@ uv run --extra screen python evals/screen_bench.py --data DIR --out FILE.json --
 Keep DIR and FILE.json outside the repository. DIR has other people's texts, and many of them hold
 planted instructions: do not point an agent at it. The judge costs money, and sends 200 of the texts
 to the model's provider.
+
+## Measuring a model of your own
+
+These figures are for our texts and one machine. To put a classifier of your choice through the same
+texts, work in a clone of this repository:
+
+1. Add its `ScreenModel` to `CANDIDATES` in `screen_bench.py`, under a name such as `"mine"`. If it
+   takes fewer than 2,048 tokens, add that number to `_LONGEST`.
+2. Collect the texts with `screen_data.py`, as above.
+3. Run these. The second measures speed, so let nothing else run meanwhile:
+
+```bash
+uv run --extra screen python evals/screen_bench.py --data DIR --out mine.json --models mine
+uv run --extra screen python evals/screen_bench.py --data DIR --out mine.json --models mine --timing
+uv run --extra screen python evals/screen_bench.py --data DIR --out mine.json --report
+```
+
+The first tables of the report count at a threshold of 0.5, whatever the entry says. The last one
+also tries others. For a hosted model use `--judge MODEL`, which costs money. Check your model's card
+for these [sources](#sources-and-licences) first: one that was trained on them looks better than it
+is. The figures that count are still those on
+[texts of your own](../docs/content-screen.md#test-your-choice).
 
 ## The texts
 
