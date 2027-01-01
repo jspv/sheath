@@ -99,9 +99,13 @@ def test_caller_default_options_are_merged_and_may_override_store(tmp_path):
 
 # --- store goes only to connectors that have the option (issue #3) ------------------------
 
-# A connector whose module is the Anthropic package, as `type(client).__mro__` sees it.
+# Connectors whose module is that of the real package, as `type(client).__mro__` sees it.
 _AnthropicStub = type("AnthropicChatClient", (_RecordingClient,),
                       {"__module__": "agent_framework_anthropic._chat_client"})
+
+
+_OllamaStub = type("OllamaChatClient", (_RecordingClient,),
+                   {"__module__": "agent_framework_ollama._chat_client"})
 
 
 class _AnthropicSubclass(_AnthropicStub):
@@ -118,8 +122,8 @@ def _first_options(client, cfg, **maf_kwargs):
     return client.options_seen[0]
 
 
-@pytest.mark.parametrize("cls", [_AnthropicStub, _AnthropicSubclass])
-def test_anthropic_connectors_are_not_sent_store(tmp_path, cls):
+@pytest.mark.parametrize("cls", [_AnthropicStub, _AnthropicSubclass, _OllamaStub])
+def test_connectors_without_the_option_are_not_sent_store(tmp_path, cls):
     opts = _first_options(cls([text("hi")]), SheathConfig(root_dir=tmp_path / "r"))
     assert "store" not in opts
 

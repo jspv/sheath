@@ -1452,9 +1452,9 @@ def _check_isolation(sandbox_config: SandboxConfig) -> None:
         )
 
 
-# Connector packages whose chat clients have no `store` option. The Anthropic connector forwards
-# every non-None option to its SDK, which rejects `store`.
-_NO_STORE_CONNECTORS = ("agent_framework_anthropic",)
+# Connector packages whose chat clients have no `store` option. These forward every non-None
+# option to their SDK, which rejects `store`.
+_NO_STORE_CONNECTORS = ("agent_framework_anthropic", "agent_framework_ollama")
 
 
 def _lacks_store_option(client: Any) -> bool:
